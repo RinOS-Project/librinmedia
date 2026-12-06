@@ -13,6 +13,7 @@ add_library(rinmedia STATIC
     rinmedia_demux.c
     rinmedia_flac.c
     rinmedia_h264_encode.c
+    rinmedia_mp4_mux.c
     rinmedia_pcm.c
 )
 target_include_directories(rinmedia PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -23,4 +24,8 @@ if(BUILD_TESTING)
     add_executable(test_h264_encode tests/test_h264_encode.c)
     target_link_libraries(test_h264_encode PRIVATE rinmedia)
     add_test(NAME h264_encode COMMAND test_h264_encode)
+    add_executable(test_mp4_mux tests/test_mp4_mux.c)
+    target_link_libraries(test_mp4_mux PRIVATE rinmedia)
+    add_test(NAME mp4_mux COMMAND test_mp4_mux
+             ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_mux.mp4)
 endif()
