@@ -118,7 +118,79 @@ extern "C" {
  *    config's ms_mode can instead disable M/S entirely (the
  *    pre-MS behaviour, bit-identical) or force it on every
  *    legal band (tests and diagnostics).
- *  - No PNS, no pulse data, no gain control, no LTP.
+ *  - Perceptual noise substitution (PNS): a scalefactor band
+ *    judged noise-like may be transmitted as NOISE_HCB with a
+ *    noise-energy value instead of spectral data; the decoder
+ *    synthesises pseudo-random coefficients whose total band
+ *    energy is 2^(nrg/2) in its spectral domain, which is
+ *    2^(nrg/2 - 32) in this encoder's MDCT domain, so the
+ *    transmitted value is nrg = round(2 * log2(band energy)
+ *    + 64), clamped to the decoder's [-100, 155] range and to
+ *    the noise chain's +-60 steps between consecutive PNS
+ *    bands. The noise values form their own differential
+ *    chain in the scalefactor data, independent of the regular
+ *    chain: it starts at global_gain - 90, its first value is
+ *    sent as a 9-bit preamble (value - 256), later values use
+ *    the scalefactor Huffman code like regular differences.
+ *    The eligibility criterion is the band's spectral flatness
+ *    (geometric over arithmetic mean of its line magnitudes):
+ *    measured on the harness signals, energy-bearing tonal
+ *    bands sit at or below about 0.35 while white-noise bands
+ *    measure about 0.70, and the threshold is 0.5 (bands
+ *    narrower than 8 lines -- 4 for a short group, which pools
+ *    two windows -- and bands at or below the allocation's
+ *    peak gate are not eligible). Flatness alone is not
+ *    sufficient in automatic mode: a smooth deterministic
+ *    spectrum (the sawtooth pattern's harmonic bands) is also
+ *    flat, so the automatic decision judges a band by its
+ *    coded ENERGY error, the quantity substitution actually
+ *    fixes: the coded form's reconstructed energy errs both
+ *    ways (the scalefactor grid misjudges the level, and
+ *    quantization noise adds its own energy -- at a coded
+ *    band SNR of +1 dB the decoded band measures about
+ *    +2.5 dB hot; white noise at 64 kbit/s per channel
+ *    measures about +3 dB per band), while the substituted
+ *    band's energy is exact by construction. A coded band is
+ *    substituted in one of two zones: its waveform is
+ *    already worse than the substitution itself (band SNR
+ *    below -3 dB; a substituted band's sample error is
+ *    exactly twice the band energy, a -3.01 dB band SNR, by
+ *    construction), or its waveform is poor (SNR at most
+ *    +1 dB) and its energy error exceeds
+ *    AAC_PNS_ENERGY_ERR_DB (2 dB). Energy error alone does
+ *    not suffice: at 128 kbit/s per channel many noise bands
+ *    carry a ~1 dB energy bias while coded at +10 dB SNR,
+ *    and substituting those measured a 6 dB sample-SNR loss
+ *    for a 1 dB energy gain. The substitution must also
+ *    free more spectral bits than its noise chain costs; a
+ *    dropped band (a spectral hole, the worst energy error
+ *    of all) frees nothing, so it is substituted only out
+ *    of the frame's unspent headroom -- an earlier gate that
+ *    substituted dropped bands unconditionally measured a
+ *    2.6 dB loss on dual-mono tones at 64 kbit/s per
+ *    channel, whose chain bits came out of the tonal bands'
+ *    budget. For short groups a stationarity guard keeps a
+ *    click -- flat-spectred, but concentrated in one window
+ *    of its group -- from being smeared across both windows
+ *    by the group's single shared noise value.
+ *    PNS is decided per
+ *    channel before M/S, and the two are mutually exclusive
+ *    per band: an M/S decision never touches a band that is
+ *    PNS in either channel. Bands that pass the flatness
+ *    criterion are excluded from the TNS LPC analysis (their
+ *    lines are zeroed in the analysis copy), so a noise band
+ *    inside the TNS region does not steer the filter fit --
+ *    unless the eligible bands carry more than half the
+ *    region's energy, in which case the fit uses the full
+ *    spectrum: a fit steered by the remaining sliver (and by
+ *    the artificial edge at the first excluded band) measured
+ *    as TNS silently switching itself off on a sawtooth
+ *    pattern's onset frame. The
+ *    config's pns_mode can instead disable PNS entirely (the
+ *    pre-PNS behaviour, bit-identical) or substitute every
+ *    flatness-passing band regardless of its coded quality
+ *    (tests and diagnostics).
+ *  - No pulse data, no gain control, no LTP.
  *  - Spectral data uses the Huffman codebooks 1..11: each
  *    scalefactor band selects, per frame, the legal book with the
  *    lowest actual bit cost for its quantized values (the quad
@@ -202,6 +274,13 @@ enum {
     RIN_MEDIA_AAC_MS_FORCE = 2     /* M/S on every legal band */
 };
 
+/* PNS policy for RinMediaAacEncodeConfigV1.pns_mode. */
+enum {
+    RIN_MEDIA_AAC_PNS_AUTO = 0,     /* flatness + coded-quality gates */
+    RIN_MEDIA_AAC_PNS_OFF = 1,      /* never substitute (pre-PNS) */
+    RIN_MEDIA_AAC_PNS_FORCE = 2     /* every flatness-passing band */
+};
+
 typedef struct RinMediaAacEncodeConfigV1 {
     uint32_t struct_size;
     uint16_t abi_version;
@@ -212,7 +291,7 @@ typedef struct RinMediaAacEncodeConfigV1 {
     uint32_t window_mode;         /* RIN_MEDIA_AAC_WINDOW_*; 0 = auto */
     uint32_t tns_mode;            /* RIN_MEDIA_AAC_TNS_*; 0 = auto */
     uint32_t ms_mode;             /* RIN_MEDIA_AAC_MS_*; 0 = auto */
-    uint32_t reserved1[1];
+    uint32_t pns_mode;            /* RIN_MEDIA_AAC_PNS_*; 0 = auto */
 } RinMediaAacEncodeConfigV1;
 
 typedef struct RinMediaAacEncoderV1 {
@@ -236,6 +315,7 @@ typedef struct RinMediaAacEncoderV1 {
     uint32_t reservoir_bits;  /* bit reservoir fullness, in bits */
     uint32_t tns_mode;        /* copied from the config at init */
     uint32_t ms_mode;         /* copied from the config at init */
+    uint32_t pns_mode;        /* copied from the config at init */
 } RinMediaAacEncoderV1;
 
 int rin_media_aac_encode_config_valid(

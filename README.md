@@ -358,8 +358,63 @@ the search now verifies its chosen offset against the exact
 byte-rounded frame size and steps up until the frame truly
 fits its budget; the reservoir invariant is guaranteed, not
 empirical.
-Remaining known limits: no PNS or intensity stereo and only
-the simple masking model above, so the pattern still sits
+Perceptual noise substitution landed later the same day
+(2026-12-06, same measurement method). A scalefactor band
+whose MDCT lines measure noise-like (spectral flatness at
+least 0.5; energy-bearing tonal bands measure at most about
+0.35, white-noise bands about 0.70) may be transmitted as
+NOISE_HCB with a noise value in place of spectral data; the
+decoder synthesises the band at exactly the transmitted
+energy (verified against the reference decoder: with PNS
+forced, white noise's per-octave band energies land within
+0.05 dB of the source at both 128 and 64 kbit/s per
+channel, against +3 dB hot per band for the spectral coding
+at 64 kbit/s). The automatic decision is two measured zones
+on the band's coded form at the working allocation: the
+waveform already worse than the substitution itself (band
+SNR below the -3.01 dB break-even of a substituted band's
+exact 2E sample error), or a poor waveform (SNR at most
++1 dB) whose energy is also wrong by more than 2 dB; the
+substitution must additionally free more spectral bits
+than its noise chain costs, a dropped band is substituted
+only out of unspent frame headroom, and a short-window
+stationarity guard keeps clicks (flat-spectred but
+concentrated in one window of a group) from being smeared
+across the group by its shared noise value. Measured: at
+64 kbit/s per channel, white noise's mean per-octave band
+energy deviation improves from 3.1 dB to 0.9 dB (uncorre-
+lated stereo noise from 3.0 dB to 0.5 dB) while its sample
+SNR moves from 1.1 dB to -0.5 dB -- for noise the waveform
+is random either way, so the energy accuracy is the honest
+metric and the sample-SNR cost is stated, not hidden. At
+128 kbit/s per channel the spectral coding's band energies
+are already accurate (0.3 dB) and the automatic decision
+does not engage; no tonal, transient, or joint-stereo
+signal changes at either rate (the click train stays
+28.0 dB, the transient test 50.8 dB). Three interactions
+are worth recording. PNS is decided before M/S and the two
+are mutually exclusive per band. Flatness-eligible bands
+are excluded from the TNS analysis fit only while they
+carry at most half the region's energy: beyond that the
+fit, steered by the remaining sliver, measured as TNS
+silently switching itself off on the pattern's onset
+frame. And because a substituted band's cost is offset-
+independent, PNS can push the offset search over an
+allocation cliff it would otherwise land inside (the
+pattern's first frame at 64 kbit/s collapsed from 331 to
+92 bytes in an early version); an automatic-mode fallback
+now compares the PNS path's measured distortion against a
+no-PNS re-run whenever the PNS frame both underspends its
+budget badly and spends less than the pre-PNS frame, and
+keeps the better one, while a starved-budget repair
+un-substitutes bands from the top until the frame fits
+its budget exactly. Forced-off output is bit-identical to
+the pre-PNS encoder, forced-short frames with PNS in auto
+and force modes decode with zero errors, and the reservoir
+invariants were re-verified under PNS in auto and force
+modes and with M/S and PNS both automatic.
+Remaining known limits: no intensity stereo and only the
+simple masking model above, so the pattern still sits
 below a full encoder's 41.2 dB; the remaining gap is the
 allocation model (a per-band peak rule with a single global
 offset search), not bit starvation.
