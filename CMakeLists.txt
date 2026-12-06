@@ -9,6 +9,7 @@ project(librinmedia C)
 # tested on any host toolchain.
 add_library(rinmedia STATIC
     rinmedia_aac.c
+    rinmedia_aac_encode.c
     rinmedia_capabilities.c
     rinmedia_demux.c
     rinmedia_flac.c
@@ -18,6 +19,9 @@ add_library(rinmedia STATIC
 )
 target_include_directories(rinmedia PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(rinmedia PUBLIC c_std_11)
+if(UNIX)
+    target_link_libraries(rinmedia PUBLIC m)
+endif()
 
 include(CTest)
 if(BUILD_TESTING)
@@ -28,5 +32,10 @@ if(BUILD_TESTING)
     target_link_libraries(test_mp4_mux PRIVATE rinmedia)
     add_test(NAME mp4_mux COMMAND test_mp4_mux
              ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_mux.mp4
-             ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_mux_av.mp4)
+             ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_mux_av.mp4
+             ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_mux_aac.mp4)
+    add_executable(test_aac_encode tests/test_aac_encode.c)
+    target_link_libraries(test_aac_encode PRIVATE rinmedia)
+    add_test(NAME aac_encode COMMAND test_aac_encode
+             ${CMAKE_CURRENT_BINARY_DIR})
 endif()

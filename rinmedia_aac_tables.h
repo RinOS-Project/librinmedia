@@ -1,0 +1,231 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef RIN_MEDIA_AAC_TABLES_H
+#define RIN_MEDIA_AAC_TABLES_H
+
+#include <stdint.h>
+
+/* Normative constant tables of ISO/IEC 14496-3 (AAC), reproduced as
+ * data: the scalefactor-band offsets for 1024-line long windows, the
+ * scalefactor Huffman code table (index = difference + 60), and the
+ * spectral Huffman codebook 11 (index = magnitude0 * 17 + magnitude1,
+ * magnitudes 0..16, 16 = escape marker). These are the standard's
+ * fixed constants, not implementation code; the encoder logic in
+ * rinmedia_aac_encode.c is an original implementation that only
+ * reads them. Short-window tables are intentionally absent: this
+ * encoder subset uses long windows only. */
+
+/* Sampling-index -> scalefactor band table selector. Indices follow
+ * the MPEG-4 sampling frequency index (0 = 96000 ... 12 = 7350). */
+static const uint8_t rin_aac_swb_table_for_index[13] = {
+    0, 0, 1, 2, 2, 3, 4, 4, 5, 5, 5, 6, 6
+};
+static const uint8_t rin_aac_num_swb_1024[13] = {
+    41, 41, 47, 49, 49, 51, 47, 47, 43, 43, 43, 40, 40
+};
+
+static const uint16_t rin_aac_swb_0[42] = {
+    0, 4, 8, 12, 16, 20, 24, 28,
+    32, 36, 40, 44, 48, 52, 56, 64,
+    72, 80, 88, 96, 108, 120, 132, 144,
+    156, 172, 188, 212, 240, 276, 320, 384,
+    448, 512, 576, 640, 704, 768, 832, 896,
+    960, 1024,
+};
+
+static const uint16_t rin_aac_swb_1[48] = {
+    0, 4, 8, 12, 16, 20, 24, 28,
+    32, 36, 40, 44, 48, 52, 56, 64,
+    72, 80, 88, 100, 112, 124, 140, 156,
+    172, 192, 216, 240, 268, 304, 344, 384,
+    424, 464, 504, 544, 584, 624, 664, 704,
+    744, 784, 824, 864, 904, 944, 984, 1024,
+};
+
+static const uint16_t rin_aac_swb_2[50] = {
+    0, 4, 8, 12, 16, 20, 24, 28,
+    32, 36, 40, 48, 56, 64, 72, 80,
+    88, 96, 108, 120, 132, 144, 160, 176,
+    196, 216, 240, 264, 292, 320, 352, 384,
+    416, 448, 480, 512, 544, 576, 608, 640,
+    672, 704, 736, 768, 800, 832, 864, 896,
+    928, 1024,
+};
+
+static const uint16_t rin_aac_swb_3[52] = {
+    0, 4, 8, 12, 16, 20, 24, 28,
+    32, 36, 40, 48, 56, 64, 72, 80,
+    88, 96, 108, 120, 132, 144, 160, 176,
+    196, 216, 240, 264, 292, 320, 352, 384,
+    416, 448, 480, 512, 544, 576, 608, 640,
+    672, 704, 736, 768, 800, 832, 864, 896,
+    928, 960, 992, 1024,
+};
+
+static const uint16_t rin_aac_swb_4[48] = {
+    0, 4, 8, 12, 16, 20, 24, 28,
+    32, 36, 40, 44, 52, 60, 68, 76,
+    84, 92, 100, 108, 116, 124, 136, 148,
+    160, 172, 188, 204, 220, 240, 260, 284,
+    308, 336, 364, 396, 432, 468, 508, 552,
+    600, 652, 704, 768, 832, 896, 960, 1024,
+};
+
+static const uint16_t rin_aac_swb_5[44] = {
+    0, 8, 16, 24, 32, 40, 48, 56,
+    64, 72, 80, 88, 100, 112, 124, 136,
+    148, 160, 172, 184, 196, 212, 228, 244,
+    260, 280, 300, 320, 344, 368, 396, 424,
+    456, 492, 532, 572, 616, 664, 716, 772,
+    832, 896, 960, 1024,
+};
+
+static const uint16_t rin_aac_swb_6[41] = {
+    0, 12, 24, 36, 48, 60, 72, 84,
+    96, 108, 120, 132, 144, 156, 172, 188,
+    204, 220, 236, 252, 268, 288, 308, 328,
+    348, 372, 396, 420, 448, 476, 508, 544,
+    580, 620, 664, 712, 764, 820, 880, 944,
+    1024,
+};
+
+static const uint16_t* const rin_aac_swb_offset_1024[7] = {
+    rin_aac_swb_0, rin_aac_swb_1, rin_aac_swb_2, rin_aac_swb_3,
+    rin_aac_swb_4, rin_aac_swb_5, rin_aac_swb_6
+};
+
+static const uint32_t rin_aac_sf_code[121] = {
+    0x3ffe8, 0x3ffe6, 0x3ffe7, 0x3ffe5, 0x7fff5, 0x7fff1,
+    0x7ffed, 0x7fff6, 0x7ffee, 0x7ffef, 0x7fff0, 0x7fffc,
+    0x7fffd, 0x7ffff, 0x7fffe, 0x7fff7, 0x7fff8, 0x7fffb,
+    0x7fff9, 0x3ffe4, 0x7fffa, 0x3ffe3, 0x1ffef, 0x1fff0,
+    0x0fff5, 0x1ffee, 0x0fff2, 0x0fff3, 0x0fff4, 0x0fff1,
+    0x07ff6, 0x07ff7, 0x03ff9, 0x03ff5, 0x03ff7, 0x03ff3,
+    0x03ff6, 0x03ff2, 0x01ff7, 0x01ff5, 0x00ff9, 0x00ff7,
+    0x00ff6, 0x007f9, 0x00ff4, 0x007f8, 0x003f9, 0x003f7,
+    0x003f5, 0x001f8, 0x001f7, 0x000fa, 0x000f8, 0x000f6,
+    0x00079, 0x0003a, 0x00038, 0x0001a, 0x0000b, 0x00004,
+    0x00000, 0x0000a, 0x0000c, 0x0001b, 0x00039, 0x0003b,
+    0x00078, 0x0007a, 0x000f7, 0x000f9, 0x001f6, 0x001f9,
+    0x003f4, 0x003f6, 0x003f8, 0x007f5, 0x007f4, 0x007f6,
+    0x007f7, 0x00ff5, 0x00ff8, 0x01ff4, 0x01ff6, 0x01ff8,
+    0x03ff8, 0x03ff4, 0x0fff0, 0x07ff4, 0x0fff6, 0x07ff5,
+    0x3ffe2, 0x7ffd9, 0x7ffda, 0x7ffdb, 0x7ffdc, 0x7ffdd,
+    0x7ffde, 0x7ffd8, 0x7ffd2, 0x7ffd3, 0x7ffd4, 0x7ffd5,
+    0x7ffd6, 0x7fff2, 0x7ffdf, 0x7ffe7, 0x7ffe8, 0x7ffe9,
+    0x7ffea, 0x7ffeb, 0x7ffe6, 0x7ffe0, 0x7ffe1, 0x7ffe2,
+    0x7ffe3, 0x7ffe4, 0x7ffe5, 0x7ffd7, 0x7ffec, 0x7fff4,
+    0x7fff3,
+};
+
+static const uint8_t rin_aac_sf_bits[121] = {
+    18, 18, 18, 18, 19, 19, 19, 19,
+    19, 19, 19, 19, 19, 19, 19, 19,
+    19, 19, 19, 18, 19, 18, 17, 17,
+    16, 17, 16, 16, 16, 16, 15, 15,
+    14, 14, 14, 14, 14, 14, 13, 13,
+    12, 12, 12, 11, 12, 11, 10, 10,
+    10, 9, 9, 8, 8, 8, 7, 6,
+    6, 5, 4, 3, 1, 4, 4, 5,
+    6, 6, 7, 7, 8, 8, 9, 9,
+    10, 10, 10, 11, 11, 11, 11, 12,
+    12, 13, 13, 13, 14, 14, 16, 15,
+    16, 15, 18, 19, 19, 19, 19, 19,
+    19, 19, 19, 19, 19, 19, 19, 19,
+    19, 19, 19, 19, 19, 19, 19, 19,
+    19, 19, 19, 19, 19, 19, 19, 19,
+    19,
+};
+
+static const uint16_t rin_aac_cb11_code[289] = {
+    0x000, 0x006, 0x019, 0x03d, 0x09c, 0x0c6,
+    0x1a7, 0x390, 0x3c2, 0x3df, 0x7e6, 0x7f3,
+    0xffb, 0x7ec, 0xffa, 0xffe, 0x38e, 0x005,
+    0x001, 0x008, 0x014, 0x037, 0x042, 0x092,
+    0x0af, 0x191, 0x1a5, 0x1b5, 0x39e, 0x3c0,
+    0x3a2, 0x3cd, 0x7d6, 0x0ae, 0x017, 0x007,
+    0x009, 0x018, 0x039, 0x040, 0x08e, 0x0a3,
+    0x0b8, 0x199, 0x1ac, 0x1c1, 0x3b1, 0x396,
+    0x3be, 0x3ca, 0x09d, 0x03c, 0x015, 0x016,
+    0x01a, 0x03b, 0x044, 0x091, 0x0a5, 0x0be,
+    0x196, 0x1ae, 0x1b9, 0x3a1, 0x391, 0x3a5,
+    0x3d5, 0x094, 0x09a, 0x036, 0x038, 0x03a,
+    0x041, 0x08c, 0x09b, 0x0b0, 0x0c3, 0x19e,
+    0x1ab, 0x1bc, 0x39f, 0x38f, 0x3a9, 0x3cf,
+    0x093, 0x0bf, 0x03e, 0x03f, 0x043, 0x045,
+    0x09e, 0x0a7, 0x0b9, 0x194, 0x1a2, 0x1ba,
+    0x1c3, 0x3a6, 0x3a7, 0x3bb, 0x3d4, 0x09f,
+    0x1a0, 0x08f, 0x08d, 0x090, 0x098, 0x0a6,
+    0x0b6, 0x0c4, 0x19f, 0x1af, 0x1bf, 0x399,
+    0x3bf, 0x3b4, 0x3c9, 0x3e7, 0x0a8, 0x1b6,
+    0x0ab, 0x0a4, 0x0aa, 0x0b2, 0x0c2, 0x0c5,
+    0x198, 0x1a4, 0x1b8, 0x38c, 0x3a4, 0x3c4,
+    0x3c6, 0x3dd, 0x3e8, 0x0ad, 0x3af, 0x192,
+    0x0bd, 0x0bc, 0x18e, 0x197, 0x19a, 0x1a3,
+    0x1b1, 0x38d, 0x398, 0x3b7, 0x3d3, 0x3d1,
+    0x3db, 0x7dd, 0x0b4, 0x3de, 0x1a9, 0x19b,
+    0x19c, 0x1a1, 0x1aa, 0x1ad, 0x1b3, 0x38b,
+    0x3b2, 0x3b8, 0x3ce, 0x3e1, 0x3e0, 0x7d2,
+    0x7e5, 0x0b7, 0x7e3, 0x1bb, 0x1a8, 0x1a6,
+    0x1b0, 0x1b2, 0x1b7, 0x39b, 0x39a, 0x3ba,
+    0x3b5, 0x3d6, 0x7d7, 0x3e4, 0x7d8, 0x7ea,
+    0x0ba, 0x7e8, 0x3a0, 0x1bd, 0x1b4, 0x38a,
+    0x1c4, 0x392, 0x3aa, 0x3b0, 0x3bc, 0x3d7,
+    0x7d4, 0x7dc, 0x7db, 0x7d5, 0x7f0, 0x0c1,
+    0x7fb, 0x3c8, 0x3a3, 0x395, 0x39d, 0x3ac,
+    0x3ae, 0x3c5, 0x3d8, 0x3e2, 0x3e6, 0x7e4,
+    0x7e7, 0x7e0, 0x7e9, 0x7f7, 0x190, 0x7f2,
+    0x393, 0x1be, 0x1c0, 0x394, 0x397, 0x3ad,
+    0x3c3, 0x3c1, 0x3d2, 0x7da, 0x7d9, 0x7df,
+    0x7eb, 0x7f4, 0x7fa, 0x195, 0x7f8, 0x3bd,
+    0x39c, 0x3ab, 0x3a8, 0x3b3, 0x3b9, 0x3d0,
+    0x3e3, 0x3e5, 0x7e2, 0x7de, 0x7ed, 0x7f1,
+    0x7f9, 0x7fc, 0x193, 0xffd, 0x3dc, 0x3b6,
+    0x3c7, 0x3cc, 0x3cb, 0x3d9, 0x3da, 0x7d3,
+    0x7e1, 0x7ee, 0x7ef, 0x7f5, 0x7f6, 0xffc,
+    0xfff, 0x19d, 0x1c2, 0x0b5, 0x0a1, 0x096,
+    0x097, 0x095, 0x099, 0x0a0, 0x0a2, 0x0ac,
+    0x0a9, 0x0b1, 0x0b3, 0x0bb, 0x0c0, 0x18f,
+    0x004,
+};
+
+static const uint8_t rin_aac_cb11_bits[289] = {
+    4, 5, 6, 7, 8, 8, 9, 10,
+    10, 10, 11, 11, 12, 11, 12, 12,
+    10, 5, 4, 5, 6, 7, 7, 8,
+    8, 9, 9, 9, 10, 10, 10, 10,
+    11, 8, 6, 5, 5, 6, 7, 7,
+    8, 8, 8, 9, 9, 9, 10, 10,
+    10, 10, 8, 7, 6, 6, 6, 7,
+    7, 8, 8, 8, 9, 9, 9, 10,
+    10, 10, 10, 8, 8, 7, 7, 7,
+    7, 8, 8, 8, 8, 9, 9, 9,
+    10, 10, 10, 10, 8, 8, 7, 7,
+    7, 7, 8, 8, 8, 9, 9, 9,
+    9, 10, 10, 10, 10, 8, 9, 8,
+    8, 8, 8, 8, 8, 8, 9, 9,
+    9, 10, 10, 10, 10, 10, 8, 9,
+    8, 8, 8, 8, 8, 8, 9, 9,
+    9, 10, 10, 10, 10, 10, 10, 8,
+    10, 9, 8, 8, 9, 9, 9, 9,
+    9, 10, 10, 10, 10, 10, 10, 11,
+    8, 10, 9, 9, 9, 9, 9, 9,
+    9, 10, 10, 10, 10, 10, 10, 11,
+    11, 8, 11, 9, 9, 9, 9, 9,
+    9, 10, 10, 10, 10, 10, 11, 10,
+    11, 11, 8, 11, 10, 9, 9, 10,
+    9, 10, 10, 10, 10, 10, 11, 11,
+    11, 11, 11, 8, 11, 10, 10, 10,
+    10, 10, 10, 10, 10, 10, 10, 11,
+    11, 11, 11, 11, 9, 11, 10, 9,
+    9, 10, 10, 10, 10, 10, 10, 11,
+    11, 11, 11, 11, 11, 9, 11, 10,
+    10, 10, 10, 10, 10, 10, 10, 10,
+    11, 11, 11, 11, 11, 11, 9, 12,
+    10, 10, 10, 10, 10, 10, 10, 11,
+    11, 11, 11, 11, 11, 12, 12, 9,
+    9, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 9,
+    5,
+};
+
+#endif /* RIN_MEDIA_AAC_TABLES_H */

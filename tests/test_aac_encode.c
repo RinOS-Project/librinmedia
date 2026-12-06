@@ -1,0 +1,388 @@
+/* SPDX-License-Identifier: MIT */
+/* Standalone checks for the AAC-LC encoder (rinmedia_aac_encode.c):
+ * config validation, AudioSpecificConfig round-trip through this
+ * library's own ASC inspect, failure-atomic output handling,
+ * determinism, per-frame bitrate caps, ADTS header shape, and a set
+ * of deterministic test signals written as .adts + source .pcm
+ * pairs (argv[1] = output directory). Bitstream conformance and
+ * fidelity (reference-decoder SNR per signal) are verified
+ * separately against those files with the reference decoder, the
+ * same split the MP4 muxer test uses. */
+#include "rinmedia_aac.h"
+#include "rinmedia_aac_encode.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int checks = 0;
+static int failures = 0;
+
+#define CHECK(cond) do { \
+    ++checks; \
+    if (!(cond)) { ++failures; \
+        printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } \
+} while (0)
+
+static RinMediaAacEncodeConfigV1 make_config(uint32_t rate,
+                                             uint32_t channels,
+                                             uint32_t bitrate)
+{
+    RinMediaAacEncodeConfigV1 cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.struct_size = sizeof cfg;
+    cfg.abi_version = RIN_MEDIA_AAC_ENCODE_ABI_V1;
+    cfg.sample_rate = rate;
+    cfg.channels = channels;
+    cfg.bitrate_per_channel = bitrate;
+    return cfg;
+}
+
+typedef struct TestEncoder {
+    RinMediaAacEncoderV1 enc;
+    uint8_t* scratch;
+} TestEncoder;
+
+static int test_encoder_init(TestEncoder* te, uint32_t rate,
+                             uint32_t channels, uint32_t bitrate)
+{
+    RinMediaAacEncodeConfigV1 cfg = make_config(rate, channels, bitrate);
+    size_t need = rin_media_aac_encode_scratch_size(&cfg);
+    memset(te, 0, sizeof *te);
+    te->scratch = (uint8_t*)malloc(need != 0u ? need : 1u);
+    if (te->scratch == NULL) return -1;
+    return rin_media_aac_encode_init(&te->enc, &cfg, te->scratch, need);
+}
+
+/* ---- signal generators (deterministic; normalized double) ---- */
+
+static double gen_sample(int kind, int ch, long n, uint32_t rate)
+{
+    const double t = (double)n / (double)rate;
+    switch (kind) {
+    case 0: /* silence */
+        return 0.0;
+    case 1: /* 1 kHz sine, -6 dBFS */
+        return 0.5 * sin(2.0 * 3.141592653589793 * 1000.0 * t);
+    case 2: /* stereo: L 440 Hz -6 dB, R 1760 Hz -12 dB */
+        return ch == 0 ?
+            0.5 * sin(2.0 * 3.141592653589793 * 440.0 * t) :
+            0.25 * sin(2.0 * 3.141592653589793 * 1760.0 * t);
+    case 3: /* log sweep 200 -> 12000 Hz over the signal, -6 dB */
+        {
+            double dur = 16.0 * 1024.0 / (double)rate;
+            double f = 200.0 * pow(60.0, t / dur);
+            double phase = 2.0 * 3.141592653589793 * 200.0 * dur /
+                log(60.0) * (pow(60.0, t / dur) - 1.0) /
+                (2.0 * 3.141592653589793);
+            (void)phase;
+            /* instantaneous phase by integrating frequency */
+            {
+                double ph = 2.0 * 3.141592653589793 * 200.0 *
+                    (dur / log(60.0)) * (pow(60.0, t / dur) - 1.0);
+                (void)f;
+                return 0.5 * sin(ph);
+            }
+        }
+    case 4: /* click train: impulse every 2048 samples */
+        return (n % 2048) == 0 ? 0.9 : 0.0;
+    case 5: /* 300 Hz sine near full scale */
+        return 0.94 * sin(2.0 * 3.141592653589793 * 300.0 * t);
+    case 6: /* 1 kHz sine at -60 dBFS */
+        return 0.001 * sin(2.0 * 3.141592653589793 * 1000.0 * t);
+    default:
+        return 0.0;
+    }
+}
+
+static void fill_pcm(int16_t* pcm, int kind, uint32_t channels,
+                     uint32_t rate, long first, int count)
+{
+    int i;
+    uint32_t ch;
+    for (i = 0; i < count; ++i) {
+        for (ch = 0u; ch < channels; ++ch) {
+            double v = gen_sample(kind, (int)ch, first + i, rate);
+            long s = lrint(v * 32767.0);
+            if (s > 32767) s = 32767;
+            if (s < -32768) s = -32768;
+            pcm[(size_t)i * channels + ch] = (int16_t)s;
+        }
+    }
+}
+
+static int write_file(const char* dir, const char* name,
+                      const void* data, size_t bytes)
+{
+    char path[1024];
+    FILE* f;
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    f = fopen(path, "wb");
+    if (f == NULL) return -1;
+    if (bytes != 0u && fwrite(data, 1u, bytes, f) != bytes) {
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    return 0;
+}
+
+/* Encode `frames` frames of a generated signal, appending ADTS
+ * packets to adts (capacity-checked by the caller) and the source
+ * PCM to pcm_out. Returns 0 or a negative status. */
+static int encode_signal(TestEncoder* te, int kind, uint32_t channels,
+                         uint32_t rate, int frames,
+                         uint8_t* adts, size_t adts_cap, size_t* adts_len,
+                         int16_t* pcm_out)
+{
+    int i;
+    *adts_len = 0u;
+    for (i = 0; i < frames; ++i) {
+        int16_t frame[2048];
+        size_t written = 0u;
+        int status;
+        fill_pcm(frame, kind, channels, rate, (long)i * 1024, 1024);
+        memcpy(pcm_out + (size_t)i * 1024 * channels, frame,
+               1024u * channels * sizeof(int16_t));
+        status = rin_media_aac_encode_adts_frame(
+            &te->enc, frame, adts + *adts_len, adts_cap - *adts_len,
+            &written);
+        if (status != RIN_MEDIA_AAC_ENCODE_OK) return status;
+        *adts_len += written;
+    }
+    return 0;
+}
+
+int main(int argc, char** argv)
+{
+    const char* dir = argc > 1 ? argv[1] : ".";
+    RinMediaAacEncodeConfigV1 cfg;
+    TestEncoder te;
+    uint8_t asc[4];
+    RinMediaAacConfigV1 parsed;
+    int asc_len;
+
+    /* ---- config validation ---- */
+    cfg = make_config(48000u, 2u, 0u);
+    CHECK(rin_media_aac_encode_config_valid(&cfg) == 1);
+    CHECK(rin_media_aac_encode_scratch_size(&cfg) > 0u);
+    cfg = make_config(44100u, 1u, 96000u);
+    CHECK(rin_media_aac_encode_config_valid(&cfg) == 1);
+    cfg = make_config(12345u, 2u, 0u);
+    CHECK(rin_media_aac_encode_config_valid(&cfg) == 0);
+    CHECK(rin_media_aac_encode_scratch_size(&cfg) == 0u);
+    cfg = make_config(48000u, 3u, 0u);
+    CHECK(rin_media_aac_encode_config_valid(&cfg) == 0);
+    cfg = make_config(48000u, 2u, 100u);
+    CHECK(rin_media_aac_encode_config_valid(&cfg) == 0);
+    cfg = make_config(48000u, 2u, 0u);
+    cfg.abi_version = 99u;
+    CHECK(rin_media_aac_encode_config_valid(&cfg) == 0);
+
+    /* ---- init failure modes ---- */
+    cfg = make_config(48000u, 2u, 0u);
+    {
+        uint8_t tiny[16];
+        RinMediaAacEncoderV1 enc;
+        CHECK(rin_media_aac_encode_init(&enc, &cfg, tiny,
+                                        sizeof tiny) ==
+              RIN_MEDIA_AAC_ENCODE_LIMIT);
+        CHECK(rin_media_aac_encode_init(&enc, &cfg, NULL, 0u) ==
+              RIN_MEDIA_AAC_ENCODE_INVALID);
+    }
+
+    /* ---- AudioSpecificConfig round-trip via the ASC inspect ---- */
+    asc_len = rin_media_aac_encode_audio_specific_config(
+        &cfg, asc, sizeof asc);
+    CHECK(asc_len == 2);
+    memset(&parsed, 0, sizeof parsed);
+    CHECK(rin_media_aac_config_inspect(asc, (size_t)asc_len, &parsed,
+                                       sizeof parsed) ==
+          RIN_MEDIA_AAC_CONFIG_OK);
+    CHECK(parsed.audio_object_type == 2u);
+    CHECK(parsed.sample_rate_hz == 48000u);
+    CHECK(parsed.channel_configuration == 2u);
+    CHECK(parsed.channel_count == 2u);
+    cfg = make_config(44100u, 1u, 0u);
+    asc_len = rin_media_aac_encode_audio_specific_config(
+        &cfg, asc, sizeof asc);
+    CHECK(asc_len == 2);
+    memset(&parsed, 0, sizeof parsed);
+    CHECK(rin_media_aac_config_inspect(asc, (size_t)asc_len, &parsed,
+                                       sizeof parsed) ==
+          RIN_MEDIA_AAC_CONFIG_OK);
+    CHECK(parsed.sample_rate_hz == 44100u);
+    CHECK(parsed.channel_count == 1u);
+
+    /* ---- basic encode: silence, determinism, failure atomicity -- */
+    CHECK(test_encoder_init(&te, 48000u, 2u, 0u) ==
+          RIN_MEDIA_AAC_ENCODE_OK);
+    {
+        int16_t silence[2048];
+        uint8_t out1[4096], out2[4096], tiny[4];
+        size_t w1 = 0u, w2 = 0u, wt = 77u;
+        TestEncoder te2;
+        memset(silence, 0, sizeof silence);
+        CHECK(rin_media_aac_encode_frame(&te.enc, silence, out1,
+                                         sizeof out1, &w1) ==
+              RIN_MEDIA_AAC_ENCODE_OK);
+        CHECK(w1 > 0u && w1 <= 64u); /* silent frame stays tiny */
+        CHECK(rin_media_aac_encode_frame(&te.enc, silence, tiny,
+                                         sizeof tiny, &wt) ==
+              RIN_MEDIA_AAC_ENCODE_OUTPUT_TOO_SMALL);
+        CHECK(wt == 0u);
+        /* State unchanged by the failed call: the next frame from
+         * this encoder equals the second frame of a fresh encoder
+         * that encoded the same first frame. */
+        CHECK(test_encoder_init(&te2, 48000u, 2u, 0u) ==
+              RIN_MEDIA_AAC_ENCODE_OK);
+        CHECK(rin_media_aac_encode_frame(&te2.enc, silence, out2,
+                                         sizeof out2, &w2) ==
+              RIN_MEDIA_AAC_ENCODE_OK);
+        CHECK(w2 == w1 && memcmp(out1, out2, w1) == 0); /* determinism */
+        CHECK(rin_media_aac_encode_frame(&te.enc, silence, out1,
+                                         sizeof out1, &w1) ==
+              RIN_MEDIA_AAC_ENCODE_OK);
+        CHECK(rin_media_aac_encode_frame(&te2.enc, silence, out2,
+                                         sizeof out2, &w2) ==
+              RIN_MEDIA_AAC_ENCODE_OK);
+        CHECK(w1 == w2 && memcmp(out1, out2, w1) == 0);
+        free(te2.scratch);
+    }
+
+    /* ---- ADTS header shape ---- */
+    {
+        int16_t frame[2048];
+        uint8_t out[8192];
+        size_t w = 0u;
+        fill_pcm(frame, 1, 2u, 48000u, 0, 1024);
+        CHECK(rin_media_aac_encode_adts_frame(&te.enc, frame, out,
+                                              sizeof out, &w) ==
+              RIN_MEDIA_AAC_ENCODE_OK);
+        CHECK(w > 7u);
+        CHECK(out[0] == 0xffu && (out[1] & 0xf0u) == 0xf0u);
+        {
+            size_t flen = ((size_t)(out[3] & 0x3u) << 11) |
+                          ((size_t)out[4] << 3) |
+                          ((size_t)out[5] >> 5);
+            CHECK(flen == w);
+        }
+        CHECK(((out[2] >> 2) & 0xfu) == 3u); /* sampling index 48k */
+        CHECK((((out[2] & 1u) << 2) | (out[3] >> 6)) == 2u);
+    }
+    free(te.scratch);
+
+    /* ---- per-frame bitrate cap under noise at minimum bitrate -- */
+    CHECK(test_encoder_init(&te, 48000u, 2u, 6000u) ==
+          RIN_MEDIA_AAC_ENCODE_OK);
+    {
+        int16_t frame[2048];
+        uint8_t out[8192];
+        size_t w = 0u;
+        uint32_t state = 0x12345678u;
+        int i, f;
+        for (f = 0; f < 4; ++f) {
+            for (i = 0; i < 2048; ++i) {
+                state = state * 1664525u + 1013904223u;
+                frame[i] = (int16_t)(state >> 17);
+            }
+            CHECK(rin_media_aac_encode_frame(&te.enc, frame, out,
+                                             sizeof out, &w) ==
+                  RIN_MEDIA_AAC_ENCODE_OK);
+            /* budget: 6000 * 2ch * 1024 / 48000 = 256 bits, plus
+             * byte alignment slack */
+            CHECK(w * 8u <= 256u + 7u);
+        }
+    }
+    free(te.scratch);
+
+    /* ---- signal files for reference-decoder verification ---- */
+    {
+        static const struct {
+            const char* name;
+            int kind;
+            uint32_t rate;
+            uint32_t channels;
+            uint32_t bitrate;
+            int frames;
+        } signals[] = {
+            { "silence",       0, 48000u, 2u, 64000u,  8 },
+            { "sine1k",        1, 48000u, 2u, 128000u, 16 },
+            { "sine_stereo",   2, 48000u, 2u, 128000u, 16 },
+            { "sweep",         3, 48000u, 1u, 96000u,  16 },
+            { "clicks",        4, 48000u, 2u, 96000u,  16 },
+            { "fullscale",     5, 48000u, 2u, 128000u, 16 },
+            { "lowlevel",      6, 48000u, 2u, 128000u, 16 },
+            { "mono44",        1, 44100u, 1u, 128000u, 16 },
+        };
+        size_t s;
+        for (s = 0u; s < sizeof signals / sizeof signals[0]; ++s) {
+            uint8_t* adts = (uint8_t*)malloc(1u << 20);
+            int16_t* pcm = (int16_t*)malloc(
+                (size_t)signals[s].frames * 1024u * 2u *
+                sizeof(int16_t));
+            size_t adts_len = 0u;
+            char name[128];
+            CHECK(test_encoder_init(&te, signals[s].rate,
+                                    signals[s].channels,
+                                    signals[s].bitrate) ==
+                  RIN_MEDIA_AAC_ENCODE_OK);
+            CHECK(encode_signal(&te, signals[s].kind,
+                                signals[s].channels, signals[s].rate,
+                                signals[s].frames, adts, 1u << 20,
+                                &adts_len, pcm) == 0);
+            snprintf(name, sizeof name, "aac_%s.adts", signals[s].name);
+            CHECK(write_file(dir, name, adts, adts_len) == 0);
+            snprintf(name, sizeof name, "aac_%s.pcm", signals[s].name);
+            CHECK(write_file(dir, name, pcm,
+                             (size_t)signals[s].frames * 1024u *
+                             signals[s].channels *
+                             sizeof(int16_t)) == 0);
+            free(adts);
+            free(pcm);
+            free(te.scratch);
+        }
+    }
+
+    /* ---- non-multiple-of-1024 stream: 10000 samples, last frame
+     * zero-padded by the caller per the documented contract ---- */
+    CHECK(test_encoder_init(&te, 48000u, 2u, 128000u) ==
+          RIN_MEDIA_AAC_ENCODE_OK);
+    {
+        uint8_t* adts = (uint8_t*)malloc(1u << 20);
+        int16_t* pcm = (int16_t*)malloc(10000u * 2u * sizeof(int16_t));
+        size_t adts_len = 0u;
+        int i;
+        fill_pcm(pcm, 1, 2u, 48000u, 0, 10000);
+        /* 10 content frames (the last zero-padded past sample
+         * 10000) plus one all-zero flush frame, so the decoded
+         * stream -- delayed by one frame -- carries the whole
+         * 10000-sample signal; see the header's delay note. */
+        for (i = 0; i < 11; ++i) {
+            int16_t frame[2048];
+            size_t w = 0u;
+            memset(frame, 0, sizeof frame);
+            if (i < 9)
+                memcpy(frame, pcm + (size_t)i * 1024 * 2,
+                       1024u * 2u * sizeof(int16_t));
+            else if (i == 9)
+                memcpy(frame, pcm + (size_t)i * 1024 * 2,
+                       (10000u - 9216u) * 2u * sizeof(int16_t));
+            CHECK(rin_media_aac_encode_adts_frame(
+                      &te.enc, frame, adts + adts_len,
+                      (1u << 20) - adts_len, &w) ==
+                  RIN_MEDIA_AAC_ENCODE_OK);
+            adts_len += w;
+        }
+        CHECK(write_file(dir, "aac_odd.adts", adts, adts_len) == 0);
+        CHECK(write_file(dir, "aac_odd.pcm", pcm,
+                         10000u * 2u * sizeof(int16_t)) == 0);
+        free(adts);
+        free(pcm);
+    }
+    free(te.scratch);
+
+    printf("test_aac_encode: checks=%d failures=%d\n", checks, failures);
+    return failures == 0 ? 0 : 1;
+}
