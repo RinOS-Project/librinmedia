@@ -217,9 +217,8 @@ AudioSpecificConfig (which `rinmedia_aac.h`'s inspect parses back).
 The documented subset is deliberately constrained: no
 TNS/PNS/pulse/gain control, no mid/side or intensity stereo (the
 pair is coded as a common-window CPE with independent channels),
-no psychoacoustic model (scalefactor-band peak-based allocation),
-and no bit reservoir (every frame independently fits the
-configured per-channel bitrate). Window switching is implemented
+and no full psychoacoustic model (a deterministic band-energy
+masking model steers the scalefactors; see below). Window switching is implemented
 (added 2026-12-06): the full window-sequence machinery with
 128-line short windows grouped in pairs, driven by an energy-surge
 transient detector with a decay condition (documented in the
@@ -253,11 +252,38 @@ frame budget still starves it to about 0 dB), white noise
 10.3 dB at 128 kbit/s (was 1.2 dB), and the click
 train 9.2 dB (was -0.4 dB with book 11 only). The tonal signals
 above decode bit-identically to the book-11-only revision.
-Remaining known limits: no psychoacoustic model and no bit
-reservoir, so dense spectra still sit well below a full
-encoder's figures (FFmpeg's own encoder measures 41.2 dB on the
-sawtooth pattern); a hard mid-signal truncation smears over the
-final frame before the cut. ASan/UBSan runs of the standalone
+A bit reservoir and masking-threshold allocation landed later
+the same day (2026-12-06, same measurement method). The
+reservoir banks the per-frame average minus the actual frame
+size (capacity: the 6144 bits-per-channel hard maximum minus
+the average; a frame never exceeds the hard maximum and the
+cumulative spend never exceeds frames * average), and the
+allocation raises each band's scalefactor by its discounted,
+share-weighted energy-to-mask ratio (spreading decay 0.30 per
+band, 2% self-masking, absolute floor; the mask never drops a
+band -- tonal MDCT leakage sits below the masking curve yet
+carries real signal). Measured results: the sawtooth pattern
+improves to 18.6 dB at 128 kbit/s per channel and 9.3 dB at
+64 kbit/s (from 10.6 dB and about 0 dB), white noise to 10.4 dB
+and 1.0 dB (from 10.3 / 0.7 dB -- the reservoir alone measures
+slightly higher on stationary noise, 10.7 dB; the masking
+discount trades a little stationary-noise performance for the
+transient gains), the click train to 17.2 dB with pre-click
+error energy down about 80% from the long-only revision, the
+log sweep to 55.3 dB, and every steady tonal signal is
+unchanged (51.1 dB sine, 54.2 dB full-scale, 31.3 dB at
+-60 dBFS). Saturating content tracks the target bitrate
+closely (white noise averages 99.9% of target at 128 kbit/s
+per channel, 99.7% at 64 kbit/s); cheap content underspends by
+design, since the bitrate is a ceiling, not a quota. A loud
+burst after 32 silence frames spends 1467 bytes on its first
+frame against 654 for the same content from a fresh encoder,
+inside the 1536-byte hard cap. Remaining known limits: no
+TNS/PNS/MS stereo and only the simple masking model above, so
+dense spectra still sit below a full encoder's figures
+(FFmpeg's own encoder measures 41.2 dB on the sawtooth
+pattern); a hard mid-signal truncation smears over the final
+frame before the cut. ASan/UBSan runs of the standalone
 test suite are clean.
 
 `rinmedia_mp4_mux.h` provides an original, allocation-free MP4

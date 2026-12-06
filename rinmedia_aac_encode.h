@@ -42,6 +42,18 @@ extern "C" {
  *    diagnostics). The encoder has no lookahead: decisions use
  *    only the current frame and the overlap history, so the
  *    stream delay is unchanged (see below).
+ *  - Bit reservoir: a frame's bit budget is the per-frame average
+ *    (bitrate * 1024 / sample rate) plus the reservoir fullness.
+ *    The reservoir starts empty, gains the average minus the
+ *    actual frame size after every encoded frame, loses the same
+ *    way on expensive frames, and is capped at the per-frame hard
+ *    maximum (6144 bits per channel) minus the average -- so a
+ *    single frame can never exceed 6144 bits per channel, the
+ *    cumulative spend over any prefix of the stream never exceeds
+ *    (frames * average + initial reservoir), and a decoder buffer
+ *    dimensioned for the standard's per-channel maximum is always
+ *    safe. Cheap content (silence, tones) therefore banks bits
+ *    that a later dense burst can spend.
  *  - No TNS, no PNS, no pulse data, no gain control, no LTP.
  *  - Spectral data uses the Huffman codebooks 1..11: each
  *    scalefactor band selects, per frame, the legal book with the
@@ -54,14 +66,29 @@ extern "C" {
  *    some extra bits for small values -- but the small-value books
  *    are what let dense spectra fit a useful quantization inside
  *    the frame budget at all (see the README's measured SNRs).
- *  - Bit allocation is scalefactor-band energy based: each band's
- *    scalefactor targets a common peak quantized magnitude, bands
- *    whose peak is more than 60 dB below the frame peak (or below
- *    an absolute floor) are dropped, and a single global scalefactor
- *    offset is bisected so the frame fits the configured average
- *    bitrate. There is no bit reservoir: every frame independently
- *    fits the per-frame budget derived from the configured bitrate,
- *    and never exceeds 6144 bits per channel.
+ *  - Bit allocation is masking-threshold driven. Each
+ *    scalefactor band's masking threshold is computed from the
+ *    spectrum itself: the band energies are spread across
+ *    neighbouring bands with a 0.30-per-band exponential decay
+ *    (a band masks its neighbours, less with distance), a band
+ *    masks itself at 2% of its energy (about -17 dB), and an
+ *    absolute floor of (0.05)^2 energy per spectral line keeps
+ *    near-silence masked at any level. A band's scalefactor is
+ *    the band-peak target raised by the band's energy-to-mask
+ *    ratio in scalefactor steps (1 step = 1.505 dB of noise
+ *    energy), discounted by 0.35, weighted by the complement of
+ *    the band's share of the frame energy, and capped at +6
+ *    steps, so quantization noise tracks the masking threshold
+ *    instead of a flat peak rule without starving the bands that
+ *    carry the frame; the global offset bisection then respends
+ *    the saved bits across the whole frame. The mask deliberately never drops a band
+ *    on its own -- the MDCT leakage tail of a tonal signal sits
+ *    below its masking curve yet carries real signal energy, so
+ *    dropping stays with the pre-existing peak gate (bands more
+ *    than 60 dB below the frame peak, or below an absolute
+ *    floor). This is a deliberately simple, deterministic model
+ *    -- band energies and a fixed spreading kernel, no tonality
+ *    estimation -- not a full psychoacoustic model.
  *  - The encoder itself has no lookahead: input frame i (1024
  *    samples per channel) produces output frame i, using zero
  *    history before the first frame. Like every MDCT codec framed
@@ -126,7 +153,8 @@ typedef struct RinMediaAacEncoderV1 {
     int32_t scalefactors[2][64];
     uint32_t prev_window_seq; /* window sequence of the last frame */
     uint32_t window_mode;     /* copied from the config at init */
-    uint32_t reserved[2];
+    uint32_t reservoir_bits;  /* bit reservoir fullness, in bits */
+    uint32_t reserved0;
 } RinMediaAacEncoderV1;
 
 int rin_media_aac_encode_config_valid(

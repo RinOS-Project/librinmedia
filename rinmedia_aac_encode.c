@@ -23,6 +23,69 @@
 #define AAC_DELTA_MIN (-30)
 #define AAC_DELTA_MAX 200
 
+/* Masking model (see the header): exponential spreading of band
+ * energies across neighbouring bands, a self-masking weight, an
+ * absolute per-line energy floor, and the cap on the per-band
+ * scalefactor raise the model may apply. */
+#define AAC_SPREAD_DECAY 0.30
+#define AAC_SELF_MASK 0.02
+#define AAC_ATH_LINE_ENERGY 0.0025 /* (0.05)^2 per spectral line */
+#define AAC_MASK_OFFSET_MAX 6
+#define AAC_MASK_OFFSET_SCALE 0.35
+
+/* Per-band masking thresholds from band energies:
+ *   mask[b] = ATH * width[b] + SELF * E[b]
+ *             + sum over j != b of E[j] * DECAY^|b-j|.
+ * The neighbour sum is evaluated exactly with two linear
+ * recurrences (the left and right partial sums of the exponential
+ * kernel). widths are the band widths in spectral lines. */
+static void compute_band_mask(const double* energy, const int* widths,
+                              int nbands, double* mask)
+{
+    double left[64], right[64];
+    int b;
+    for (b = 0; b < nbands; ++b)
+        left[b] = energy[b] +
+            (b > 0 ? AAC_SPREAD_DECAY * left[b - 1] : 0.0);
+    for (b = nbands - 1; b >= 0; --b)
+        right[b] = energy[b] +
+            (b + 1 < nbands ? AAC_SPREAD_DECAY * right[b + 1] : 0.0);
+    for (b = 0; b < nbands; ++b)
+        mask[b] = AAC_ATH_LINE_ENERGY * (double)widths[b] +
+                  (left[b] + right[b] - 2.0 * energy[b]) +
+                  AAC_SELF_MASK * energy[b];
+}
+
+/* Scalefactor raise for a coded band: the band's energy-to-mask
+ * ratio expressed in scalefactor steps (one step scales the
+ * quantization noise energy by 2^0.5, i.e. 1.505 dB), then
+ * deliberately discounted: scaled by AAC_MASK_OFFSET_SCALE and
+ * by (1 - share), the complement of the band's share of the
+ * frame's total energy, and capped at AAC_MASK_OFFSET_MAX.
+ * The share factor protects a band that IS the frame (a pure
+ * tone's peak): its in-band noise is the frame's measured
+ * fidelity, and the global offset bisection is already at its
+ * floor for such cheap content, so a raise there could not be
+ * bought back. The 0.35 discount is measured, not theoretical:
+ * at full strength the redistribution measurably cost stationary
+ * dense signals (white noise, the sawtooth pattern) about 1 dB
+ * against the reservoir-only allocation, while the discounted
+ * form keeps the transient and sweep gains and stays ahead of
+ * the pre-masking baselines on every harness signal (see the
+ * README's measured table). Bands at or below their mask get
+ * no raise. */
+static int mask_offset(double energy, double mask, double share)
+{
+    double steps;
+    int off;
+    if (energy <= mask) return 0;
+    steps = 10.0 * log10(energy / mask) / 1.50515;
+    off = (int)lrint(steps * (1.0 - share) * AAC_MASK_OFFSET_SCALE);
+    if (off > AAC_MASK_OFFSET_MAX) off = AAC_MASK_OFFSET_MAX;
+    if (off < 0) off = 0;
+    return off;
+}
+
 static const uint32_t aac_rates[13] = {
     96000u, 88200u, 64000u, 48000u, 44100u, 32000u, 24000u,
     22050u, 16000u, 12000u, 11025u, 8000u, 7350u
@@ -603,31 +666,67 @@ static void analyse_channel(const RinMediaAacEncoderV1* enc,
     gate = frame_peak * AAC_GATE_REL;
     if (gate < AAC_GATE_ABS) gate = AAC_GATE_ABS;
 
-    for (b = 0; b < (int)enc->num_swb; ++b) {
-        double peak = 0.0;
-        double need;
-        int32_t s;
-        for (k = swb[b]; k < swb[b + 1]; ++k)
-            if (fabs(spec[k]) > peak) peak = fabs(spec[k]);
-        if (peak <= gate) {
-            nonzero[b] = 0;
-            raw_sf[b] = -1;
-            continue;
+    {
+        double band_peak[64];
+        double band_energy[64];
+        double band_mask[64];
+        double band_share[64];
+        int widths[64];
+        for (b = 0; b < (int)enc->num_swb; ++b) {
+            double peak = 0.0;
+            double energy = 0.0;
+            for (k = swb[b]; k < swb[b + 1]; ++k) {
+                double a = fabs(spec[k]);
+                if (a > peak) peak = a;
+                energy += spec[k] * spec[k];
+            }
+            band_peak[b] = peak;
+            band_energy[b] = energy;
+            widths[b] = swb[b + 1] - swb[b];
         }
-        nonzero[b] = 1;
-        /* Scalefactor that puts the band peak at AAC_TARGET_PEAK_Q,
-         * raised as needed so the peak stays within AAC_MAX_Q. */
-        need = 4.0 * log2(AAC_QUANT_REF * peak / 256.0);
-        s = (int32_t)lrint(need);
+        compute_band_mask(band_energy, widths, (int)enc->num_swb,
+                          band_mask);
         {
-            double cap_need = 4.0 * log2(AAC_QUANT_REF * peak) -
-                (4.0 / 3.0) * log2((double)AAC_MAX_Q);
-            int32_t cap_s = (int32_t)ceil(cap_need);
-            if (cap_s > s) s = cap_s;
+            double total = 0.0;
+            int bb;
+            for (bb = 0; bb < (int)enc->num_swb; ++bb)
+                total += band_energy[bb];
+            if (total <= 0.0) total = 1.0;
+            for (bb = 0; bb < (int)enc->num_swb; ++bb)
+                band_share[bb] = band_energy[bb] / total;
         }
-        if (s < 0) s = 0;
-        if (s > 255) s = 255;
-        raw_sf[b] = s;
+        for (b = 0; b < (int)enc->num_swb; ++b) {
+            double peak = band_peak[b];
+            double need;
+            int32_t s;
+            if (peak <= gate) {
+                nonzero[b] = 0;
+                raw_sf[b] = -1;
+                continue;
+            }
+            nonzero[b] = 1;
+            /* Scalefactor that puts the band peak at
+             * AAC_TARGET_PEAK_Q, raised as needed so the peak
+             * stays within AAC_MAX_Q, then raised further by the
+             * masking offset so the band's quantization noise
+             * tracks its masking threshold. (The mask never drops
+             * a band on its own: tonal MDCT leakage sits below
+             * the masking curve yet carries real signal energy,
+             * so dropping is left to the peak gate above.) */
+            need = 4.0 * log2(AAC_QUANT_REF * peak / 256.0);
+            s = (int32_t)lrint(need);
+            {
+                double cap_need = 4.0 * log2(AAC_QUANT_REF * peak) -
+                    (4.0 / 3.0) * log2((double)AAC_MAX_Q);
+                int32_t cap_s = (int32_t)ceil(cap_need);
+                if (cap_s > s) s = cap_s;
+            }
+            s += mask_offset(band_energy[b], band_mask[b],
+                             band_share[b]);
+            if (s < 0) s = 0;
+            if (s > 255) s = 255;
+            raw_sf[b] = s;
+        }
     }
 
     /* Difference pre-limiting between scalefactors (|diff| <= 60
@@ -756,36 +855,60 @@ static void analyse_short(const RinMediaAacEncoderV1* enc, uint32_t ch,
             plan->scb[g][b] = 0;
         }
     }
-    for (t = 0; t < AAC_NUM_GROUPS * nswb; ++t) {
-        int gg = t / nswb;
-        int bb = t % nswb;
-        double peak = 0.0;
-        double need;
-        int32_t s;
+    for (g = 0; g < AAC_NUM_GROUPS; ++g) {
+        double band_peak[16];
+        double band_energy[16];
+        double band_mask[16];
+        int widths[16];
         int w;
-        for (w = 0; w < AAC_GROUP_LEN; ++w) {
-            int base = (gg * AAC_GROUP_LEN + w) * 128;
-            for (k = swb[bb]; k < swb[bb + 1]; ++k)
-                if (fabs(spec[base + k]) > peak)
-                    peak = fabs(spec[base + k]);
+        for (b = 0; b < nswb; ++b) {
+            double peak = 0.0;
+            double energy = 0.0;
+            for (w = 0; w < AAC_GROUP_LEN; ++w) {
+                int base = (g * AAC_GROUP_LEN + w) * 128;
+                for (k = swb[b]; k < swb[b + 1]; ++k) {
+                    double a = fabs(spec[base + k]);
+                    if (a > peak) peak = a;
+                    energy += spec[base + k] * spec[base + k];
+                }
+            }
+            band_peak[b] = peak;
+            band_energy[b] = energy;
+            widths[b] = swb[b + 1] - swb[b];
         }
-        if (peak <= gate) {
-            nonzero[t] = 0;
-            raw_sf[t] = -1;
-            continue;
-        }
-        nonzero[t] = 1;
-        need = 4.0 * log2(AAC_QUANT_REF * peak / 256.0);
-        s = (int32_t)lrint(need);
+        compute_band_mask(band_energy, widths, nswb, band_mask);
         {
-            double cap_need = 4.0 * log2(AAC_QUANT_REF * peak) -
-                (4.0 / 3.0) * log2((double)AAC_MAX_Q);
-            int32_t cap_s = (int32_t)ceil(cap_need);
-            if (cap_s > s) s = cap_s;
+            double total = 0.0;
+            int bb;
+            for (bb = 0; bb < nswb; ++bb) total += band_energy[bb];
+            if (total <= 0.0) total = 1.0;
+            for (b = 0; b < nswb; ++b) {
+                int t = g * nswb + b;
+                double peak = band_peak[b];
+                double need;
+                int32_t s;
+                if (peak <= gate) {
+                    nonzero[t] = 0;
+                    raw_sf[t] = -1;
+                    continue;
+                }
+                nonzero[t] = 1;
+                need = 4.0 * log2(AAC_QUANT_REF * peak / 256.0);
+                s = (int32_t)lrint(need);
+                {
+                    double cap_need =
+                        4.0 * log2(AAC_QUANT_REF * peak) -
+                        (4.0 / 3.0) * log2((double)AAC_MAX_Q);
+                    int32_t cap_s = (int32_t)ceil(cap_need);
+                    if (cap_s > s) s = cap_s;
+                }
+                s += mask_offset(band_energy[b], band_mask[b],
+                                 band_energy[b] / total);
+                if (s < 0) s = 0;
+                if (s > 255) s = 255;
+                raw_sf[t] = s;
+            }
         }
-        if (s < 0) s = 0;
-        if (s > 255) s = 255;
-        raw_sf[t] = s;
     }
 
     /* Difference pre-limiting in transmission order, as in
@@ -1133,7 +1256,7 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
                       size_t* bytes_written)
 {
     AacChannelPlan plans[2];
-    size_t budget_bits, hard_bits;
+    size_t budget_bits, hard_bits, avg_bits, reservoir_max;
     int max_sfb = 1;
     int lo, hi, delta;
     int seq, is_short, attack;
@@ -1161,9 +1284,18 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
                               enc->spectrum[ch]);
     }
 
-    budget_bits = (size_t)enc->bitrate_per_channel * enc->channels *
-                  1024u / enc->sample_rate;
+    /* Frame budget: the per-frame average plus whatever the bit
+     * reservoir has banked, never above the 6144 bits/channel
+     * hard maximum. avg_bits is the configured average capped at
+     * the hard maximum; the reservoir capacity is the headroom
+     * between them, so at the maximum bitrate the reservoir is
+     * always empty and behaviour matches a per-frame cap. */
+    avg_bits = (size_t)enc->bitrate_per_channel * enc->channels *
+               1024u / enc->sample_rate;
     hard_bits = 6144u * enc->channels;
+    if (avg_bits > hard_bits) avg_bits = hard_bits;
+    reservoir_max = hard_bits - avg_bits;
+    budget_bits = avg_bits + (size_t)enc->reservoir_bits;
     if (budget_bits > hard_bits) budget_bits = hard_bits;
 
     /* Bisect the global scalefactor offset: the smallest offset
@@ -1225,8 +1357,12 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
         return RIN_MEDIA_AAC_ENCODE_OUTPUT_TOO_SMALL;
     *bytes_written = bw.bits / 8u;
 
-    /* Commit the overlap history and the window-sequence state
-     * only on success. */
+    /* Commit the overlap history, the window-sequence state and
+     * the reservoir only on success. The reservoir gains the
+     * average minus the actual frame size (byte-rounded, as the
+     * decoder buffer sees it), clamped to [0, reservoir_max];
+     * this keeps the cumulative spend over any prefix of the
+     * stream at or below frames * average + initial fullness. */
     for (ch = 0u; ch < enc->channels; ++ch) {
         int n;
         for (n = 0; n < 1024; ++n)
@@ -1234,6 +1370,13 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
                 (double)pcm[(size_t)n * enc->channels + ch] / 32768.0;
     }
     enc->prev_window_seq = (uint32_t)seq;
+    {
+        long next = (long)enc->reservoir_bits + (long)avg_bits -
+                    (long)(*bytes_written * 8u);
+        if (next < 0) next = 0;
+        if ((size_t)next > reservoir_max) next = (long)reservoir_max;
+        enc->reservoir_bits = (uint32_t)next;
+    }
     return RIN_MEDIA_AAC_ENCODE_OK;
 }
 

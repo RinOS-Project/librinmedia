@@ -301,6 +301,97 @@ static void test_window_switching(void)
     }
 }
 
+/* ---- bit reservoir (slice 7 step 2) ---- */
+
+static void fill_noise(int16_t* frame, uint32_t channels, uint32_t seed)
+{
+    uint32_t state = seed;
+    int i;
+    for (i = 0; i < 1024 * (int)channels; ++i) {
+        state = state * 1664525u + 1013904223u;
+        frame[i] = (int16_t)(state >> 17);
+    }
+}
+
+static void test_reservoir(void)
+{
+    int16_t silence[2048];
+    int16_t noise[2048];
+    uint8_t out[8192];
+    size_t w_fresh = 0u, w_burst = 0u, w_next = 0u, w = 0u;
+    int i;
+
+    memset(silence, 0, sizeof silence);
+    fill_noise(noise, 2u, 0x12345678u);
+
+    /* The same loud noise frame, encoded by a fresh encoder
+     * (empty reservoir) and by an encoder that first banked 32
+     * silence frames: the banked bits must make the burst frame
+     * strictly larger, without exceeding the 6144 bits/ch cap. */
+    {
+        TestEncoder te;
+        CHECK(test_encoder_init(&te, 48000u, 2u, 128000u) == 0);
+        CHECK(rin_media_aac_encode_frame(&te.enc, noise, out,
+                                         sizeof out, &w_fresh) == 0);
+        free(te.scratch);
+    }
+    {
+        TestEncoder te;
+        CHECK(test_encoder_init(&te, 48000u, 2u, 128000u) == 0);
+        for (i = 0; i < 32; ++i) {
+            CHECK(rin_media_aac_encode_frame(&te.enc, silence, out,
+                                             sizeof out, &w) == 0);
+            /* Pure silence with a silent history stays tiny even
+             * though the reservoir is filling up: the reservoir
+             * raises the budget ceiling, not the spend. */
+            CHECK(w <= 16u);
+        }
+        CHECK(rin_media_aac_encode_frame(&te.enc, noise, out,
+                                         sizeof out, &w_burst) == 0);
+        CHECK(w_burst > w_fresh);
+        CHECK(w_burst * 8u <= 6144u * 2u);
+        /* The burst drained the reservoir: the next loud frame
+         * gets strictly less than the burst frame did. */
+        fill_noise(noise, 2u, 0x9abcdef0u);
+        CHECK(rin_media_aac_encode_frame(&te.enc, noise, out,
+                                         sizeof out, &w_next) == 0);
+        CHECK(w_next < w_burst);
+        free(te.scratch);
+    }
+
+    /* Adversarial alternation at 64 kbit/s per channel: 100
+     * frames of silence / full-scale noise. Every frame respects
+     * the hard cap, silence frames stay tiny, and the cumulative
+     * spend never exceeds frames * average (the reservoir
+     * invariant: fullness never goes negative). avg = 2730 bits,
+     * reservoir capacity = 12288 - 2730 bits. */
+    {
+        TestEncoder te;
+        size_t cumulative = 0u;
+        CHECK(test_encoder_init(&te, 48000u, 2u, 64000u) == 0);
+        for (i = 0; i < 100; ++i) {
+            if (i % 2 == 0) {
+                CHECK(rin_media_aac_encode_frame(
+                          &te.enc, silence, out, sizeof out, &w) == 0);
+                /* Only the first silence frame has a silent
+                 * history; later ones still code the previous
+                 * noise frame's MDCT tail, so they are not tiny --
+                 * the cap and cumulative checks below are the
+                 * invariant for them. */
+                if (i == 0) CHECK(w <= 16u);
+            } else {
+                fill_noise(noise, 2u, 0x12345678u + (uint32_t)i);
+                CHECK(rin_media_aac_encode_frame(
+                          &te.enc, noise, out, sizeof out, &w) == 0);
+            }
+            CHECK(w * 8u <= 6144u * 2u + 7u);
+            cumulative += w * 8u;
+            CHECK(cumulative <= (size_t)(i + 1) * 2730u);
+        }
+        free(te.scratch);
+    }
+}
+
 int main(int argc, char** argv)
 {
     const char* dir = argc > 1 ? argv[1] : ".";
@@ -420,13 +511,20 @@ int main(int argc, char** argv)
     }
     free(te.scratch);
 
-    /* ---- per-frame bitrate cap under noise at minimum bitrate -- */
+    /* ---- bitrate caps under noise at minimum bitrate ----
+     * With the bit reservoir a single frame may spend the average
+     * (6000 * 2ch * 1024 / 48000 = 256 bits) plus whatever earlier
+     * cheap frames banked, but never more than the 6144 bits/ch
+     * hard maximum, and the cumulative spend stays within
+     * frames * average + reservoir capacity. The first frame
+     * (empty reservoir) still fits the bare average. */
     CHECK(test_encoder_init(&te, 48000u, 2u, 6000u) ==
           RIN_MEDIA_AAC_ENCODE_OK);
     {
         int16_t frame[2048];
         uint8_t out[8192];
         size_t w = 0u;
+        size_t cumulative = 0u;
         uint32_t state = 0x12345678u;
         int i, f;
         for (f = 0; f < 4; ++f) {
@@ -437,9 +535,11 @@ int main(int argc, char** argv)
             CHECK(rin_media_aac_encode_frame(&te.enc, frame, out,
                                              sizeof out, &w) ==
                   RIN_MEDIA_AAC_ENCODE_OK);
-            /* budget: 6000 * 2ch * 1024 / 48000 = 256 bits, plus
-             * byte alignment slack */
-            CHECK(w * 8u <= 256u + 7u);
+            if (f == 0) CHECK(w * 8u <= 256u + 7u);
+            CHECK(w * 8u <= 6144u * 2u + 7u);
+            cumulative += w * 8u;
+            CHECK(cumulative <= (size_t)(f + 1) * 256u +
+                                (6144u * 2u - 256u) + 7u);
         }
     }
     free(te.scratch);
@@ -531,6 +631,7 @@ int main(int argc, char** argv)
     free(te.scratch);
 
     test_window_switching();
+    test_reservoir();
 
     printf("test_aac_encode: checks=%d failures=%d\n", checks, failures);
     return failures == 0 ? 0 : 1;
