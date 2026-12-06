@@ -98,6 +98,35 @@ static double gen_sample(int kind, int ch, long n, uint32_t rate)
             double v = (double)((n % 2048) - 1024) / 32768.0;
             return ch == 0 ? v : -v;
         }
+    case 8: /* dual mono: identical tonal mix in both channels */
+        return 0.4 * sin(2.0 * 3.141592653589793 * 700.0 * t) +
+               0.3 * sin(2.0 * 3.141592653589793 * 1540.0 * t);
+    case 9: /* centre-heavy: a common mix plus small independent
+             * components per channel */
+        {
+            double common =
+                0.45 * sin(2.0 * 3.141592653589793 * 500.0 * t) +
+                0.2 * sin(2.0 * 3.141592653589793 * 1500.0 * t);
+            double own = 0.05 * sin(2.0 * 3.141592653589793 *
+                                    (ch == 0 ? 317.0 : 2917.0) * t);
+            return common + own;
+        }
+    case 10: /* uncorrelated noise, independent per channel
+              * (stateless sample hash) */
+        {
+            uint32_t h = (uint32_t)(n * 2 + ch) * 2654435761u;
+            h ^= h >> 15;
+            h *= 2246822519u;
+            h ^= h >> 13;
+            return 0.6 * ((double)(h >> 8) / 8388608.0 - 1.0);
+        }
+    case 11: /* anti-phase: R = -L */
+        {
+            double v =
+                0.4 * sin(2.0 * 3.141592653589793 * 880.0 * t) +
+                0.25 * sin(2.0 * 3.141592653589793 * 2640.0 * t);
+            return ch == 0 ? v : -v;
+        }
     default:
         return 0.0;
     }
@@ -409,6 +438,10 @@ static int test_encoder_init_tns(TestEncoder* te, uint32_t rate,
     size_t need;
     cfg.window_mode = wm;
     cfg.tns_mode = tns;
+    /* The TNS tests pin the pre-TNS behaviour; M/S stereo (slice
+     * 9) is a separate tool with its own tests below, so it is
+     * held off here to keep these golden hashes about TNS only. */
+    cfg.ms_mode = RIN_MEDIA_AAC_MS_OFF;
     need = rin_media_aac_encode_scratch_size(&cfg);
     memset(te, 0, sizeof *te);
     te->scratch = (uint8_t*)malloc(need != 0u ? need : 1u);
@@ -586,6 +619,208 @@ static void test_tns(void)
             memset(silence, 0, sizeof silence);
             CHECK(test_encoder_init_tns(&te, 48000u, 2u, 64000u, 0u,
                                         modes[m]) == 0);
+            for (f = 0; f < 100; ++f) {
+                if (f % 2 == 0) {
+                    CHECK(rin_media_aac_encode_frame(
+                              &te.enc, silence, out, sizeof out,
+                              &w) == 0);
+                } else {
+                    fill_noise(noise, 2u, 0x12345678u + (uint32_t)f);
+                    CHECK(rin_media_aac_encode_frame(
+                              &te.enc, noise, out, sizeof out,
+                              &w) == 0);
+                }
+                CHECK(w * 8u <= 6144u * 2u + 7u);
+                cumulative += w * 8u;
+                CHECK(cumulative <= (size_t)(f + 1) * 2730u);
+            }
+            free(te.scratch);
+        }
+    }
+}
+
+/* ---- M/S stereo (slice 9 step 1) ---- */
+
+static int test_encoder_init_full(TestEncoder* te, uint32_t rate,
+                                  uint32_t channels, uint32_t bitrate,
+                                  uint32_t wm, uint32_t tns,
+                                  uint32_t ms)
+{
+    RinMediaAacEncodeConfigV1 cfg = make_config(rate, channels, bitrate);
+    size_t need;
+    cfg.window_mode = wm;
+    cfg.tns_mode = tns;
+    cfg.ms_mode = ms;
+    need = rin_media_aac_encode_scratch_size(&cfg);
+    memset(te, 0, sizeof *te);
+    te->scratch = (uint8_t*)malloc(need != 0u ? need : 1u);
+    if (te->scratch == NULL) return -1;
+    return rin_media_aac_encode_init(&te->enc, &cfg, te->scratch, need);
+}
+
+/* Total raw bytes for `frames` frames of one harness signal. */
+static size_t signal_bytes(int kind, uint32_t rate, uint32_t channels,
+                           uint32_t br, uint32_t wm, uint32_t tns,
+                           uint32_t ms, int frames, uint64_t* hash_out)
+{
+    TestEncoder te;
+    size_t total = 0u;
+    uint64_t h = 1469598103934665603ull;
+    int i;
+    CHECK(test_encoder_init_full(&te, rate, channels, br, wm, tns,
+                                 ms) == 0);
+    for (i = 0; i < frames; ++i) {
+        int16_t frame[2048];
+        uint8_t out[8192];
+        size_t w = 0u, k;
+        fill_pcm(frame, kind, channels, rate, (long)i * 1024, 1024);
+        CHECK(rin_media_aac_encode_frame(&te.enc, frame, out,
+                                         sizeof out, &w) == 0);
+        CHECK(w > 0u);
+        total += w;
+        for (k = 0u; k < w; ++k) {
+            h ^= out[k];
+            h *= 1099511628211ull;
+        }
+    }
+    free(te.scratch);
+    if (hash_out != NULL) *hash_out = h;
+    return total;
+}
+
+static int bit_at(const uint8_t* raw, int pos)
+{
+    return (raw[pos / 8] >> (7 - (pos % 8))) & 1;
+}
+
+static int bits_at(const uint8_t* raw, int pos, int count)
+{
+    int v = 0, i;
+    for (i = 0; i < count; ++i) v = (v << 1) | bit_at(raw, pos + i);
+    return v;
+}
+
+static void test_ms(void)
+{
+    RinMediaAacEncodeConfigV1 cfg;
+    size_t off_bytes, auto_bytes;
+    uint64_t h_auto = 0u, h_off = 0u;
+
+    /* Config validation: ms_mode above FORCE is rejected. */
+    cfg = make_config(48000u, 2u, 128000u);
+    cfg.ms_mode = 3u;
+    CHECK(rin_media_aac_encode_config_valid(&cfg) == 0);
+    CHECK(rin_media_aac_encode_scratch_size(&cfg) == 0u);
+    cfg.ms_mode = RIN_MEDIA_AAC_MS_FORCE;
+    CHECK(rin_media_aac_encode_config_valid(&cfg) == 1);
+
+    /* Dual mono: M/S must win big -- the side channel is silent,
+     * so the automatic stream is much smaller than L/R at the
+     * same bitrate, and different from it. */
+    off_bytes = signal_bytes(8, 48000u, 2u, 128000u, 0u,
+                             RIN_MEDIA_AAC_TNS_OFF,
+                             RIN_MEDIA_AAC_MS_OFF, 16, &h_off);
+    auto_bytes = signal_bytes(8, 48000u, 2u, 128000u, 0u,
+                              RIN_MEDIA_AAC_TNS_OFF,
+                              RIN_MEDIA_AAC_MS_AUTO, 16, &h_auto);
+    CHECK(auto_bytes < off_bytes);
+    CHECK(auto_bytes * 4u < off_bytes * 3u);
+    CHECK(h_auto != h_off);
+
+    /* Anti-phase (M ~ 0): M/S wins as well, and the stream
+     * decodes (external conformance) without assumptions on M. */
+    off_bytes = signal_bytes(11, 48000u, 2u, 128000u, 0u,
+                             RIN_MEDIA_AAC_TNS_OFF,
+                             RIN_MEDIA_AAC_MS_OFF, 16, NULL);
+    auto_bytes = signal_bytes(11, 48000u, 2u, 128000u, 0u,
+                              RIN_MEDIA_AAC_TNS_OFF,
+                              RIN_MEDIA_AAC_MS_AUTO, 16, NULL);
+    CHECK(auto_bytes < off_bytes);
+
+    /* Centre-heavy stereo: the common part dominates, so M/S
+     * wins clearly. */
+    off_bytes = signal_bytes(9, 48000u, 2u, 128000u, 0u,
+                             RIN_MEDIA_AAC_TNS_OFF,
+                             RIN_MEDIA_AAC_MS_OFF, 16, NULL);
+    auto_bytes = signal_bytes(9, 48000u, 2u, 128000u, 0u,
+                              RIN_MEDIA_AAC_TNS_OFF,
+                              RIN_MEDIA_AAC_MS_AUTO, 16, NULL);
+    CHECK(auto_bytes < off_bytes);
+
+    /* Uncorrelated stereo: M/S costs match L/R costs, so the
+     * automatic decision must stay (near-)neutral in size --
+     * the quality comparison is in the external SNR table. */
+    off_bytes = signal_bytes(10, 48000u, 2u, 128000u, 0u,
+                             RIN_MEDIA_AAC_TNS_OFF,
+                             RIN_MEDIA_AAC_MS_OFF, 16, NULL);
+    auto_bytes = signal_bytes(10, 48000u, 2u, 128000u, 0u,
+                              RIN_MEDIA_AAC_TNS_OFF,
+                              RIN_MEDIA_AAC_MS_AUTO, 16, NULL);
+    CHECK(auto_bytes * 20u <= off_bytes * 21u);
+
+    /* Mono is untouched by M/S: auto and off are identical. */
+    {
+        uint64_t hm_auto = 0u, hm_off = 0u;
+        (void)signal_bytes(1, 44100u, 1u, 128000u, 0u,
+                           RIN_MEDIA_AAC_TNS_OFF,
+                           RIN_MEDIA_AAC_MS_AUTO, 16, &hm_auto);
+        (void)signal_bytes(1, 44100u, 1u, 128000u, 0u,
+                           RIN_MEDIA_AAC_TNS_OFF,
+                           RIN_MEDIA_AAC_MS_OFF, 16, &hm_off);
+        CHECK(hm_auto == hm_off);
+    }
+
+    /* The mask is really in the bitstream: a dual-mono long
+     * frame signals ms_mask_present 1 or 2 after the common
+     * ics_info, and with 1 at least one mask bit is set. */
+    {
+        TestEncoder te;
+        int16_t frame[2048];
+        uint8_t out[8192];
+        size_t w = 0u;
+        int max_sfb, mask, i, used = 0;
+        CHECK(test_encoder_init_full(&te, 48000u, 2u, 128000u, 0u,
+                                     RIN_MEDIA_AAC_TNS_OFF,
+                                     RIN_MEDIA_AAC_MS_AUTO) == 0);
+        fill_pcm(frame, 8, 2u, 48000u, 0, 1024);
+        CHECK(rin_media_aac_encode_frame(&te.enc, frame, out,
+                                         sizeof out, &w) == 0);
+        fill_pcm(frame, 8, 2u, 48000u, 1024, 1024);
+        CHECK(rin_media_aac_encode_frame(&te.enc, frame, out,
+                                         sizeof out, &w) == 0);
+        free(te.scratch);
+        /* CPE: id3 tag4 common1, ics_info from bit 8:
+         * reserved1 seq2 shape1 max_sfb6 pred1, then mask2. */
+        max_sfb = bits_at(out, 12, 6);
+        mask = bits_at(out, 19, 2);
+        CHECK(max_sfb >= 1);
+        CHECK(mask == 1 || mask == 2);
+        if (mask == 1) {
+            for (i = 0; i < max_sfb; ++i)
+                used += bit_at(out, 21 + i);
+            CHECK(used >= 1);
+        }
+    }
+
+    /* The reservoir invariants hold with M/S in auto and in
+     * force mode: the slice-7 adversarial alternation (silence /
+     * full-scale noise at 64 kbit/s per channel), per-frame hard
+     * cap and cumulative spend. */
+    {
+        uint32_t modes[2] = { RIN_MEDIA_AAC_MS_AUTO,
+                              RIN_MEDIA_AAC_MS_FORCE };
+        int m;
+        for (m = 0; m < 2; ++m) {
+            TestEncoder te;
+            int16_t silence[2048];
+            int16_t noise[2048];
+            uint8_t out[8192];
+            size_t w = 0u, cumulative = 0u;
+            int f;
+            memset(silence, 0, sizeof silence);
+            CHECK(test_encoder_init_full(&te, 48000u, 2u, 64000u,
+                                         0u, RIN_MEDIA_AAC_TNS_AUTO,
+                                         modes[m]) == 0);
             for (f = 0; f < 100; ++f) {
                 if (f % 2 == 0) {
                     CHECK(rin_media_aac_encode_frame(
@@ -847,6 +1082,7 @@ int main(int argc, char** argv)
     test_window_switching();
     test_reservoir();
     test_tns();
+    test_ms();
 
     printf("test_aac_encode: checks=%d failures=%d\n", checks, failures);
     return failures == 0 ? 0 : 1;

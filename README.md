@@ -316,11 +316,53 @@ bit-identical to the pre-TNS encoder (golden hashes in the
 test suite), forced-on streams for long and short windows
 decode with zero errors, and the reservoir invariants were
 re-verified under TNS in both auto and force-on modes.
-Remaining known limits: no PNS/MS stereo and only the simple
-masking model above, so the pattern still sits below a full
-encoder's 41.2 dB; the remaining gap is the allocation model
-(a per-band peak rule with a single global offset search),
-not bit starvation.
+Mid/side stereo landed later the same day (2026-12-06, same
+measurement method). The channel pair always shares one
+window sequence (the common window), so M/S is structurally
+legal on every band of every stereo frame; the automatic
+decision compares, per band, the actual L/R spectral cost at
+the working allocation against the cost of analysing the M
+and S spectra with the same allocation, and takes M/S only
+when strictly cheaper (plus the mask bit). The decision runs
+on the TNS-shaped spectra -- the decoder reconstructs L/R
+from M/S before its TNS synthesis filtering -- and the final
+allocation runs on the hybrid spectra with both channels
+gated against the pair's shared spectral peak, so a
+near-silent side channel's leakage floor is not coded as if
+it were content (without that gate the hybrid frames
+measured *larger* than L/R on dual-mono content). Measured:
+a dual-mono tonal mix improves from 46.6 dB to 52.4 dB SNR
+at 128 kbit/s per channel while its average raw frame shrinks
+from 257 to 145 bytes, an anti-phase mix from 43.5 dB to
+51.1 dB (306 to 170 bytes per frame), and the anti-phase
+sawtooth pattern from 22.3 dB to 24.9 dB at 128 kbit/s per
+channel and from 26.6 dB to 43.8 dB at 288 kbit/s. The
+dual-mono click train improves from 17.2 dB to 28.0 dB and
+the mixed stream from 45.2/45.0 dB to 48.2/48.2 dB.
+Uncorrelated stereo is unchanged (10.3/10.4 dB before and
+after at 128 kbit/s per channel, frame size within 0.1%),
+because its M/S costs match its L/R costs and the decision
+stays off; forcing M/S on everything measures worse than
+the automatic decision on the independent stereo pair
+(49.1/46.8 dB against 52.6/51.1 dB), which is the cost
+comparison doing its job. Forced-off output is bit-identical
+to the pre-MS encoder (the TNS golden hashes, now taken with
+M/S held off, are unchanged), forced-short frames with M/S
+in auto and force modes decode with zero errors, and the
+reservoir invariants were re-verified under M/S in both
+modes. One implementation note: landing the M/S mask in the
+bit accounting exposed that the offset bisection's
+monotonicity assumption is only empirical around discrete
+bit costs (section runs, the mask form, byte alignment), so
+the search now verifies its chosen offset against the exact
+byte-rounded frame size and steps up until the frame truly
+fits its budget; the reservoir invariant is guaranteed, not
+empirical.
+Remaining known limits: no PNS or intensity stereo and only
+the simple masking model above, so the pattern still sits
+below a full encoder's 41.2 dB; the remaining gap is the
+allocation model (a per-band peak rule with a single global
+offset search), not bit starvation.
 
 `rinmedia_mp4_mux.h` provides an original, allocation-free MP4
 (ISO-BMFF) writer for a single H.264 video track, pairing with the

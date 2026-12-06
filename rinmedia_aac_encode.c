@@ -115,6 +115,8 @@ int rin_media_aac_encode_config_valid(
         return 0;
     if (config->tns_mode > RIN_MEDIA_AAC_TNS_FORCE_ON)
         return 0;
+    if (config->ms_mode > RIN_MEDIA_AAC_MS_FORCE)
+        return 0;
     return 1;
 }
 
@@ -193,6 +195,7 @@ int rin_media_aac_encode_init(
     encoder->prev_window_seq = 0u; /* ONLY_LONG_SEQUENCE */
     encoder->window_mode = config->window_mode;
     encoder->tns_mode = config->tns_mode;
+    encoder->ms_mode = config->ms_mode;
     encoder->scratch = scratch;
     encoder->scratch_bytes = scratch_bytes;
     encoder->cos_table = (double*)(scratch + cos_off);
@@ -649,7 +652,7 @@ static int quantize_value(double x, double scale)
  * the plan; section bits depend on the shared max_sfb and are
  * computed by the caller. */
 static void analyse_channel(const RinMediaAacEncoderV1* enc,
-                            uint32_t ch, int delta,
+                            uint32_t ch, int delta, double gate_abs,
                             AacChannelPlan* plan)
 {
     const uint16_t* swb =
@@ -669,6 +672,12 @@ static void analyse_channel(const RinMediaAacEncoderV1* enc,
         if (fabs(spec[k]) > frame_peak) frame_peak = fabs(spec[k]);
     gate = frame_peak * AAC_GATE_REL;
     if (gate < AAC_GATE_ABS) gate = AAC_GATE_ABS;
+    /* A caller-supplied absolute gate floor (used for the
+     * post-M/S hybrid allocation: the pair's shared peak, so a
+     * near-silent side channel's leakage floor is treated as
+     * silence rather than as that channel's content). Zero
+     * disables it, which is every other caller's behaviour. */
+    if (gate_abs > gate) gate = gate_abs;
 
     {
         double band_peak[64];
@@ -832,7 +841,8 @@ static void analyse_channel(const RinMediaAacEncoderV1* enc,
  * Spectrum and quant buffers use the window-major short layout
  * (window w's line k at w*128 + k). */
 static void analyse_short(const RinMediaAacEncoderV1* enc, uint32_t ch,
-                          int delta, AacChannelPlan* plan)
+                          int delta, double gate_abs,
+                          AacChannelPlan* plan)
 {
     const uint32_t idx = enc->sampling_index;
     const uint16_t* swb =
@@ -851,6 +861,7 @@ static void analyse_short(const RinMediaAacEncoderV1* enc, uint32_t ch,
         if (fabs(spec[k]) > frame_peak) frame_peak = fabs(spec[k]);
     gate = frame_peak * AAC_GATE_REL;
     if (gate < AAC_GATE_ABS) gate = AAC_GATE_ABS;
+    if (gate_abs > gate) gate = gate_abs;
 
     for (g = 0; g < AAC_NUM_GROUPS; ++g) {
         plan->slast[g] = -1;
@@ -1343,8 +1354,47 @@ static void tns_plan_channel(const RinMediaAacEncoderV1* enc,
     }
 }
 
+/* ---- mid/side stereo ---- */
+
+/* Per-frame M/S decision for a channel pair: used[b] for long
+ * frames, sused[g][b] for short frames (group g, band b). The
+ * decoder reads the per-band mask only for bands below the
+ * shared max_sfb (per group for short frames), which is what
+ * ms_mask_value accounts. */
+typedef struct AacMsPlan {
+    int any;
+    uint8_t used[64];
+    uint8_t sused[AAC_NUM_GROUPS][16];
+} AacMsPlan;
+
+/* The ms_mask_present value for a decision set at a given
+ * max_sfb: 0 when no signalled band uses M/S, 2 when every
+ * signalled band does (no mask bits follow), else 1 (one mask
+ * bit per signalled band). *bits_out receives the mask-bit
+ * count (the 2-bit mask field itself is already in the CPE
+ * header accounting). */
+static int ms_mask_value(const AacMsPlan* ms, int is_short,
+                         int max_sfb, size_t* bits_out)
+{
+    int groups = is_short ? AAC_NUM_GROUPS : 1;
+    int total = groups * max_sfb;
+    int count = 0;
+    int g, b;
+    *bits_out = 0u;
+    if (ms == NULL) return 0;
+    for (g = 0; g < groups; ++g)
+        for (b = 0; b < max_sfb; ++b)
+            if (is_short ? ms->sused[g][b] : ms->used[b])
+                ++count;
+    if (count == 0) return 0;
+    if (count == total) return 2;
+    *bits_out = (size_t)total;
+    return 1;
+}
+
 static size_t frame_bits(const RinMediaAacEncoderV1* enc,
-                         const AacChannelPlan* plans, int max_sfb)
+                         const AacChannelPlan* plans, int max_sfb,
+                         const AacMsPlan* ms)
 {
     size_t bits;
     size_t ics = plans[0].is_short ? 15u : 11u;
@@ -1353,6 +1403,11 @@ static size_t frame_bits(const RinMediaAacEncoderV1* enc,
         bits = 3u + 4u + ics;         /* SCE: id, tag, ics_info */
     else
         bits = 3u + 4u + 1u + ics + 2u; /* CPE: + common, ms mask */
+    if (enc->channels == 2u && ms != NULL) {
+        size_t mbits = 0u;
+        (void)ms_mask_value(ms, plans[0].is_short, max_sfb, &mbits);
+        bits += mbits;
+    }
     for (ch = 0u; ch < enc->channels; ++ch)
         bits += 8u + section_bits(&plans[ch], max_sfb) +
                 plans[ch].sf_bits + 2u + plans[ch].tns_bits +
@@ -1594,7 +1649,8 @@ static void write_channel(const RinMediaAacEncoderV1* enc, uint32_t ch,
  * max_sfb; returns the chosen offset. */
 static int bisect_frame(RinMediaAacEncoderV1* enc,
                         int is_short, const AacTnsPlan tns[2],
-                        size_t budget_bits, AacChannelPlan plans[2],
+                        const AacMsPlan* ms, size_t budget_bits,
+                        double gate_abs, AacChannelPlan plans[2],
                         int* max_sfb_out)
 {
     int lo = AAC_DELTA_MIN;
@@ -1607,14 +1663,14 @@ static int bisect_frame(RinMediaAacEncoderV1* enc,
         size_t bits;
         for (ch = 0u; ch < enc->channels; ++ch) {
             if (is_short)
-                analyse_short(enc, ch, mid, &plans[ch]);
+                analyse_short(enc, ch, mid, gate_abs, &plans[ch]);
             else
-                analyse_channel(enc, ch, mid, &plans[ch]);
+                analyse_channel(enc, ch, mid, gate_abs, &plans[ch]);
             plans[ch].tns_bits = tns[ch].bits;
             if (plan_max_sfb(&plans[ch]) > msf)
                 msf = plan_max_sfb(&plans[ch]);
         }
-        bits = frame_bits(enc, plans, msf);
+        bits = frame_bits(enc, plans, msf, ms);
         if (bits <= budget_bits)
             hi = mid;
         else
@@ -1622,15 +1678,232 @@ static int bisect_frame(RinMediaAacEncoderV1* enc,
     }
     for (ch = 0u; ch < enc->channels; ++ch) {
         if (is_short)
-            analyse_short(enc, ch, lo, &plans[ch]);
+            analyse_short(enc, ch, lo, gate_abs, &plans[ch]);
         else
-            analyse_channel(enc, ch, lo, &plans[ch]);
+            analyse_channel(enc, ch, lo, gate_abs, &plans[ch]);
         plans[ch].tns_bits = tns[ch].bits;
         if (plan_max_sfb(&plans[ch]) > max_sfb)
             max_sfb = plan_max_sfb(&plans[ch]);
     }
+    /* The bisection assumes the frame size is non-increasing in
+     * the offset, which holds for the spectral/scalefactor terms
+     * but not exactly for the discrete ones (section runs, and
+     * the M/S mask: at a coarser offset the signalled band count
+     * can shrink onto the M/S bands alone, flipping the mask
+     * from per-band bits to the all-ones form and dropping its
+     * cost to zero). The final offset the search lands on can
+     * therefore overshoot the budget by a few tens of bits; the
+     * byte alignment of the written frame adds up to seven more
+     * (the reservoir is charged the byte-rounded size). Verify
+     * the chosen offset against the exact byte-rounded size and
+     * step it up until the frame truly fits, so the budget (and
+     * with it the reservoir invariant) is guaranteed, not
+     * empirical. On content where the search already lands on a
+     * fitting offset this loop never runs. */
+    while (lo < AAC_DELTA_MAX &&
+           ((frame_bits(enc, plans, max_sfb, ms) + 7u) & ~7u) >
+               budget_bits) {
+        ++lo;
+        max_sfb = 1;
+        for (ch = 0u; ch < enc->channels; ++ch) {
+            if (is_short)
+                analyse_short(enc, ch, lo, gate_abs, &plans[ch]);
+            else
+                analyse_channel(enc, ch, lo, gate_abs, &plans[ch]);
+            plans[ch].tns_bits = tns[ch].bits;
+            if (plan_max_sfb(&plans[ch]) > max_sfb)
+                max_sfb = plan_max_sfb(&plans[ch]);
+        }
+    }
     *max_sfb_out = max_sfb;
     return lo;
+}
+
+/* Decide M/S per band by cost comparison at the working
+ * allocation (see the header). plans[] holds the current L/R
+ * allocation at global offset delta; its per-band spectral costs
+ * are recomputed from the quantized values it produced. The M/S
+ * estimate analyses the full M and S spectra with the same
+ * allocation functions at the same offset (the encoder's
+ * spectrum pointers are swapped to the view buffers for the
+ * analysis and restored, with the quantized values, afterwards),
+ * so both sides of the comparison are actual quantized costs
+ * under the encoder's real allocation rule, not energy proxies.
+ * A band uses M/S in automatic mode only when the M/S spectral
+ * cost plus one mask bit is strictly below the L/R cost; in
+ * force mode every band uses M/S. The scalefactor-chain bit
+ * differences between the two representations are second-order
+ * (a few bits on bands whose spectral costs differ by tens to
+ * hundreds) and are not part of the comparison; the final frame
+ * is re-allocated exactly on the hybrid spectra afterwards.
+ * On return, when ms->any is set, the spectra in enc->spectrum
+ * have been replaced band-wise by M (channel 0) and S
+ * (channel 1); otherwise they are untouched. */
+static void decide_ms(RinMediaAacEncoderV1* enc,
+                      const AacChannelPlan plans[2], int is_short,
+                      int delta, AacMsPlan* ms)
+{
+    double view_m[1024], view_s[1024];
+    int16_t saved_quant[2][1024];
+    AacChannelPlan vplan[2];
+    double* saved_spec[2];
+    size_t lr_cost[64], ms_cost[64];
+    const uint16_t* swb;
+    int nswb, b, k;
+    uint32_t ch;
+
+    memset(ms, 0, sizeof *ms);
+    if (!is_short) {
+        swb = rin_aac_swb_offset_1024[rin_aac_swb_table_for_index[
+            enc->sampling_index]];
+        nswb = (int)enc->num_swb;
+    } else {
+        swb = rin_aac_swb_offset_128[rin_aac_swb_table128_for_index[
+            enc->sampling_index]];
+        nswb = rin_aac_num_swb_128[enc->sampling_index];
+    }
+
+    /* Current L/R per-band costs from the working allocation. */
+    if (!is_short) {
+        for (b = 0; b < nswb; ++b) {
+            size_t c = 0u;
+            lr_cost[b] = 0u;
+            ms_cost[b] = 0u;
+            for (ch = 0u; ch < 2u; ++ch) {
+                if (plans[ch].sf[b] < 0) continue;
+                (void)aac_choose_book(enc->quant[ch], swb[b],
+                                      swb[b + 1], &c);
+                lr_cost[b] += c;
+            }
+        }
+    } else {
+        int g, t;
+        for (t = 0; t < AAC_NUM_GROUPS * 16; ++t) {
+            lr_cost[t] = 0u;
+            ms_cost[t] = 0u;
+        }
+        for (g = 0; g < AAC_NUM_GROUPS; ++g)
+            for (b = 0; b < nswb; ++b) {
+                int ranges[AAC_GROUP_LEN][2];
+                int w;
+                size_t c = 0u;
+                for (w = 0; w < AAC_GROUP_LEN; ++w) {
+                    int base = (g * AAC_GROUP_LEN + w) * 128;
+                    ranges[w][0] = base + swb[b];
+                    ranges[w][1] = base + swb[b + 1];
+                }
+                for (ch = 0u; ch < 2u; ++ch) {
+                    if (plans[ch].ssf[g][b] < 0) continue;
+                    (void)aac_choose_book_multi(
+                        enc->quant[ch],
+                        (const int (*)[2])ranges, AAC_GROUP_LEN, &c);
+                    lr_cost[g * 16 + b] += c;
+                }
+            }
+    }
+
+    /* Build the M and S views of the current spectra and
+     * analyse them at the same offset. */
+    for (k = 0; k < 1024; ++k) {
+        double l = enc->spectrum[0][k];
+        double r = enc->spectrum[1][k];
+        view_m[k] = 0.5 * (l + r);
+        view_s[k] = 0.5 * (l - r);
+    }
+    for (ch = 0u; ch < 2u; ++ch) {
+        memcpy(saved_quant[ch], enc->quant[ch],
+               sizeof saved_quant[ch]);
+        saved_spec[ch] = enc->spectrum[ch];
+    }
+    enc->spectrum[0] = view_m;
+    enc->spectrum[1] = view_s;
+    if (is_short) {
+        analyse_short(enc, 0u, delta, 0.0, &vplan[0]);
+        analyse_short(enc, 1u, delta, 0.0, &vplan[1]);
+    } else {
+        analyse_channel(enc, 0u, delta, 0.0, &vplan[0]);
+        analyse_channel(enc, 1u, delta, 0.0, &vplan[1]);
+    }
+    if (!is_short) {
+        for (b = 0; b < nswb; ++b) {
+            size_t c = 0u;
+            if (vplan[0].sf[b] >= 0) {
+                (void)aac_choose_book(enc->quant[0], swb[b],
+                                      swb[b + 1], &c);
+                ms_cost[b] += c;
+            }
+            if (vplan[1].sf[b] >= 0) {
+                (void)aac_choose_book(enc->quant[1], swb[b],
+                                      swb[b + 1], &c);
+                ms_cost[b] += c;
+            }
+        }
+    } else {
+        int g;
+        for (g = 0; g < AAC_NUM_GROUPS; ++g)
+            for (b = 0; b < nswb; ++b) {
+                int ranges[AAC_GROUP_LEN][2];
+                int w;
+                size_t c = 0u;
+                for (w = 0; w < AAC_GROUP_LEN; ++w) {
+                    int base = (g * AAC_GROUP_LEN + w) * 128;
+                    ranges[w][0] = base + swb[b];
+                    ranges[w][1] = base + swb[b + 1];
+                }
+                if (vplan[0].ssf[g][b] >= 0) {
+                    (void)aac_choose_book_multi(
+                        enc->quant[0],
+                        (const int (*)[2])ranges, AAC_GROUP_LEN, &c);
+                    ms_cost[g * 16 + b] += c;
+                }
+                if (vplan[1].ssf[g][b] >= 0) {
+                    (void)aac_choose_book_multi(
+                        enc->quant[1],
+                        (const int (*)[2])ranges, AAC_GROUP_LEN, &c);
+                    ms_cost[g * 16 + b] += c;
+                }
+            }
+    }
+    for (ch = 0u; ch < 2u; ++ch) {
+        enc->spectrum[ch] = saved_spec[ch];
+        memcpy(enc->quant[ch], saved_quant[ch],
+               sizeof saved_quant[ch]);
+    }
+
+    /* Apply the decision and, where M/S wins, replace the
+     * spectra band-wise with the hybrid M/S form. */
+    if (!is_short) {
+        for (b = 0; b < nswb; ++b) {
+            int use = enc->ms_mode == RIN_MEDIA_AAC_MS_FORCE ||
+                      ms_cost[b] + 1u < lr_cost[b];
+            if (!use) continue;
+            ms->used[b] = 1u;
+            ms->any = 1;
+            for (k = swb[b]; k < swb[b + 1]; ++k) {
+                enc->spectrum[0][k] = view_m[k];
+                enc->spectrum[1][k] = view_s[k];
+            }
+        }
+    } else {
+        int g;
+        for (g = 0; g < AAC_NUM_GROUPS; ++g)
+            for (b = 0; b < nswb; ++b) {
+                int use = enc->ms_mode == RIN_MEDIA_AAC_MS_FORCE ||
+                          ms_cost[g * 16 + b] + 1u < lr_cost[g * 16 + b];
+                int w;
+                if (!use) continue;
+                ms->sused[g][b] = 1u;
+                ms->any = 1;
+                for (w = 0; w < AAC_GROUP_LEN; ++w) {
+                    int base = (g * AAC_GROUP_LEN + w) * 128;
+                    for (k = base + swb[b]; k < base + swb[b + 1];
+                         ++k) {
+                        enc->spectrum[0][k] = view_m[k];
+                        enc->spectrum[1][k] = view_s[k];
+                    }
+                }
+            }
+    }
 }
 
 static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
@@ -1639,12 +1912,15 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
 {
     AacChannelPlan plans[2];
     AacTnsPlan tns[2];
+    AacMsPlan ms;
     size_t budget_bits, hard_bits, avg_bits, reservoir_max;
     int max_sfb = 1;
     int delta;
     int seq, is_short, attack;
     uint32_t ch;
     AacBitWriter bw;
+
+    memset(&ms, 0, sizeof ms);
 
     /* Analysis segments (overlap history + current frame) drive
      * both the transient detector and the transforms. The window
@@ -1703,8 +1979,8 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
             tns[ch].win[w].order = 0;
         }
     }
-    delta = bisect_frame(enc, is_short, tns, budget_bits, plans,
-                         &max_sfb);
+    delta = bisect_frame(enc, is_short, tns, NULL, budget_bits,
+                         0.0, plans, &max_sfb);
     if (enc->tns_mode == RIN_MEDIA_AAC_TNS_FORCE_ON ||
         (enc->tns_mode == RIN_MEDIA_AAC_TNS_AUTO && delta > 0)) {
         int engaged = 0;
@@ -1713,8 +1989,42 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
             if (tns[ch].present) engaged = 1;
         }
         if (engaged)
-            delta = bisect_frame(enc, is_short, tns, budget_bits,
-                                 plans, &max_sfb);
+            delta = bisect_frame(enc, is_short, tns, NULL,
+                                 budget_bits, 0.0, plans, &max_sfb);
+    }
+
+    /* Mid/side stereo: decided on the (possibly TNS-shaped)
+     * spectra at the working allocation, because the decoder
+     * reconstructs L/R from M/S before applying its TNS
+     * synthesis filters -- the transmitted TNS data describes
+     * the L/R shaping, and the M/S transform applies to the
+     * shaped spectra. When a band chooses M/S the spectra are
+     * replaced band-wise and the allocation is re-run exactly
+     * on the hybrid spectra, with the mask bits charged to the
+     * same frame budget. When no band chooses M/S (or M/S is
+     * off) the spectra and plans are untouched, so the output
+     * is bit-identical to the pre-MS encoder. */
+    if (enc->channels == 2u &&
+        enc->ms_mode != RIN_MEDIA_AAC_MS_OFF) {
+        /* The hybrid allocation gates both channels against the
+         * pair's shared spectral peak: after the transform the
+         * side channel is often near-silent, and gating it
+         * against its own peak would spend the frame's bits
+         * coding its leakage floor as if it were content. */
+        double pair_peak = 0.0;
+        double pair_gate;
+        int k;
+        for (ch = 0u; ch < 2u; ++ch)
+            for (k = 0; k < 1024; ++k) {
+                double a = fabs(enc->spectrum[ch][k]);
+                if (a > pair_peak) pair_peak = a;
+            }
+        pair_gate = pair_peak * AAC_GATE_REL;
+        decide_ms(enc, plans, is_short, delta, &ms);
+        if (ms.any)
+            delta = bisect_frame(enc, is_short, tns, &ms,
+                                 budget_bits, pair_gate, plans,
+                                 &max_sfb);
     }
 
     bw.output = output;
@@ -1733,7 +2043,24 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
         bw_put(&bw, 0u, 4u);
         bw_put(&bw, 1u, 1u); /* common_window */
         write_ics_info(seq, max_sfb, &bw);
-        bw_put(&bw, 0u, 2u); /* ms_mask_present = 0 */
+        {
+            size_t mbits = 0u;
+            int mask = ms_mask_value(&ms, is_short, max_sfb,
+                                     &mbits);
+            bw_put(&bw, (uint32_t)mask, 2u); /* ms_mask_present */
+            if (mask == 1) {
+                /* Per-band mask bits in (group, band) order,
+                 * exactly the count frame_bits charged. */
+                int groups = is_short ? AAC_NUM_GROUPS : 1;
+                int g, b;
+                for (g = 0; g < groups; ++g)
+                    for (b = 0; b < max_sfb; ++b)
+                        bw_put(&bw,
+                               is_short ? ms.sused[g][b]
+                                        : ms.used[b],
+                               1u);
+            }
+        }
         write_channel(enc, 0u, &plans[0], &tns[0], seq, max_sfb, 0,
                       &bw);
         write_channel(enc, 1u, &plans[1], &tns[1], seq, max_sfb, 0,

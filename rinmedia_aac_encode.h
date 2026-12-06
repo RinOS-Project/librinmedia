@@ -17,9 +17,10 @@ extern "C" {
  * standard's structure. Implemented subset, stated plainly:
  *
  *  - AAC-LC (audio object type 2), mono (one single_channel_element)
- *    or stereo (one channel_pair_element with a common window; no
- *    mid/side or intensity stereo), sample rates from the MPEG-4
- *    sampling-frequency table (96000 .. 7350 Hz).
+ *    or stereo (one channel_pair_element with a common window;
+ *    mid/side stereo per scalefactor band, no intensity stereo),
+ *    sample rates from the MPEG-4 sampling-frequency table
+ *    (96000 .. 7350 Hz).
  *  - Window switching with the sine window shapes: the full
  *    window-sequence machinery (ONLY_LONG_SEQUENCE,
  *    LONG_START_SEQUENCE, EIGHT_SHORT_SEQUENCE, LONG_STOP_SEQUENCE)
@@ -91,6 +92,32 @@ extern "C" {
  *    bit-identical) or force it on whenever the analysis
  *    succeeds (tests and diagnostics). Stereo channels are
  *    shaped independently.
+ *  - Mid/side stereo (channel pairs only): for each scalefactor
+ *    band (each group/band pair of a short frame) the encoder
+ *    may transmit M = (L + R) / 2 and S = (L - R) / 2 instead of
+ *    L and R; the decoder reconstructs L = M + S, R = M - S.
+ *    The pair always shares one window sequence (the common
+ *    window this encoder writes), so M/S is structurally legal
+ *    on every stereo frame and band. In automatic mode the
+ *    decision is a cost comparison at the working allocation:
+ *    the band's actual L/R spectral bit cost under the current
+ *    frame plan against the M/S cost from analysing the M and S
+ *    spectra with the same allocation at the same global offset
+ *    (plus the per-band mask bit); M/S wins only when strictly
+ *    cheaper, so uncorrelated content, whose M/S costs match
+ *    its L/R costs, stays L/R. The decision runs on the
+ *    TNS-shaped spectra when TNS engaged -- the decoder applies
+ *    M/S reconstruction before its TNS synthesis filtering, so
+ *    the shaping belongs to the L/R signals -- and the chosen
+ *    bands then replace the spectra the final allocation sees.
+ *    Bands coded with PNS in either channel are never M/S (the
+ *    two tools are mutually exclusive per band; the decoder
+ *    likewise skips M/S there). The mask is signalled with
+ *    ms_mask_present 2 when every band below max_sfb uses M/S,
+ *    1 with per-band bits otherwise, 0 when none does. The
+ *    config's ms_mode can instead disable M/S entirely (the
+ *    pre-MS behaviour, bit-identical) or force it on every
+ *    legal band (tests and diagnostics).
  *  - No PNS, no pulse data, no gain control, no LTP.
  *  - Spectral data uses the Huffman codebooks 1..11: each
  *    scalefactor band selects, per frame, the legal book with the
@@ -168,6 +195,13 @@ enum {
     RIN_MEDIA_AAC_TNS_FORCE_ON = 2  /* shape whenever analysis succeeds */
 };
 
+/* Mid/side stereo policy for RinMediaAacEncodeConfigV1.ms_mode. */
+enum {
+    RIN_MEDIA_AAC_MS_AUTO = 0,     /* per-band cost decision */
+    RIN_MEDIA_AAC_MS_OFF = 1,      /* never use M/S (pre-MS behaviour) */
+    RIN_MEDIA_AAC_MS_FORCE = 2     /* M/S on every legal band */
+};
+
 typedef struct RinMediaAacEncodeConfigV1 {
     uint32_t struct_size;
     uint16_t abi_version;
@@ -177,7 +211,8 @@ typedef struct RinMediaAacEncodeConfigV1 {
     uint32_t bitrate_per_channel; /* bits/second; 0 = 64000 default */
     uint32_t window_mode;         /* RIN_MEDIA_AAC_WINDOW_*; 0 = auto */
     uint32_t tns_mode;            /* RIN_MEDIA_AAC_TNS_*; 0 = auto */
-    uint32_t reserved1[2];
+    uint32_t ms_mode;             /* RIN_MEDIA_AAC_MS_*; 0 = auto */
+    uint32_t reserved1[1];
 } RinMediaAacEncodeConfigV1;
 
 typedef struct RinMediaAacEncoderV1 {
@@ -200,6 +235,7 @@ typedef struct RinMediaAacEncoderV1 {
     uint32_t window_mode;     /* copied from the config at init */
     uint32_t reservoir_bits;  /* bit reservoir fullness, in bits */
     uint32_t tns_mode;        /* copied from the config at init */
+    uint32_t ms_mode;         /* copied from the config at init */
 } RinMediaAacEncoderV1;
 
 int rin_media_aac_encode_config_valid(
