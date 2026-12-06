@@ -195,16 +195,28 @@ encoder for the subset RinOS needs where the configured FFmpeg profile
 cannot provide one for license reasons. It emits Baseline-profile
 (level 3.0) Annex B access units — SPS, PPS, and one IDR slice per
 picture — for 8-bit 4:2:0 frames whose dimensions are multiples of 16,
-up to 1920x1088, at a fixed QP. Every picture is an IDR I picture coded
-with Intra_16x16 prediction and CAVLC; inter prediction, CABAC, and
-interlaced content are outside this subset and are not approximated.
+up to 1920x1088, at a fixed QP. Every picture is an IDR I picture;
+each macroblock is coded Intra_16x16 or Intra_4x4 (all nine 4x4
+directional modes, chosen per block by SATD plus mode-signalling
+cost, and per macroblock between the two shapes by SSE + lambda *
+bits; `intra_mode` can also force either shape, and forcing
+Intra_16x16 reproduces the original bitstream exactly). Inter
+prediction, CABAC, and interlaced content are outside this subset
+and are not approximated.
 State lives in caller-owned scratch sized by
 `rin_media_h264_encode_scratch_size()`, output spans are
 failure-atomic, and the encoder takes no filesystem, descriptor,
 service, or hardware ownership. Conformance of the emitted streams
 was validated against a reference H.264 decoder on this host
-(2026-12-06): flat, gradient, checkerboard, textured, and mixed
-frames at QP 0–51 decode without error concealment.
+(2026-12-06): flat, gradient, checkerboard, textured, text-like,
+diagonal and mixed frames at QP 0–51 decode without error
+concealment, in all three intra policies. Measured at QP 28 on a
+128x96 text-like frame, the automatic policy reaches 41.8 dB luma
+PSNR at 1202 bytes/frame, against 41.9 dB at 1674 bytes for forced
+Intra_16x16 and 41.6 dB at 1209 bytes for forced Intra_4x4; on a
+diagonal-ramp frame Intra_16x16 still wins (plane prediction fits
+ramps), which the automatic policy reflects (43.5 dB, between the
+two forced results).
 
 `rinmedia_aac_encode.h` provides an original, allocation-free
 AAC-LC encoder, written from the ISO/IEC 14496-3 structure for the

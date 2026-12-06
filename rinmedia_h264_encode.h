@@ -11,10 +11,16 @@ extern "C" {
 
 #define RIN_MEDIA_H264_ENCODE_ABI_V1 1u
 /* Constrained encoder subset: Baseline profile, 8-bit 4:2:0, frame
- * dimensions that are multiples of 16, every picture an IDR I picture
- * coded with Intra_16x16 prediction and CAVLC. Inter prediction, B/P
- * pictures, CABAC, and interlaced content are explicit unsupported
- * boundaries of this slice, not silently approximated features. */
+ * dimensions that are multiples of 16, CAVLC entropy coding. Pictures
+ * are IDR I pictures whose macroblocks are chosen per macroblock
+ * between Intra_16x16 and Intra_4x4 (see intra_mode below). Inter
+ * coding is not part of the subset yet: idr_interval above 1 is
+ * rejected by config validation rather than silently ignored.
+ * B pictures, CABAC, multiple references and interlaced content are
+ * likewise explicit unsupported boundaries, not silently
+ * approximated features. Deblocking is disabled in every slice
+ * (disable_deblocking_filter_idc = 1), so the decoder output is
+ * exactly the encoder's reconstruction. */
 #define RIN_MEDIA_H264_ENCODE_MAX_WIDTH 1920u
 #define RIN_MEDIA_H264_ENCODE_MAX_HEIGHT 1088u
 #define RIN_MEDIA_H264_ENCODE_MAX_QP 51u
@@ -27,6 +33,19 @@ enum {
     RIN_MEDIA_H264_ENCODE_LIMIT = -5
 };
 
+/* Values for RinMediaH264EncodeConfigV1.intra_mode. */
+enum {
+    /* Rate-distortion choice per macroblock (SSE + lambda * bits,
+     * lambda = 0.85 * 2^((QP-12)/3)); both modes stay reachable. */
+    RIN_MEDIA_H264_INTRA_AUTO = 0,
+    /* Every macroblock Intra_16x16: the pre-Intra_4x4 behaviour,
+     * bit-identical to the original subset. */
+    RIN_MEDIA_H264_INTRA_FORCE_16X16 = 1,
+    /* Every macroblock Intra_4x4 (chroma still uses the shared 8x8
+     * chroma prediction). */
+    RIN_MEDIA_H264_INTRA_FORCE_4X4 = 2
+};
+
 typedef struct RinMediaH264EncodeConfigV1 {
     uint32_t struct_size;
     uint16_t abi_version;
@@ -34,8 +53,29 @@ typedef struct RinMediaH264EncodeConfigV1 {
     uint32_t width;   /* pixels, multiple of 16 */
     uint32_t height;  /* pixels, multiple of 16 */
     uint32_t qp;      /* 0..51, fixed for the stream */
-    uint32_t reserved1[4];
+    /* Formerly reserved1[0]: intra prediction policy for I pictures
+     * (and for intra macroblocks inside P pictures); one of the
+     * RIN_MEDIA_H264_INTRA_* values. */
+    uint32_t intra_mode;
+    /* Formerly reserved1[1]: IDR interval in pictures. Only 0 or 1
+     * (all-IDR, the original behaviour and exact bitstream) is
+     * accepted in this slice; larger values are rejected by
+     * rin_media_h264_encode_config_valid until inter coding lands. */
+    uint32_t idr_interval;
+    uint32_t reserved1[2]; /* must be zero */
 } RinMediaH264EncodeConfigV1;
+
+/* Per-stream statistics of the most recent successfully encoded
+ * picture, for callers (and tests) that need to know which coding
+ * tools the encoder actually chose. */
+typedef struct RinMediaH264EncodeStatsV1 {
+    uint32_t struct_size;
+    uint32_t mb_intra_16x16;
+    uint32_t mb_intra_4x4;
+    uint32_t mb_inter;  /* P_L0_16x16 macroblocks */
+    uint32_t mb_skip;   /* P_Skip macroblocks */
+    uint32_t keyframe;  /* the picture was an IDR */
+} RinMediaH264EncodeStatsV1;
 
 /* Encoder state. The reconstruction frame and per-block coefficient
  * counts live in caller-owned scratch obtained from
@@ -61,6 +101,25 @@ typedef struct RinMediaH264EncoderV1 {
     uint8_t* nz_luma;   /* per 4x4 block TotalCoeffs, current picture */
     uint8_t* nz_chroma; /* per 4x4 block per component */
     uint32_t reserved[4];
+    /* Appended state (the struct_size field covers these): GOP /
+     * reference bookkeeping and per-picture mode statistics. */
+    uint32_t intra_mode;    /* from the config */
+    uint32_t idr_interval;  /* from the config */
+    uint32_t frame_num;     /* next picture's frame_num (inter mode) */
+    uint32_t pic_count;     /* pictures coded since init */
+    uint32_t stat_mb_i16;
+    uint32_t stat_mb_i4;
+    uint32_t stat_mb_inter;
+    uint32_t stat_mb_skip;
+    uint32_t last_keyframe;
+    uint8_t* ref_y;    /* previous reconstructed picture (inter mode) */
+    uint8_t* ref_u;
+    uint8_t* ref_v;
+    uint8_t* i4_modes; /* per 4x4 block: mode 0..8, or 0xff when the
+                        * block's macroblock is not Intra_4x4 */
+    int16_t* mb_mv;    /* per macroblock: motion vector (quarter-pel)
+                        * of inter/skip macroblocks, current picture */
+    uint8_t* mb_kind;  /* per macroblock: 0 intra, 1 inter, 2 skip */
 } RinMediaH264EncoderV1;
 
 int rin_media_h264_encode_config_valid(
@@ -77,10 +136,13 @@ int rin_media_h264_encode_init(
     size_t scratch_bytes);
 
 /* Encode one caller-owned planar 4:2:0 frame (three planes with explicit
- * strides) as one Annex B access unit: SPS and PPS NAL units followed by
- * one IDR slice NAL unit. Every picture is a keyframe in this subset.
- * The output span is failure-atomic: on any error *bytes_written is 0
- * and the stream-visible encoder state (configuration, IDR id) is
+ * strides) as one Annex B access unit. With an IDR interval of 0 or 1
+ * every access unit is SPS + PPS + one IDR slice and every picture is
+ * a keyframe (the original subset, bit-identical). With an interval
+ * N >= 2 the first access unit and every Nth are IDR (with SPS/PPS);
+ * the others carry one P slice. The output span is failure-atomic: on
+ * any error *bytes_written is 0 and the stream-visible encoder state
+ * (configuration, IDR id, GOP position, reference picture) is
  * unchanged, so the caller may retry with a larger output span. No
  * filesystem, descriptor, service, or hardware ownership is part of
  * this API. */
@@ -89,6 +151,18 @@ int rin_media_h264_encode_frame(
     size_t stride_y, const uint8_t* plane_u, size_t stride_u,
     const uint8_t* plane_v, size_t stride_v, uint8_t* output,
     size_t output_capacity, size_t* bytes_written);
+
+/* Whether the most recent successfully encoded picture was an IDR
+ * (a keyframe a muxer must flag as a sync sample). 0 before the
+ * first successful frame. */
+int rin_media_h264_encode_last_frame_keyframe(
+    const RinMediaH264EncoderV1* encoder);
+
+/* Fill *stats (whose struct_size must be set by the caller) with the
+ * mode counts of the most recent successfully encoded picture. */
+int rin_media_h264_encode_stats(const RinMediaH264EncoderV1* encoder,
+                                RinMediaH264EncodeStatsV1* stats,
+                                size_t stats_size);
 
 #ifdef __cplusplus
 }

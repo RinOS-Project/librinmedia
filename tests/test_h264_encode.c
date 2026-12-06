@@ -83,6 +83,16 @@ int main(void)
     cfg = make_config(64, 64, 28);
     cfg.reserved1[0] = 1; /* reserved fields must be zero */
     CHECK(rin_media_h264_encode_config_valid(&cfg) == 0);
+    cfg = make_config(64, 64, 28);
+    cfg.intra_mode = 3; /* only 0 (auto), 1 (force 16x16), 2 (force
+                         * 4x4) are defined */
+    CHECK(rin_media_h264_encode_config_valid(&cfg) == 0);
+    cfg = make_config(64, 64, 28);
+    cfg.intra_mode = RIN_MEDIA_H264_INTRA_FORCE_4X4;
+    CHECK(rin_media_h264_encode_config_valid(&cfg) == 1);
+    cfg = make_config(64, 64, 28);
+    cfg.idr_interval = 2; /* inter coding not in this slice yet */
+    CHECK(rin_media_h264_encode_config_valid(&cfg) == 0);
 
     /* --- scratch sizing and init --- */
     cfg = make_config(64, 64, 28);
@@ -132,6 +142,93 @@ int main(void)
         CHECK(rc == RIN_MEDIA_H264_ENCODE_OUTPUT_TOO_SMALL);
         CHECK(w2 == 0);
         CHECK(enc.idr_pic_id == idr_before);
+    }
+
+    /* --- forced Intra_16x16 is bit-identical to the pre-Intra_4x4
+     * encoder (golden hashes over the two frames encoded above,
+     * replayed here on a fresh encoder with the same content) --- */
+    {
+        RinMediaH264EncoderV1 enc16;
+        RinMediaH264EncodeStatsV1 st;
+        uint64_t h;
+        size_t k;
+        cfg = make_config(64, 64, 28);
+        cfg.intra_mode = RIN_MEDIA_H264_INTRA_FORCE_16X16;
+        memset(&enc16, 0, sizeof enc16);
+        rc = rin_media_h264_encode_init(&enc16, &cfg, scratch, need);
+        CHECK(rc == RIN_MEDIA_H264_ENCODE_OK);
+        memset(y, 120, sizeof y);
+        rc = rin_media_h264_encode_frame(&enc16, y, 64, u, 32, v, 32,
+                                         out, sizeof out, &written);
+        CHECK(rc == RIN_MEDIA_H264_ENCODE_OK);
+        CHECK(written == 49);
+        h = 1469598103934665603ULL;
+        for (k = 0; k < written; ++k) { h ^= out[k]; h *= 1099511628211ULL; }
+        CHECK(h == 0xde070d3ce4766d4dULL);
+        for (i = 0; i < 64 * 64; ++i)
+            y[i] = (uint8_t)(((i % 64) * 4 + (i / 64) * 2) & 0xff);
+        rc = rin_media_h264_encode_frame(&enc16, y, 64, u, 32, v, 32,
+                                         out, sizeof out, &written);
+        CHECK(rc == RIN_MEDIA_H264_ENCODE_OK);
+        CHECK(written == 416);
+        h = 1469598103934665603ULL;
+        for (k = 0; k < written; ++k) { h ^= out[k]; h *= 1099511628211ULL; }
+        CHECK(h == 0xbede48fb67e2eb12ULL);
+        CHECK(rin_media_h264_encode_last_frame_keyframe(&enc16) == 1);
+        st.struct_size = sizeof st;
+        CHECK(rin_media_h264_encode_stats(&enc16, &st, sizeof st) ==
+              RIN_MEDIA_H264_ENCODE_OK);
+        CHECK(st.mb_intra_16x16 == 16 && st.mb_intra_4x4 == 0);
+    }
+
+    /* --- mixed content: AUTO must use both luma paths; the forced
+     * policies must use exactly one --- */
+    {
+        RinMediaH264EncoderV1 encm;
+        RinMediaH264EncodeStatsV1 st;
+        static uint8_t my[128 * 96], mu[64 * 48], mv[64 * 48];
+        static uint8_t mout[1 << 17];
+        size_t mneed;
+        uint8_t* mscratch;
+        int xx, yy;
+        for (yy = 0; yy < 96; ++yy)
+            for (xx = 0; xx < 128; ++xx) {
+                uint32_t s;
+                if (xx < 64) { my[yy * 128 + xx] = 200; continue; }
+                s = (uint32_t)(xx * 73 + yy * 149 + xx * yy);
+                s ^= s >> 7; s *= 2654435761u; s ^= s >> 11;
+                my[yy * 128 + xx] = (uint8_t)(s >> 24);
+            }
+        memset(mu, 128, sizeof mu);
+        memset(mv, 128, sizeof mv);
+        cfg = make_config(128, 96, 28);
+        mneed = rin_media_h264_encode_scratch_size(&cfg);
+        mscratch = (uint8_t*)malloc(mneed);
+        CHECK(mscratch != NULL);
+        memset(&encm, 0, sizeof encm);
+        rc = rin_media_h264_encode_init(&encm, &cfg, mscratch, mneed);
+        CHECK(rc == RIN_MEDIA_H264_ENCODE_OK);
+        rc = rin_media_h264_encode_frame(&encm, my, 128, mu, 64, mv, 64,
+                                         mout, sizeof mout, &written);
+        CHECK(rc == RIN_MEDIA_H264_ENCODE_OK);
+        st.struct_size = sizeof st;
+        CHECK(rin_media_h264_encode_stats(&encm, &st, sizeof st) ==
+              RIN_MEDIA_H264_ENCODE_OK);
+        CHECK(st.mb_intra_16x16 > 0); /* flat half stays 16x16 */
+        CHECK(st.mb_intra_4x4 > 0);   /* detailed half picks 4x4 */
+        CHECK(st.mb_intra_16x16 + st.mb_intra_4x4 == 48);
+        cfg.intra_mode = RIN_MEDIA_H264_INTRA_FORCE_4X4;
+        memset(&encm, 0, sizeof encm);
+        rc = rin_media_h264_encode_init(&encm, &cfg, mscratch, mneed);
+        CHECK(rc == RIN_MEDIA_H264_ENCODE_OK);
+        rc = rin_media_h264_encode_frame(&encm, my, 128, mu, 64, mv, 64,
+                                         mout, sizeof mout, &written);
+        CHECK(rc == RIN_MEDIA_H264_ENCODE_OK);
+        st.struct_size = sizeof st;
+        CHECK(rin_media_h264_encode_stats(&encm, &st, sizeof st) ==
+              RIN_MEDIA_H264_ENCODE_OK);
+        CHECK(st.mb_intra_4x4 == 48 && st.mb_intra_16x16 == 0);
+        free(mscratch);
     }
 
     /* --- NULL arguments are rejected, not dereferenced --- */
