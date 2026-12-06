@@ -53,6 +53,14 @@ typedef struct RinMediaDemuxTrackV1 {
      * container reader does not surface them. */
     uint32_t sample_rate;
     uint32_t channel_count;
+    /* Appended: for an MP4 track with an edit list, the first
+     * non-empty edit's media_time in track timescale ticks -- the
+     * offset into the media at which presentation starts (e.g. AAC
+     * priming compensation). 0 when the track has no edit list or
+     * its first edit starts at the media beginning. Packet
+     * timestamps are NOT shifted by this value; it is reported so
+     * callers can align decoded output themselves. */
+    uint32_t initial_offset_ticks;
 } RinMediaDemuxTrackV1;
 
 typedef struct RinMediaDemuxInfoV1 {

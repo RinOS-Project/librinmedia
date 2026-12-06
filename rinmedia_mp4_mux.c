@@ -70,6 +70,7 @@ int rin_media_mp4_mux_aac_config_valid(
         config->channels > 8u || config->avg_bitrate == 0u)
         return 0;
     if (config->asc_size < 2u || config->asc_size > 8u) return 0;
+    if (config->priming_samples > 0x7fffffffu) return 0;
     /* Audio object type is the first 5 bits of the ASC; this
      * library's esds carries AAC (0x40) and its encoder emits LC. */
     if ((config->asc[0] >> 3) != 2u) return 0;
@@ -120,6 +121,7 @@ static int mux_init_impl(RinMediaMp4MuxV1* mux,
         mux->audio_codec = RIN_MEDIA_MP4_MUX_AUDIO_CODEC_AAC_MP4A;
         mux->audio_avg_bitrate = aac->avg_bitrate;
         mux->audio_asc_size = aac->asc_size;
+        mux->audio_priming_samples = aac->priming_samples;
         memcpy(mux->audio_asc, aac->asc, aac->asc_size);
     }
     mux->ready = 1u;
@@ -520,10 +522,12 @@ static size_t mux_avcc_size(const RinMediaMp4MuxV1* mux)
 /* Byte size of one trak for a track with the given stsd entry size,
  * stts run count, keyframe count (stss; 0 for audio) and sample
  * count. media_header_size is 20 for vmhd (video) and 16 for smhd
- * (audio). */
+ * (audio). has_elst adds the edts box (36 bytes: edts header 8 +
+ * elst box 28 = header 8 + full header 4 + count 4 + one 12-byte
+ * version-0 entry). */
 static size_t mux_trak_size(size_t entry_size, uint32_t runs,
                             uint32_t keyframes, uint32_t sample_count,
-                            size_t media_header_size)
+                            size_t media_header_size, int has_elst)
 {
     size_t stsd = 8u + 8u + entry_size;
     size_t stts = 8u + 8u + (size_t)runs * 8u;
@@ -532,7 +536,7 @@ static size_t mux_trak_size(size_t entry_size, uint32_t runs,
                   (8u + 12u + (size_t)sample_count * 4u) + 20u;
     size_t minf = 8u + media_header_size + 36u + stbl;
     size_t mdia = 8u + 32u + 45u + minf;
-    return 8u + 92u + mdia;
+    return 8u + 92u + (has_elst ? 36u : 0u) + mdia;
 }
 
 /* Byte size of the esds box for the configured ASC: box header +
@@ -554,17 +558,20 @@ static size_t mux_moov_size(const RinMediaMp4MuxV1* mux)
                                  mux_stts_runs(mux->sample_durations,
                                                mux->sample_count),
                                  mux->keyframe_count, mux->sample_count,
-                                 20u);
+                                 20u, 0);
     if (mux->has_audio) {
         /* Audio stsd entry: AudioSampleEntry, 36 bytes ('sowt'), or
          * 36 + the esds box for 'mp4a'. */
         size_t audio_entry = 36u;
-        if (mux->audio_codec == RIN_MEDIA_MP4_MUX_AUDIO_CODEC_AAC_MP4A)
+        int has_elst = 0;
+        if (mux->audio_codec == RIN_MEDIA_MP4_MUX_AUDIO_CODEC_AAC_MP4A) {
             audio_entry += mux_esds_size(mux);
+            has_elst = mux->audio_priming_samples != 0u;
+        }
         total += mux_trak_size(audio_entry,
                                mux_stts_runs(mux->audio_sample_durations,
                                              mux->audio_sample_count),
-                               0u, mux->audio_sample_count, 16u);
+                               0u, mux->audio_sample_count, 16u, has_elst);
     }
     return total;
 }
@@ -586,7 +593,13 @@ static uint32_t mux_movie_duration(const RinMediaMp4MuxV1* mux)
 {
     uint64_t duration = mux->total_duration_ticks;
     if (mux->has_audio) {
-        uint32_t audio = mux_rescale_u32(mux->audio_total_duration_ticks,
+        /* Presented audio duration: priming samples are not part of
+         * the presentation when an edit list compensates them. */
+        uint64_t presented = mux->audio_total_duration_ticks;
+        if (mux->audio_priming_samples != 0u &&
+            presented > mux->audio_priming_samples)
+            presented -= mux->audio_priming_samples;
+        uint32_t audio = mux_rescale_u32(presented,
                                          mux->audio_sample_rate,
                                          mux->time_scale);
         if (audio > duration) duration = audio;
@@ -783,9 +796,16 @@ static void mux_write_trak(BoxWriter* w, const RinMediaMp4MuxV1* mux,
     const uint32_t media_duration = track_ticks > UINT32_MAX
                                         ? UINT32_MAX
                                         : (uint32_t)track_ticks;
-    /* tkhd durations are expressed in the movie timescale. */
+    /* tkhd durations are expressed in the movie timescale. For an
+     * AAC track with priming, the presented duration excludes the
+     * priming samples (the edit list below maps the media onto it). */
+    const int has_elst =
+        is_audio && mux->audio_codec == RIN_MEDIA_MP4_MUX_AUDIO_CODEC_AAC_MP4A &&
+        mux->audio_priming_samples != 0u;
+    const uint64_t presented_ticks =
+        has_elst ? track_ticks - mux->audio_priming_samples : track_ticks;
     const uint32_t header_duration =
-        is_audio ? mux_rescale_u32(track_ticks, mux->audio_sample_rate,
+        is_audio ? mux_rescale_u32(presented_ticks, mux->audio_sample_rate,
                                    mux->time_scale)
                  : media_duration;
     size_t trak = bw_begin_box(w, "trak");
@@ -807,6 +827,22 @@ static void mux_write_trak(BoxWriter* w, const RinMediaMp4MuxV1* mux,
     bw_u32(w, is_audio ? 0u : mux->width << 16);
     bw_u32(w, is_audio ? 0u : mux->height << 16);
     bw_end_box(w, box);
+
+    if (has_elst) {
+        /* Edit list (ISO 14496-12): one normal edit that starts the
+         * presentation priming_samples into the media and plays it
+         * at rate 1.0 for the track's presented duration. */
+        size_t edts = bw_begin_box(w, "edts");
+        box = bw_begin_box(w, "elst");
+        bw_full_header(w, 0u, 0u);
+        bw_u32(w, 1u); /* entry_count */
+        bw_u32(w, header_duration); /* segment_duration, movie ts */
+        bw_u32(w, mux->audio_priming_samples); /* media_time, track ts */
+        bw_u16(w, 1u); /* media_rate_integer: 1.0 */
+        bw_u16(w, 0u); /* media_rate_fraction */
+        bw_end_box(w, box);
+        bw_end_box(w, edts);
+    }
 
     {
         size_t mdia = bw_begin_box(w, "mdia");
@@ -916,6 +952,11 @@ static int mux_finish_impl(RinMediaMp4MuxV1* mux,
         if (mux->audio_sample_count == 0u || !audio_blob ||
             audio_blob_size != mux->audio_total_sample_bytes ||
             mux->audio_total_duration_ticks > UINT32_MAX)
+            return RIN_MEDIA_MP4_MUX_INVALID;
+        /* Priming must leave at least one presented sample. */
+        if (mux->audio_priming_samples != 0u &&
+            (uint64_t)mux->audio_priming_samples >=
+                mux->audio_total_duration_ticks)
             return RIN_MEDIA_MP4_MUX_INVALID;
     } else if (audio_blob_size != 0u) {
         return RIN_MEDIA_MP4_MUX_INVALID;

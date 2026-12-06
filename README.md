@@ -296,8 +296,25 @@ sample entry whose `esds` box carries the caller's
 AudioSpecificConfig and track bitrate. One sample is one
 raw_data_block; its duration is in sample frames per channel (1024
 for a full LC frame) and the payload size is independent of it.
-The muxer writes no priming/edit-list metadata, so the one-frame
-decode delay documented for the encoder is presented as-is.
+Priming compensation (added 2026-12-06): the AAC config's
+caller-supplied `priming_samples` (the encoder delay in sample
+frames per channel; this library's encoder delays by exactly
+1024, but the muxer does not hardcode it) makes the muxer write a
+version-0 `edts`/`elst` on the audio track (media_time =
+priming_samples, segment duration = the presented track duration
+in the movie timescale, rate 1.0) and use presented durations
+(media minus priming) in tkhd/mvhd; the demux reader surfaces the
+offset as `RinMediaDemuxTrackV1.initial_offset_ticks`. PCM tracks
+never get an edit list. Callers that want the presented duration
+to equal the source duration should append one flush frame of
+silence after the last source frame, as with any priming-carrying
+AAC workflow. Validated on this host (2026-12-06): the mux test's
+47-frame file with priming 1024 round-trips through inspect/index
+(offset 1024 reported, media duration and packets unchanged);
+ffprobe reports format duration 1.000000 s (vs 1.002667 s
+unprimed) and ffmpeg decoding a silence-then-noise-burst file
+presents the burst exactly 1024 samples earlier than the unprimed
+file, with the presented length reduced by the priming amount.
 Validated on this host (2026-12-06): a 30-frame video + 47-frame
 48 kHz stereo AAC file round-trips through inspect/index with
 exact per-packet sizes, timestamps, durations, and payloads;

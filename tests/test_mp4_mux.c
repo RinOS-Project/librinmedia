@@ -526,6 +526,8 @@ int main(int argc, char** argv)
                 CHECK(info.tracks[1].duration_ticks == 48000u);
                 CHECK(info.tracks[1].sample_rate == 48000u);
                 CHECK(info.tracks[1].channel_count == 2u);
+                /* PCM tracks never carry an edit list. */
+                CHECK(info.tracks[1].initial_offset_ticks == 0u);
             }
             memset(&table, 0, sizeof table);
             table.struct_size = sizeof table;
@@ -789,6 +791,8 @@ int main(int argc, char** argv)
                 CHECK(info.tracks[1].duration_ticks == 47u * 1024u);
                 CHECK(info.tracks[1].sample_rate == 48000u);
                 CHECK(info.tracks[1].channel_count == 2u);
+                /* No priming configured: no edit list. */
+                CHECK(info.tracks[1].initial_offset_ticks == 0u);
             }
             memset(&table, 0, sizeof table);
             table.struct_size = sizeof table;
@@ -842,6 +846,247 @@ int main(int argc, char** argv)
             }
             printf("test_mp4_mux aac: file=%s bytes=%zu pcm=%s\n",
                    aac_path, aac_file_size, pcm_path);
+        }
+    }
+
+    /* --- A/V mux: AAC with priming (edit list) --- */
+    {
+        const char* aac_path =
+            argc > 3 ? argv[3] : "test_mp4_mux_aac.mp4";
+        static uint8_t p_mux_scratch[1 << 16];
+        static uint8_t p_file[1 << 20];
+        static uint8_t p_vblob[1 << 20];
+        static uint8_t p_ablob[1 << 20];
+        static uint8_t p_sample[1 << 16];
+        static int16_t p_pcm[47 * 1024 * 2];
+        static uint8_t p_enc_scratch[1 << 19];
+        RinMediaMp4MuxV1 pmux;
+        RinMediaMp4MuxAacConfigV1 paacf;
+        RinMediaAacEncodeConfigV1 pec;
+        RinMediaAacEncoderV1 penc;
+        size_t p_vblob_size = 0, p_ablob_size = 0;
+        size_t p_file_size = 0;
+        uint32_t j;
+        int i;
+
+        for (i = 0; i < 47 * 1024; ++i) {
+            static const int16_t qw[4] = {0, 11585, 16384, 11585};
+            int16_t v = qw[(i / 12) & 3];
+            if (((i / 12) & 4) != 0) v = (int16_t)-v;
+            p_pcm[2 * i] = v;
+            p_pcm[2 * i + 1] = v;
+        }
+        memset(&pec, 0, sizeof pec);
+        pec.struct_size = sizeof pec;
+        pec.abi_version = RIN_MEDIA_AAC_ENCODE_ABI_V1;
+        pec.sample_rate = 48000u;
+        pec.channels = 2u;
+        pec.bitrate_per_channel = 128000u;
+        rc = rin_media_aac_encode_init(
+            &penc, &pec, p_enc_scratch,
+            rin_media_aac_encode_scratch_size(&pec));
+        CHECK(rc == RIN_MEDIA_AAC_ENCODE_OK);
+
+        memset(&paacf, 0, sizeof paacf);
+        paacf.struct_size = sizeof paacf;
+        paacf.abi_version = RIN_MEDIA_MP4_MUX_ABI_V1;
+        paacf.sample_rate = 48000u;
+        paacf.channels = 2u;
+        paacf.avg_bitrate = 256000u;
+        paacf.asc_size = (uint32_t)rin_media_aac_encode_audio_specific_config(
+            &pec, paacf.asc, sizeof paacf.asc);
+        paacf.priming_samples = 1024u;
+        CHECK(rin_media_mp4_mux_aac_config_valid(&paacf) == 1);
+        {
+            RinMediaMp4MuxAacConfigV1 bad = paacf;
+            bad.priming_samples = 0x80000000u; /* > INT32_MAX */
+            CHECK(rin_media_mp4_mux_aac_config_valid(&bad) == 0);
+        }
+        rc = rin_media_mp4_mux_init_aac(
+            &pmux, &cfg, &paacf, p_mux_scratch,
+            rin_media_mp4_mux_scratch_size(&cfg));
+        CHECK(rc == RIN_MEDIA_MP4_MUX_OK);
+        CHECK(pmux.audio_priming_samples == 1024u);
+
+        for (j = 0; j < 47u; ++j) {
+            uint8_t raw[8192];
+            size_t raw_len = 0, ss = 0;
+            rc = rin_media_aac_encode_frame(&penc, p_pcm + j * 2048,
+                                            raw, sizeof raw, &raw_len);
+            CHECK(rc == RIN_MEDIA_AAC_ENCODE_OK && raw_len > 0u);
+            rc = rin_media_mp4_mux_add_aac_sample(
+                &pmux, raw, raw_len, 1024u, p_sample, sizeof p_sample,
+                &ss);
+            CHECK(rc == RIN_MEDIA_MP4_MUX_OK);
+            memcpy(p_ablob + p_ablob_size, p_sample, ss);
+            p_ablob_size += ss;
+        }
+        {
+            RinMediaH264EncodeConfigV1 ecfg = enc_config();
+            RinMediaH264EncoderV1 enc;
+            static uint8_t enc_scratch[1 << 20];
+            static uint8_t au[1 << 16];
+            static uint8_t y[WIDTH * HEIGHT],
+                u[(WIDTH / 2) * (HEIGHT / 2)],
+                v[(WIDTH / 2) * (HEIGHT / 2)];
+            size_t enc_need = rin_media_h264_encode_scratch_size(&ecfg);
+            rc = rin_media_h264_encode_init(&enc, &ecfg, enc_scratch,
+                                            enc_need);
+            CHECK(rc == RIN_MEDIA_H264_ENCODE_OK);
+            for (j = 0; j < (uint32_t)FRAMES; ++j) {
+                size_t written = 0;
+                size_t sample_size = 0;
+                make_frame((int)j, y, u, v);
+                rc = rin_media_h264_encode_frame(
+                    &enc, y, WIDTH, u, WIDTH / 2, v, WIDTH / 2, au,
+                    sizeof au, &written);
+                CHECK(rc == RIN_MEDIA_H264_ENCODE_OK && written > 0u);
+                rc = rin_media_mp4_mux_add_access_unit(
+                    &pmux, au, written, FRAME_DURATION,
+                    RIN_MEDIA_MP4_MUX_SAMPLE_KEYFRAME, p_sample,
+                    sizeof p_sample, &sample_size);
+                CHECK(rc == RIN_MEDIA_MP4_MUX_OK);
+                memcpy(p_vblob + p_vblob_size, p_sample, sample_size);
+                p_vblob_size += sample_size;
+            }
+        }
+
+        p_file_size = rin_media_mp4_mux_file_size(&pmux);
+        CHECK(p_file_size > p_vblob_size + p_ablob_size);
+        {
+            size_t written = 0;
+            rc = rin_media_mp4_mux_finish_av(
+                &pmux, p_vblob, p_vblob_size, p_ablob, p_ablob_size,
+                p_file, sizeof p_file, &written);
+            CHECK(rc == RIN_MEDIA_MP4_MUX_OK);
+            CHECK(written == p_file_size);
+        }
+
+        /* Own inspect: the audio track reports the priming offset,
+         * the media duration is unchanged, packets are unchanged. */
+        {
+            RinMediaDemuxInfoV1 info;
+            RinMediaDemuxPacketTableV1 table;
+            uint32_t k;
+            uint32_t audio_packets = 0u;
+            memset(&info, 0, sizeof info);
+            info.struct_size = sizeof info;
+            info.abi_version = RIN_MEDIA_DEMUX_ABI_V1;
+            rc = rin_media_container_inspect(p_file, p_file_size, &info,
+                                             sizeof info);
+            CHECK(rc == RIN_MEDIA_DEMUX_OK);
+            CHECK(info.track_count == 2u);
+            if (info.track_count == 2u) {
+                CHECK(info.tracks[0].initial_offset_ticks == 0u);
+                CHECK(info.tracks[1].initial_offset_ticks == 1024u);
+                CHECK(info.tracks[1].duration_ticks == 47u * 1024u);
+            }
+            memset(&table, 0, sizeof table);
+            table.struct_size = sizeof table;
+            table.abi_version = RIN_MEDIA_DEMUX_ABI_V1;
+            rc = rin_media_container_index_packets(
+                p_file, p_file_size, &info, sizeof info, &table,
+                sizeof table);
+            CHECK(rc == RIN_MEDIA_DEMUX_OK);
+            for (k = 0; k < table.packet_count; ++k)
+                if (table.packets[k].track_id == 2u) ++audio_packets;
+            CHECK(audio_packets == 47u);
+        }
+
+        /* Write the primed file for external (ffprobe/ffmpeg)
+         * verification next to the unprimed one. */
+        {
+            char primed_path[1024];
+            FILE* f;
+            snprintf(primed_path, sizeof primed_path, "%s.primed.mp4",
+                     aac_path);
+            f = fopen(primed_path, "wb");
+            CHECK(f != NULL);
+            if (f) {
+                CHECK(fwrite(p_file, 1, p_file_size, f) == p_file_size);
+                fclose(f);
+            }
+            printf("test_mp4_mux aac-primed: file=%s bytes=%zu\n",
+                   primed_path, p_file_size);
+        }
+
+        /* Priming that consumes the whole track is rejected at
+         * finish (nothing would be presented). */
+        {
+            RinMediaMp4MuxV1 qmux;
+            static uint8_t q_scratch[1 << 16];
+            static uint8_t q_sample[1 << 16];
+            uint8_t raw[8192];
+            size_t raw_len = 0, ss = 0, written = 0;
+            RinMediaAacEncoderV1 qenc;
+            rc = rin_media_aac_encode_init(
+                &qenc, &pec, p_enc_scratch,
+                rin_media_aac_encode_scratch_size(&pec));
+            CHECK(rc == RIN_MEDIA_AAC_ENCODE_OK);
+            rc = rin_media_mp4_mux_init_aac(
+                &qmux, &cfg, &paacf, q_scratch,
+                rin_media_mp4_mux_scratch_size(&cfg));
+            CHECK(rc == RIN_MEDIA_MP4_MUX_OK);
+            rc = rin_media_aac_encode_frame(&qenc, p_pcm, raw,
+                                            sizeof raw, &raw_len);
+            CHECK(rc == RIN_MEDIA_AAC_ENCODE_OK);
+            rc = rin_media_mp4_mux_add_aac_sample(
+                &qmux, raw, raw_len, 1024u, q_sample, sizeof q_sample,
+                &ss);
+            CHECK(rc == RIN_MEDIA_MP4_MUX_OK);
+            /* One video frame so finish reaches the priming check
+             * with a complete video track. */
+            {
+                RinMediaH264EncodeConfigV1 ecfg = enc_config();
+                RinMediaH264EncoderV1 enc;
+                static uint8_t enc_scratch[1 << 20];
+                static uint8_t au[1 << 16];
+                static uint8_t y[WIDTH * HEIGHT],
+                    u[(WIDTH / 2) * (HEIGHT / 2)],
+                    v[(WIDTH / 2) * (HEIGHT / 2)];
+                size_t enc_need =
+                    rin_media_h264_encode_scratch_size(&ecfg);
+                size_t au_len = 0, sample_size = 0;
+                rc = rin_media_h264_encode_init(&enc, &ecfg,
+                                                enc_scratch, enc_need);
+                CHECK(rc == RIN_MEDIA_H264_ENCODE_OK);
+                make_frame(0, y, u, v);
+                rc = rin_media_h264_encode_frame(
+                    &enc, y, WIDTH, u, WIDTH / 2, v, WIDTH / 2, au,
+                    sizeof au, &au_len);
+                CHECK(rc == RIN_MEDIA_H264_ENCODE_OK);
+                rc = rin_media_mp4_mux_add_access_unit(
+                    &qmux, au, au_len, FRAME_DURATION,
+                    RIN_MEDIA_MP4_MUX_SAMPLE_KEYFRAME, q_sample,
+                    sizeof q_sample, &sample_size);
+                CHECK(rc == RIN_MEDIA_MP4_MUX_OK);
+                /* The exact one-frame audio blob: priming (1024) >=
+                 * total duration (1024) must be the rejection. */
+                {
+                    static uint8_t one_frame[8192];
+                    size_t one_len = 0;
+                    RinMediaMp4MuxV1 rmux;
+                    static uint8_t r_scratch[1 << 16];
+                    rc = rin_media_mp4_mux_init_aac(
+                        &rmux, &cfg, &paacf, r_scratch,
+                        rin_media_mp4_mux_scratch_size(&cfg));
+                    CHECK(rc == RIN_MEDIA_MP4_MUX_OK);
+                    rc = rin_media_mp4_mux_add_aac_sample(
+                        &rmux, raw, raw_len, 1024u, one_frame,
+                        sizeof one_frame, &one_len);
+                    CHECK(rc == RIN_MEDIA_MP4_MUX_OK);
+                    rc = rin_media_mp4_mux_add_access_unit(
+                        &rmux, au, au_len, FRAME_DURATION,
+                        RIN_MEDIA_MP4_MUX_SAMPLE_KEYFRAME, q_sample,
+                        sizeof q_sample, &sample_size);
+                    CHECK(rc == RIN_MEDIA_MP4_MUX_OK);
+                    rc = rin_media_mp4_mux_finish_av(
+                        &rmux, q_sample, sample_size, one_frame,
+                        one_len, p_file, sizeof p_file, &written);
+                    CHECK(rc == RIN_MEDIA_MP4_MUX_INVALID);
+                    CHECK(written == 0u);
+                }
+            }
         }
     }
 

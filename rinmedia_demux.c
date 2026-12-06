@@ -277,6 +277,47 @@ static int mp4_sample_entry(const uint8_t* data, size_t length,
     return 1;
 }
 
+/* Edit list: report the media_time of the first non-empty edit
+ * (media_time >= 0) as the track's initial offset, in track
+ * timescale ticks. Empty edits (media_time == -1) are skipped.
+ * Versions 0 and 1 are parsed; a truncated or unsupported elst
+ * fails the inspect, like the other track fields. */
+static int mp4_edit_list_offset(const uint8_t* data, size_t length,
+                                uint32_t* offset_ticks)
+{
+    uint32_t count;
+    uint32_t i;
+    size_t entry_size;
+    size_t pos;
+    if (!data || !offset_ticks || length < 8u) return 0;
+    *offset_ticks = 0u;
+    if (data[0] == 0u) {
+        entry_size = 12u;
+    } else if (data[0] == 1u) {
+        entry_size = 20u;
+    } else {
+        return 0;
+    }
+    count = read_be32(data + 4u);
+    pos = 8u;
+    for (i = 0u; i < count; ++i) {
+        int64_t media_time;
+        if (pos + entry_size > length) return 0;
+        if (entry_size == 12u) {
+            media_time = (int32_t)read_be32(data + pos + 4u);
+        } else {
+            media_time = (int64_t)read_be64(data + pos + 8u);
+        }
+        if (media_time >= 0) {
+            if (media_time > (int64_t)UINT32_MAX) return 0;
+            *offset_ticks = (uint32_t)media_time;
+            return 1;
+        }
+        pos += entry_size;
+    }
+    return 1;
+}
+
 static int mp4_track_id_exists(const RinMediaDemuxInfoV1* output,
                                uint32_t track_id)
 {
@@ -327,6 +368,13 @@ static int mp4_find_track_fields(const uint8_t* data, size_t begin, size_t end,
             *seen_fields |= UINT32_C(0x04);
             if (!mp4_handler_kind(data + box.payload, box.end - box.payload,
                                   &track->kind))
+                return 0;
+        } else if (box.type == UINT32_C(0x656c7374)) { /* elst */
+            if ((*seen_fields & UINT32_C(0x10)) != 0u) return 0;
+            *seen_fields |= UINT32_C(0x10);
+            if (!mp4_edit_list_offset(data + box.payload,
+                                      box.end - box.payload,
+                                      &track->initial_offset_ticks))
                 return 0;
         } else if (box.type == UINT32_C(0x73747364)) { /* stsd */
             const uint8_t* payload = data + box.payload;
@@ -380,7 +428,7 @@ static int mp4_inspect(const uint8_t* data, size_t source_bytes,
                     if (!mp4_find_track_fields(data, trak_box.payload,
                                                trak_box.end, &track, 0,
                                                &seen_fields) ||
-                        seen_fields != UINT32_C(0x0f) ||
+                        (seen_fields & UINT32_C(0x0f)) != UINT32_C(0x0f) ||
                         track.track_id == 0u || track.kind == 0u ||
                         track.codec_id == 0u || track.time_scale == 0u ||
                         mp4_track_id_exists(output, track.track_id))
@@ -2157,7 +2205,7 @@ static int mp4_index_packets(const uint8_t* data, size_t source_bytes,
                     if (!mp4_find_track_fields(data, track_box.payload,
                                                track_box.end, &track, 0,
                                                &seen_fields) ||
-                        seen_fields != UINT32_C(0x0f))
+                        (seen_fields & UINT32_C(0x0f)) != UINT32_C(0x0f))
                         return 0;
                     if (media_track_index(info, track.track_id) < 0)
                         return 0;

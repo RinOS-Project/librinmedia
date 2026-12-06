@@ -59,12 +59,25 @@ extern "C" {
  * and does not re-derive one from the other. The mdat layout is one
  * chunk per track (video chunk first, then the audio chunk); A/V
  * sync is carried by the per-track timestamps, both starting at
- * zero. Note the AAC delay documented in rinmedia_aac_encode.h:
- * decoded audio lags the source by one frame, which container-level
- * priming metadata (edit lists / iTunSMPB) would normally carry;
- * this muxer does not write such metadata, so players present the
- * decoded stream with its one-frame delay, exactly as the raw
- * stream decodes.
+ * zero.
+ *
+ * Priming / edit list: an AAC track's config may carry
+ * priming_samples -- the encoder delay, in sample frames per
+ * channel, that a decoder must skip at the start of the track (the
+ * caller's fact: this library's own AAC encoder delays by exactly
+ * one frame, 1024, but the muxer does not hardcode that). When
+ * priming_samples > 0 the audio trak gains an 'edts'/'elst' box
+ * (version 0, one entry: segment_duration = the track's presented
+ * duration in the movie timescale, media_time = priming_samples in
+ * the track timescale, rate 1.0), and the tkhd/mvhd durations use
+ * the presented duration (media duration minus priming), so
+ * players present the decoded audio aligned at sample 0 with the
+ * intended duration. The mdhd media duration stays the full media
+ * length, priming samples included. priming_samples must be
+ * smaller than the track's total duration; finish() rejects a
+ * priming that is not. PCM tracks have no priming concept in this
+ * muxer and never get an edit list. This library's own reader
+ * surfaces the offset as the track's initial_offset_ticks.
  *
  * The muxer is allocation-free and failure-atomic, in the same style
  * as the rest of this library: the sample table and parameter sets
@@ -137,7 +150,8 @@ typedef struct RinMediaMp4MuxV1 {
     uint32_t audio_avg_bitrate; /* bits/s, written into esds */
     uint32_t audio_asc_size;    /* bytes used in audio_asc */
     uint8_t audio_asc[8];       /* AudioSpecificConfig bytes */
-    uint32_t reserved2[2];
+    uint32_t audio_priming_samples; /* elst media_time, 0 = no elst */
+    uint32_t reserved2[1];
 } RinMediaMp4MuxV1;
 
 enum {
@@ -165,7 +179,12 @@ typedef struct RinMediaMp4MuxAacConfigV1 {
     uint8_t asc[8];       /* AudioSpecificConfig; the first 5 bits
                            * must name AAC-LC (audio object type 2),
                            * the only profile this library encodes */
-    uint32_t reserved0[2];
+    uint32_t priming_samples; /* encoder delay in sample frames per
+                               * channel; 0 = no edit list. Must be
+                               * < the track's total duration at
+                               * finish time and <= INT32_MAX (the
+                               * version-0 elst media_time is i32). */
+    uint32_t reserved0[1];
 } RinMediaMp4MuxAacConfigV1;
 
 int rin_media_mp4_mux_config_valid(const RinMediaMp4MuxConfigV1* config);
