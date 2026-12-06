@@ -10,6 +10,7 @@
  * same split the MP4 muxer test uses. */
 #include "rinmedia_aac.h"
 #include "rinmedia_aac_encode.h"
+#include "rinmedia_aac_tables.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -91,6 +92,12 @@ static double gen_sample(int kind, int ch, long n, uint32_t rate)
         return 0.94 * sin(2.0 * 3.141592653589793 * 300.0 * t);
     case 6: /* 1 kHz sine at -60 dBFS */
         return 0.001 * sin(2.0 * 3.141592653589793 * 1000.0 * t);
+    case 7: /* sawtooth ramp, period 2048 samples (L up, R down);
+             * the dense-spectrum signal of the quality harness */
+        {
+            double v = (double)((n % 2048) - 1024) / 32768.0;
+            return ch == 0 ? v : -v;
+        }
     default:
         return 0.0;
     }
@@ -392,6 +399,213 @@ static void test_reservoir(void)
     }
 }
 
+/* ---- TNS (slice 8) ---- */
+
+static int test_encoder_init_tns(TestEncoder* te, uint32_t rate,
+                                 uint32_t channels, uint32_t bitrate,
+                                 uint32_t wm, uint32_t tns)
+{
+    RinMediaAacEncodeConfigV1 cfg = make_config(rate, channels, bitrate);
+    size_t need;
+    cfg.window_mode = wm;
+    cfg.tns_mode = tns;
+    need = rin_media_aac_encode_scratch_size(&cfg);
+    memset(te, 0, sizeof *te);
+    te->scratch = (uint8_t*)malloc(need != 0u ? need : 1u);
+    if (te->scratch == NULL) return -1;
+    return rin_media_aac_encode_init(&te->enc, &cfg, te->scratch, need);
+}
+
+/* FNV-1a 64 over the raw frames of one harness signal encoded
+ * with the given window/TNS modes; optionally copies the frames
+ * out for byte comparison. */
+static uint64_t hash_signal(int kind, uint32_t rate, uint32_t channels,
+                            uint32_t br, uint32_t wm, uint32_t tns,
+                            int frames, uint8_t* out_all,
+                            size_t* out_len)
+{
+    TestEncoder te;
+    uint64_t h = 1469598103934665603ull;
+    size_t total = 0u;
+    int i;
+    CHECK(test_encoder_init_tns(&te, rate, channels, br, wm, tns) == 0);
+    for (i = 0; i < frames; ++i) {
+        int16_t frame[2048];
+        uint8_t out[8192];
+        size_t w = 0u, k;
+        fill_pcm(frame, kind, channels, rate, (long)i * 1024, 1024);
+        CHECK(rin_media_aac_encode_frame(&te.enc, frame, out,
+                                         sizeof out, &w) == 0);
+        CHECK(w > 0u);
+        for (k = 0u; k < w; ++k) {
+            h ^= out[k];
+            h *= 1099511628211ull;
+        }
+        if (out_all != NULL) {
+            memcpy(out_all + total, out, w);
+            total += w;
+        }
+    }
+    free(te.scratch);
+    if (out_len != NULL) *out_len = total;
+    return h;
+}
+
+static void test_tns(void)
+{
+    RinMediaAacEncodeConfigV1 cfg;
+    size_t i;
+
+    /* Config validation: tns_mode above FORCE_ON is rejected. */
+    cfg = make_config(48000u, 2u, 128000u);
+    cfg.tns_mode = 3u;
+    CHECK(rin_media_aac_encode_config_valid(&cfg) == 0);
+    CHECK(rin_media_aac_encode_scratch_size(&cfg) == 0u);
+    cfg.tns_mode = RIN_MEDIA_AAC_TNS_FORCE_ON;
+    CHECK(rin_media_aac_encode_config_valid(&cfg) == 1);
+
+    /* The standard's quantized reflection-coefficient tables
+     * must stay inside the stable region: every entry satisfies
+     * |k| < 1, so every transmitted filter is stable by
+     * construction. */
+    CHECK(sizeof rin_aac_tns_coef_3 /
+          sizeof rin_aac_tns_coef_3[0] == 8u);
+    CHECK(sizeof rin_aac_tns_coef_4 /
+          sizeof rin_aac_tns_coef_4[0] == 16u);
+    for (i = 0u; i < 8u; ++i)
+        CHECK(rin_aac_tns_coef_3[i] > -1.0 && rin_aac_tns_coef_3[i] < 1.0);
+    for (i = 0u; i < 16u; ++i)
+        CHECK(rin_aac_tns_coef_4[i] > -1.0 && rin_aac_tns_coef_4[i] < 1.0);
+    for (i = 0u; i < 13u; ++i) {
+        CHECK(rin_aac_tns_max_bands_1024[i] >= 1 &&
+              rin_aac_tns_max_bands_1024[i] <= 51);
+        CHECK(rin_aac_tns_max_bands_128[i] >= 1 &&
+              rin_aac_tns_max_bands_128[i] <= 14);
+    }
+
+    /* Forced-off output is bit-identical to the pre-TNS encoder:
+     * golden hashes captured from the slice-7 library over the
+     * raw frames of the harness signals. */
+    CHECK(hash_signal(1, 48000u, 2u, 128000u, 0u,
+                      RIN_MEDIA_AAC_TNS_OFF, 16, NULL, NULL) ==
+          0x6bdc23497d4ad3e8ull); /* sine1k */
+    CHECK(hash_signal(4, 48000u, 2u, 96000u, 0u,
+                      RIN_MEDIA_AAC_TNS_OFF, 16, NULL, NULL) ==
+          0xb955a18f97ac77d5ull); /* clicks */
+    CHECK(hash_signal(0, 48000u, 2u, 64000u, 0u,
+                      RIN_MEDIA_AAC_TNS_OFF, 8, NULL, NULL) ==
+          0x72ba407dcb522da3ull); /* silence */
+    CHECK(hash_signal(3, 48000u, 1u, 96000u, 0u,
+                      RIN_MEDIA_AAC_TNS_OFF, 16, NULL, NULL) ==
+          0x44458a5922b4d175ull); /* sweep */
+    CHECK(hash_signal(5, 48000u, 2u, 128000u, 0u,
+                      RIN_MEDIA_AAC_TNS_OFF, 16, NULL, NULL) ==
+          0xb6f5fb6eca9c1805ull); /* fullscale */
+    CHECK(hash_signal(2, 48000u, 2u, 128000u, 0u,
+                      RIN_MEDIA_AAC_TNS_OFF, 16, NULL, NULL) ==
+          0xfde9b3b407468d03ull); /* stereo */
+    CHECK(hash_signal(6, 48000u, 2u, 128000u, 0u,
+                      RIN_MEDIA_AAC_TNS_OFF, 16, NULL, NULL) ==
+          0xe589b25f551b67e5ull); /* lowlevel */
+    CHECK(hash_signal(1, 44100u, 1u, 128000u, 0u,
+                      RIN_MEDIA_AAC_TNS_OFF, 16, NULL, NULL) ==
+          0x143ae57689b76ed2ull); /* mono44 */
+
+    /* Auto mode leaves a clean tonal signal byte-identical to
+     * off (the gate keeps TNS off non-bit-constrained frames),
+     * and silence stays tiny with TNS in auto mode. */
+    {
+        static uint8_t off_bytes[16 * 8192];
+        static uint8_t auto_bytes[16 * 8192];
+        size_t off_len = 0u, auto_len = 0u;
+        uint64_t h_off = hash_signal(1, 48000u, 2u, 128000u, 0u,
+                                     RIN_MEDIA_AAC_TNS_OFF, 16,
+                                     off_bytes, &off_len);
+        uint64_t h_auto = hash_signal(1, 48000u, 2u, 128000u, 0u,
+                                      RIN_MEDIA_AAC_TNS_AUTO, 16,
+                                      auto_bytes, &auto_len);
+        CHECK(h_auto == h_off);
+        CHECK(auto_len == off_len);
+        CHECK(memcmp(auto_bytes, off_bytes, off_len) == 0);
+    }
+    {
+        TestEncoder te;
+        int16_t silence[2048];
+        uint8_t out[8192];
+        size_t w = 0u;
+        int f;
+        memset(silence, 0, sizeof silence);
+        CHECK(test_encoder_init_tns(&te, 48000u, 2u, 64000u, 0u,
+                                    RIN_MEDIA_AAC_TNS_AUTO) == 0);
+        for (f = 0; f < 4; ++f) {
+            CHECK(rin_media_aac_encode_frame(&te.enc, silence, out,
+                                             sizeof out, &w) == 0);
+            CHECK(w <= 16u);
+        }
+        free(te.scratch);
+    }
+
+    /* Auto mode engages on the dense, bit-constrained sawtooth
+     * pattern (output differs from off), and force-on emits TNS
+     * on long frames (pattern, auto windows) and on short frames
+     * (clicks with the window sequence forced short). External
+     * conformance of the emitted syntax -- the reference decoder
+     * reconstructing forced-on long and short streams with zero
+     * errors -- is verified against the harness files, the same
+     * split as the rest of this suite. */
+    CHECK(hash_signal(7, 48000u, 2u, 128000u, 0u,
+                      RIN_MEDIA_AAC_TNS_AUTO, 16, NULL, NULL) !=
+          hash_signal(7, 48000u, 2u, 128000u, 0u,
+                      RIN_MEDIA_AAC_TNS_OFF, 16, NULL, NULL));
+    CHECK(hash_signal(7, 48000u, 2u, 128000u, 0u,
+                      RIN_MEDIA_AAC_TNS_FORCE_ON, 16, NULL, NULL) !=
+          hash_signal(7, 48000u, 2u, 128000u, 0u,
+                      RIN_MEDIA_AAC_TNS_OFF, 16, NULL, NULL));
+    CHECK(hash_signal(4, 48000u, 2u, 96000u,
+                      RIN_MEDIA_AAC_WINDOW_FORCE_SHORT,
+                      RIN_MEDIA_AAC_TNS_FORCE_ON, 16, NULL, NULL) !=
+          hash_signal(4, 48000u, 2u, 96000u,
+                      RIN_MEDIA_AAC_WINDOW_FORCE_SHORT,
+                      RIN_MEDIA_AAC_TNS_OFF, 16, NULL, NULL));
+
+    /* The reservoir invariants hold with TNS in auto and in
+     * force-on mode: the slice-7 adversarial alternation
+     * (silence / full-scale noise at 64 kbit/s per channel),
+     * per-frame hard cap and cumulative spend. */
+    {
+        uint32_t modes[2] = { RIN_MEDIA_AAC_TNS_AUTO,
+                              RIN_MEDIA_AAC_TNS_FORCE_ON };
+        int m;
+        for (m = 0; m < 2; ++m) {
+            TestEncoder te;
+            int16_t silence[2048];
+            int16_t noise[2048];
+            uint8_t out[8192];
+            size_t w = 0u, cumulative = 0u;
+            int f;
+            memset(silence, 0, sizeof silence);
+            CHECK(test_encoder_init_tns(&te, 48000u, 2u, 64000u, 0u,
+                                        modes[m]) == 0);
+            for (f = 0; f < 100; ++f) {
+                if (f % 2 == 0) {
+                    CHECK(rin_media_aac_encode_frame(
+                              &te.enc, silence, out, sizeof out,
+                              &w) == 0);
+                } else {
+                    fill_noise(noise, 2u, 0x12345678u + (uint32_t)f);
+                    CHECK(rin_media_aac_encode_frame(
+                              &te.enc, noise, out, sizeof out,
+                              &w) == 0);
+                }
+                CHECK(w * 8u <= 6144u * 2u + 7u);
+                cumulative += w * 8u;
+                CHECK(cumulative <= (size_t)(f + 1) * 2730u);
+            }
+            free(te.scratch);
+        }
+    }
+}
+
 int main(int argc, char** argv)
 {
     const char* dir = argc > 1 ? argv[1] : ".";
@@ -632,6 +846,7 @@ int main(int argc, char** argv)
 
     test_window_switching();
     test_reservoir();
+    test_tns();
 
     printf("test_aac_encode: checks=%d failures=%d\n", checks, failures);
     return failures == 0 ? 0 : 1;

@@ -215,7 +215,7 @@ rates with mono or stereo, and emits raw AAC frames
 (`raw_data_block`) or ADTS-framed output, plus the
 AudioSpecificConfig (which `rinmedia_aac.h`'s inspect parses back).
 The documented subset is deliberately constrained: no
-TNS/PNS/pulse/gain control, no mid/side or intensity stereo (the
+PNS/pulse/gain control, no mid/side or intensity stereo (the
 pair is coded as a common-window CPE with independent channels),
 and no full psychoacoustic model (a deterministic band-energy
 masking model steers the scalefactors; see below). Window switching is implemented
@@ -278,13 +278,49 @@ per channel, 99.7% at 64 kbit/s); cheap content underspends by
 design, since the bitrate is a ceiling, not a quota. A loud
 burst after 32 silence frames spends 1467 bytes on its first
 frame against 654 for the same content from a fresh encoder,
-inside the 1536-byte hard cap. Remaining known limits: no
-TNS/PNS/MS stereo and only the simple masking model above, so
-dense spectra still sit below a full encoder's figures
-(FFmpeg's own encoder measures 41.2 dB on the sawtooth
-pattern); a hard mid-signal truncation smears over the final
-frame before the cut. ASan/UBSan runs of the standalone
+inside the 1536-byte hard cap. One limit of that revision: a
+hard mid-signal truncation smears over the final frame before
+the cut. ASan/UBSan runs of the standalone
 test suite are clean.
+Temporal noise shaping landed later the same day (2026-12-06,
+same measurement method). One filter per window spans the
+scalefactor bands from 2 kHz up to the standard's per-rate TNS
+band limit; it is derived by Levinson-Durbin analysis of the
+MDCT spectrum, quantized with the standard's 4-bit reflection
+coefficient table (every table entry satisfies |k| < 1, so
+transmitted filters are stable by construction), and applied
+to the spectrum before allocation, with its bits charged to
+the frame budget and reservoir like any other bits. Two
+measurement-derived gates keep it off content it hurts: a
+frame-level gate considers shaping only for bit-constrained
+frames (whose unshaped allocation cannot reach the nominal
+quality target within budget), and a per-window gate rejects
+filters whose realized prediction gain is too small to pay
+for their bits or that amount to a lone resonator. Measured:
+the sawtooth pattern improves to 22.3 dB at 128 kbit/s per
+channel (from 18.6 dB) and 17.3 dB at 64 kbit/s (from 9.3 dB),
+the mixed stream to 45.2 dB and 43.6 dB (from 44.6 / 38.3 dB),
+and a 1 kHz sine at starved bitrates to 39.7 dB at 32 kbit/s
+per channel (from 22.1 dB) and 29.7 dB at 24 kbit/s (from
+16.5 dB). Every steady tonal signal, the sweep, the noise
+signals, the transient test, and the pattern at 288 kbit/s
+per channel (26.6 dB, where shaping measures worse and the
+frame gate correctly stays off) are unchanged. The click
+train is also unchanged (17.2 dB): an impulse's MDCT spectrum
+is a single cosine ripple, which LPC fits with an order 1-2
+resonator at very high gain, and forcing those filters on
+measures 2.7 dB -- the decoder's inverse filter rings across
+the frame -- so the gate rejects them by construction; short
+windows remain the click train's tool. Forced-off output is
+bit-identical to the pre-TNS encoder (golden hashes in the
+test suite), forced-on streams for long and short windows
+decode with zero errors, and the reservoir invariants were
+re-verified under TNS in both auto and force-on modes.
+Remaining known limits: no PNS/MS stereo and only the simple
+masking model above, so the pattern still sits below a full
+encoder's 41.2 dB; the remaining gap is the allocation model
+(a per-band peak rule with a single global offset search),
+not bit starvation.
 
 `rinmedia_mp4_mux.h` provides an original, allocation-free MP4
 (ISO-BMFF) writer for a single H.264 video track, pairing with the

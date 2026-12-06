@@ -54,7 +54,44 @@ extern "C" {
  *    dimensioned for the standard's per-channel maximum is always
  *    safe. Cheap content (silence, tones) therefore banks bits
  *    that a later dense burst can spend.
- *  - No TNS, no PNS, no pulse data, no gain control, no LTP.
+ *  - Temporal noise shaping (TNS): one filter per window (the
+ *    single long window, or each of the eight short windows),
+ *    spanning the scalefactor bands from the first band at or
+ *    above 2 kHz up to the standard's per-rate TNS band limit
+ *    (rin_aac_tns_max_bands_*). The filter is derived by
+ *    Levinson-Durbin LPC analysis of the window's MDCT spectrum
+ *    over that region (biased autocorrelation, maximum order 12
+ *    for long windows and 7 for short windows -- the AAC-LC
+ *    limits the reference decoder enforces), the reflection
+ *    coefficients are quantized with the standard's 4-bit
+ *    coefficient table (coef_res = 1, coef_compress = 0, upward
+ *    direction), converted to direct form with the decoder's own
+ *    step-up recursion, and applied to the spectrum as the FIR
+ *    inverse of the decoder's all-pole synthesis filter BEFORE
+ *    scalefactor allocation and quantization, so allocation sees
+ *    the shaped spectrum and the TNS bits are charged to the
+ *    frame budget (and the reservoir accounting) like any other
+ *    bits. In automatic mode two gates decide, both documented
+ *    with the implementation and derived from measurements: a
+ *    frame-level gate considers shaping only for frames the
+ *    unshaped allocation could not fit at the encoder's nominal
+ *    quality within their budget (bit-constrained frames --
+ *    steady tonal frames and dense frames at generous bitrates
+ *    are never shaped, and measurably must not be), and a
+ *    per-window gate accepts a filter only when its realized
+ *    prediction gain -- the region's spectral energy before vs
+ *    after the quantized filter, measured on the actual filtered
+ *    output -- is neither too small (content LPC cannot predict,
+ *    such as white noise, gains nothing) nor the signature of a
+ *    lone resonator (an impulse's ripple spectrum fits an
+ *    order 1-2 filter at very high gain; the decoder's inverse
+ *    filter would ring across the frame, so a gain ceiling and
+ *    a minimum order keep those off). The config's tns_mode can
+ *    instead disable TNS entirely (the pre-TNS behaviour,
+ *    bit-identical) or force it on whenever the analysis
+ *    succeeds (tests and diagnostics). Stereo channels are
+ *    shaped independently.
+ *  - No PNS, no pulse data, no gain control, no LTP.
  *  - Spectral data uses the Huffman codebooks 1..11: each
  *    scalefactor band selects, per frame, the legal book with the
  *    lowest actual bit cost for its quantized values (the quad
@@ -124,6 +161,13 @@ enum {
     RIN_MEDIA_AAC_WINDOW_FORCE_SHORT = 2 /* cycle the short path */
 };
 
+/* TNS policy for RinMediaAacEncodeConfigV1.tns_mode. */
+enum {
+    RIN_MEDIA_AAC_TNS_AUTO = 0,     /* gated as documented above */
+    RIN_MEDIA_AAC_TNS_OFF = 1,      /* never shape (pre-TNS behaviour) */
+    RIN_MEDIA_AAC_TNS_FORCE_ON = 2  /* shape whenever analysis succeeds */
+};
+
 typedef struct RinMediaAacEncodeConfigV1 {
     uint32_t struct_size;
     uint16_t abi_version;
@@ -132,7 +176,8 @@ typedef struct RinMediaAacEncodeConfigV1 {
     uint32_t channels;            /* 1 (mono) or 2 (stereo) */
     uint32_t bitrate_per_channel; /* bits/second; 0 = 64000 default */
     uint32_t window_mode;         /* RIN_MEDIA_AAC_WINDOW_*; 0 = auto */
-    uint32_t reserved1[3];
+    uint32_t tns_mode;            /* RIN_MEDIA_AAC_TNS_*; 0 = auto */
+    uint32_t reserved1[2];
 } RinMediaAacEncodeConfigV1;
 
 typedef struct RinMediaAacEncoderV1 {
@@ -154,7 +199,7 @@ typedef struct RinMediaAacEncoderV1 {
     uint32_t prev_window_seq; /* window sequence of the last frame */
     uint32_t window_mode;     /* copied from the config at init */
     uint32_t reservoir_bits;  /* bit reservoir fullness, in bits */
-    uint32_t reserved0;
+    uint32_t tns_mode;        /* copied from the config at init */
 } RinMediaAacEncoderV1;
 
 int rin_media_aac_encode_config_valid(

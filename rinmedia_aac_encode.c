@@ -113,6 +113,8 @@ int rin_media_aac_encode_config_valid(
         return 0;
     if (config->window_mode > RIN_MEDIA_AAC_WINDOW_FORCE_SHORT)
         return 0;
+    if (config->tns_mode > RIN_MEDIA_AAC_TNS_FORCE_ON)
+        return 0;
     return 1;
 }
 
@@ -190,6 +192,7 @@ int rin_media_aac_encode_init(
     encoder->bitrate_per_channel = effective_bitrate(config);
     encoder->prev_window_seq = 0u; /* ONLY_LONG_SEQUENCE */
     encoder->window_mode = config->window_mode;
+    encoder->tns_mode = config->tns_mode;
     encoder->scratch = scratch;
     encoder->scratch_bytes = scratch_bytes;
     encoder->cos_table = (double*)(scratch + cos_off);
@@ -483,6 +486,7 @@ typedef struct AacChannelPlan {
     int slast[AAC_NUM_GROUPS];
     size_t sf_bits;
     size_t spectral_bits;
+    size_t tns_bits; /* TNS present bit + tns_data bits (set by caller) */
 } AacChannelPlan;
 
 /* Spectral codebook descriptors for books 1..11. dim is the tuple
@@ -1047,6 +1051,298 @@ static int plan_max_sfb(const AacChannelPlan* plan)
     return m;
 }
 
+/* ---- temporal noise shaping (TNS) ---- */
+
+/* Maximum filter orders: the AAC-LC limits the reference decoder
+ * enforces (12 for long windows, 7 for short windows). */
+#define AAC_TNS_ORDER_LONG 12
+#define AAC_TNS_ORDER_SHORT 7
+
+/* Auto-mode gate, derived from the harness signals' measured
+ * behaviour (see the README's TNS note). Two levels:
+ *
+ * Frame level (in encode_raw): the unshaped frame is analysed
+ * first, and TNS is considered only when that analysis is
+ * bit-constrained -- when the smallest scalefactor offset that
+ * fits the budget is above the nominal operating point
+ * (delta > 0: the frame cannot reach the encoder's per-band
+ * target quantization within its budget). When bits are not
+ * the binding constraint, shaping cannot help: it spends
+ * coefficient bits and perturbs the allocation for nothing.
+ * This one condition keeps TNS off every steady tonal signal
+ * in the harness (their shaped leakage-skirt filters measurably
+ * hurt, up to -6 dB on a 1760 Hz tone) and off dense spectra at
+ * generous bitrates (the sawtooth pattern at 288 kbit/s per
+ * channel measures worse shaped than unshaped), while the same
+ * pattern at 64-128 kbit/s per channel is bit-constrained and
+ * improves by 4-8 dB.
+ *
+ * Window level (in tns_one_window), on the actual quantized
+ * filter:
+ *  - the realized prediction gain (the region's spectral energy
+ *    before vs after filtering) must reach AAC_TNS_GAIN_MIN_DB:
+ *    content LPC cannot predict (white noise measures about
+ *    0 dB) gains nothing and pays the coefficient bits;
+ *  - it must not exceed AAC_TNS_GAIN_MAX_DB, and the chosen
+ *    order must reach AAC_TNS_ORDER_MIN: an impulse's MDCT
+ *    spectrum is a single cosine ripple, which LPC models with
+ *    an order 1-2 filter at 17..32 dB gain -- a lone resonator
+ *    whose inverse filter at the decoder rings across the
+ *    frame (measured: forcing those on destroyed the click
+ *    train, 17.2 -> 2.7 dB). The filters that measurably help
+ *    model a spectral envelope, at orders 3-5 and gains up to
+ *    about 18 dB. */
+#define AAC_TNS_GAIN_MIN_DB 2.5
+#define AAC_TNS_GAIN_MAX_DB 20.0
+#define AAC_TNS_ORDER_MIN 3
+
+/* One TNS filter: a length in scalefactor bands and quantized
+ * reflection-coefficient indices (into rin_aac_tns_coef_4). */
+typedef struct AacTnsFilterPlan {
+    int length;
+    int order; /* 0 = no filter on this window */
+    int idx[AAC_TNS_ORDER_LONG];
+} AacTnsFilterPlan;
+
+/* Per-channel TNS plan for one frame: one filter slot per window
+ * (long frames use slot 0 only). bits counts the tns_data_present
+ * bit plus, when present, the whole tns_data payload. */
+typedef struct AacTnsPlan {
+    int present;
+    AacTnsFilterPlan win[8];
+    size_t bits;
+} AacTnsPlan;
+
+/* First scalefactor band whose lower edge is at or above 2 kHz:
+ * swb[b] * rate >= 2000 Hz * (2 * nlines). Returns num_swb when
+ * no band qualifies. */
+static int tns_start_band(const uint16_t* swb, int num_swb,
+                          int nlines, uint32_t rate)
+{
+    int b;
+    for (b = 0; b < num_swb; ++b)
+        if ((uint64_t)swb[b] * (uint64_t)rate >=
+            4000ull * (uint64_t)nlines)
+            return b;
+    return num_swb;
+}
+
+/* Levinson-Durbin on the biased autocorrelation of spec[0..n).
+ * Fills rc[0..max_order) with the reflection coefficients (the
+ * convention in which the direct form is built by the step-up
+ * a_j <- a_j + rc * a_{m-j}, rc_1 = -r[1]/r[0]) and err[i] with
+ * the residual energy after order i + 1. Returns the usable order
+ * (max_order, or less when the recursion degenerates: a
+ * coefficient magnitude >= 1 truncates the order there), or 0
+ * when the region is silent. */
+static int tns_levinson(const double* spec, int n, int max_order,
+                        double* rc, double* err)
+{
+    double r[AAC_TNS_ORDER_LONG + 1];
+    double a[AAC_TNS_ORDER_LONG];
+    double e;
+    int i, j, m;
+    for (i = 0; i <= max_order; ++i) {
+        double s = 0.0;
+        for (j = 0; j + i < n; ++j) s += spec[j] * spec[j + i];
+        r[i] = s;
+    }
+    if (r[0] <= 0.0) return 0;
+    e = r[0];
+    for (i = 0; i < max_order; ++i) a[i] = 0.0;
+    for (m = 1; m <= max_order; ++m) {
+        double acc = r[m];
+        double k, anew[AAC_TNS_ORDER_LONG];
+        for (j = 1; j < m; ++j) acc += a[j - 1] * r[m - j];
+        k = -acc / e;
+        if (!(k > -1.0 && k < 1.0)) return m - 1;
+        rc[m - 1] = k;
+        for (j = 1; j < m; ++j)
+            anew[j - 1] = a[j - 1] + k * a[m - j - 1];
+        anew[m - 1] = k;
+        for (j = 0; j < m; ++j) a[j] = anew[j];
+        e *= 1.0 - k * k;
+        if (!(e > 0.0)) return m - 1;
+        err[m - 1] = e;
+    }
+    return max_order;
+}
+
+/* Quantize a reflection value to the nearest entry of the
+ * standard's 4-bit coefficient table; returns the index. Every
+ * table entry satisfies |k| < 1, so quantized filters are stable
+ * by construction. */
+static int tns_quantize(double v)
+{
+    int best = 0, i;
+    double bd = 0.0;
+    for (i = 0; i < 16; ++i) {
+        double d = fabs(v - rin_aac_tns_coef_4[i]);
+        if (i == 0 || d < bd) { bd = d; best = i; }
+    }
+    return best;
+}
+
+/* Build the direct-form filter coefficients from the quantized
+ * reflection values with the reference decoder's own step-up
+ * recursion (its compute_lpc_coefs with normalization off): the
+ * step multiplier at order step i is the negated reflection value,
+ * and the in-place pair update reads both partners before writing
+ * either. The transmitted value for reflection coefficient rc is
+ * therefore the quantization of -rc, as tns_one_window does. */
+static void tns_step_up(const double* par, int order, double* lpc)
+{
+    int i, j;
+    for (i = 0; i < order; ++i) lpc[i] = 0.0;
+    for (i = 0; i < order; ++i) {
+        double r = -par[i];
+        lpc[i] = r;
+        for (j = 0; j < (i + 1) / 2; ++j) {
+            double f = lpc[j];
+            double b = lpc[i - 1 - j];
+            lpc[j] = f + r * b;
+            lpc[i - 1 - j] = b + r * f;
+        }
+    }
+}
+
+/* Analyse one window's spectrum region spec[start..end) and, when
+ * the gate passes, replace it with the TNS-filtered spectrum (the
+ * FIR inverse of the decoder's all-pole synthesis filter, applied
+ * with the original coefficients as its state, exactly mirroring
+ * the decoder's in-region zero-state recursion). Fills filt and
+ * returns the filter's tns_data bits beyond the per-window n_filt
+ * field, or 0 (spectrum untouched) when the window is not shaped.
+ * length_bands is the transmitted filter length (num_swb minus the
+ * region's start band): the decoder anchors the region at the top
+ * of the band table, so this places its start at start. */
+static size_t tns_one_window(const RinMediaAacEncoderV1* enc,
+                             double* spec, int start, int end,
+                             int max_order, int length_bands,
+                             AacTnsFilterPlan* filt, int is_short)
+{
+    double rc[AAC_TNS_ORDER_LONG];
+    double err[AAC_TNS_ORDER_LONG];
+    double par[AAC_TNS_ORDER_LONG];
+    double lpc[AAC_TNS_ORDER_LONG];
+    double tmp[1024];
+    double ein = 0.0, eout = 0.0;
+    int usable, order, i, m;
+    int n = end - start;
+
+    filt->length = length_bands;
+    filt->order = 0;
+    if (n < 24) return 0u;
+    usable = tns_levinson(spec + start, n, max_order, rc, err);
+    if (usable <= 0) return 0u;
+
+    /* Order: the smallest whose residual energy is within about
+     * 0.75 dB of the full-order residual (higher orders cost four
+     * bits each and buy nothing once the residual flattens). */
+    order = usable;
+    for (i = 0; i < usable; ++i) {
+        if (err[i] <= 1.19 * err[usable - 1]) { order = i + 1; break; }
+    }
+
+    /* Quantize -rc (see tns_step_up) and build the filter. */
+    for (i = 0; i < order; ++i) {
+        filt->idx[i] = tns_quantize(-rc[i]);
+        par[i] = rin_aac_tns_coef_4[filt->idx[i]];
+    }
+    tns_step_up(par, order, lpc);
+
+    /* Filter into tmp, measuring the realized prediction gain of
+     * the actual quantized filter on this window's spectrum. */
+    for (m = 0; m < n; ++m) {
+        double v = spec[start + m];
+        int up = m < order ? m : order;
+        int j;
+        ein += v * v;
+        for (j = 1; j <= up; ++j) v += lpc[j - 1] * spec[start + m - j];
+        tmp[m] = v;
+        eout += v * v;
+    }
+    {
+        double gain_db;
+        if (!(ein > 0.0) || !(eout > 0.0)) return 0u;
+        gain_db = 10.0 * log10(ein / eout);
+        if (enc->tns_mode == RIN_MEDIA_AAC_TNS_AUTO &&
+            (gain_db < AAC_TNS_GAIN_MIN_DB ||
+             gain_db > AAC_TNS_GAIN_MAX_DB ||
+             order < AAC_TNS_ORDER_MIN))
+            return 0u;
+    }
+    for (m = 0; m < n; ++m) spec[start + m] = tmp[m];
+    filt->order = order;
+    /* coef_res bit + length + order + direction + compress +
+     * order 4-bit coefficients. */
+    return (size_t)(1 + (is_short ? 4 + 3 : 6 + 5) + 1 + 1 +
+                    4 * order);
+}
+
+/* Build one channel's TNS plan for this frame and shape its
+ * spectrum in place. The region per window runs from the first
+ * band at or above 2 kHz to the standard's per-rate TNS band
+ * limit; the decoder clamps its region by the transmitted
+ * max_sfb, which can only narrow the region from the top, where
+ * the shaped bands are exactly the ones allocation may still
+ * drop -- the filters are exact inverses on the intersection. */
+static void tns_plan_channel(const RinMediaAacEncoderV1* enc,
+                             uint32_t ch, int is_short,
+                             AacTnsPlan* plan)
+{
+    double* spec = enc->spectrum[ch];
+    int w;
+    plan->present = 0;
+    plan->bits = 1u; /* tns_data_present = 0 */
+    for (w = 0; w < 8; ++w) {
+        plan->win[w].length = 0;
+        plan->win[w].order = 0;
+    }
+    if (enc->tns_mode == RIN_MEDIA_AAC_TNS_OFF) return;
+    if (!is_short) {
+        const uint16_t* swb =
+            rin_aac_swb_offset_1024[rin_aac_swb_table_for_index[
+                enc->sampling_index]];
+        int nswb = (int)enc->num_swb;
+        int top = rin_aac_tns_max_bands_1024[enc->sampling_index];
+        int b0;
+        size_t extra;
+        if (top > nswb) top = nswb;
+        b0 = tns_start_band(swb, nswb, 1024, enc->sample_rate);
+        if (b0 >= top) return;
+        extra = tns_one_window(enc, spec, swb[b0], swb[top],
+                               AAC_TNS_ORDER_LONG, nswb - b0,
+                               &plan->win[0], 0);
+        if (plan->win[0].order > 0) {
+            plan->present = 1;
+            plan->bits = 1u + 2u + extra; /* present + n_filt */
+        }
+    } else {
+        const uint16_t* swb =
+            rin_aac_swb_offset_128[rin_aac_swb_table128_for_index[
+                enc->sampling_index]];
+        int nswb = rin_aac_num_swb_128[enc->sampling_index];
+        int top = rin_aac_tns_max_bands_128[enc->sampling_index];
+        int b0;
+        size_t bits = 1u;
+        if (top > nswb) top = nswb;
+        b0 = tns_start_band(swb, nswb, 128, enc->sample_rate);
+        if (b0 >= top) return;
+        for (w = 0; w < 8; ++w) {
+            size_t extra;
+            bits += 1u; /* n_filt[w] */
+            extra = tns_one_window(enc, spec, w * 128 + swb[b0],
+                                   w * 128 + swb[top],
+                                   AAC_TNS_ORDER_SHORT, nswb - b0,
+                                   &plan->win[w], 1);
+            bits += extra;
+            if (plan->win[w].order > 0) plan->present = 1;
+        }
+        if (plan->present) plan->bits = bits;
+    }
+}
+
 static size_t frame_bits(const RinMediaAacEncoderV1* enc,
                          const AacChannelPlan* plans, int max_sfb)
 {
@@ -1059,7 +1355,8 @@ static size_t frame_bits(const RinMediaAacEncoderV1* enc,
         bits = 3u + 4u + 1u + ics + 2u; /* CPE: + common, ms mask */
     for (ch = 0u; ch < enc->channels; ++ch)
         bits += 8u + section_bits(&plans[ch], max_sfb) +
-                plans[ch].sf_bits + 3u + plans[ch].spectral_bits;
+                plans[ch].sf_bits + 2u + plans[ch].tns_bits +
+                plans[ch].spectral_bits;
     return bits + 3u; /* END element */
 }
 
@@ -1170,8 +1467,47 @@ static void write_spectral_range(AacBitWriter* bw, int cb,
     }
 }
 
+/* Write one channel's tns_data (the present bit is the caller's
+ * first bit here): per window a filter count, the coefficient
+ * resolution (always 1: 4-bit coefficients), and per filter its
+ * length, order, upward direction, no coefficient compression,
+ * and the quantized coefficient indices. Mirrors
+ * tns_plan_channel's bit accounting exactly. */
+static void write_tns(AacBitWriter* bw, const AacTnsPlan* tns,
+                      int is_short)
+{
+    int w, i;
+    bw_put(bw, tns->present ? 1u : 0u, 1u);
+    if (!tns->present) return;
+    if (!is_short) {
+        const AacTnsFilterPlan* f = &tns->win[0];
+        bw_put(bw, 1u, 2u); /* n_filt */
+        bw_put(bw, 1u, 1u); /* coef_res = 1 */
+        bw_put(bw, (uint32_t)f->length, 6u);
+        bw_put(bw, (uint32_t)f->order, 5u);
+        bw_put(bw, 0u, 1u); /* direction: upward */
+        bw_put(bw, 0u, 1u); /* coef_compress = 0 */
+        for (i = 0; i < f->order; ++i)
+            bw_put(bw, (uint32_t)f->idx[i], 4u);
+    } else {
+        for (w = 0; w < 8; ++w) {
+            const AacTnsFilterPlan* f = &tns->win[w];
+            bw_put(bw, f->order > 0 ? 1u : 0u, 1u); /* n_filt[w] */
+            if (f->order <= 0) continue;
+            bw_put(bw, 1u, 1u); /* coef_res = 1 */
+            bw_put(bw, (uint32_t)f->length, 4u);
+            bw_put(bw, (uint32_t)f->order, 3u);
+            bw_put(bw, 0u, 1u); /* direction: upward */
+            bw_put(bw, 0u, 1u); /* coef_compress = 0 */
+            for (i = 0; i < f->order; ++i)
+                bw_put(bw, (uint32_t)f->idx[i], 4u);
+        }
+    }
+}
+
 static void write_channel(const RinMediaAacEncoderV1* enc, uint32_t ch,
-                          const AacChannelPlan* plan, int seq,
+                          const AacChannelPlan* plan,
+                          const AacTnsPlan* tns, int seq,
                           int max_sfb, int ics_after_gain,
                           AacBitWriter* bw)
 {
@@ -1222,7 +1558,7 @@ static void write_channel(const RinMediaAacEncoderV1* enc, uint32_t ch,
             }
     }
     bw_put(bw, 0u, 1u); /* pulse_data_present */
-    bw_put(bw, 0u, 1u); /* tns_data_present */
+    write_tns(bw, tns, plan->is_short);
     bw_put(bw, 0u, 1u); /* gain_control_data_present */
     if (!plan->is_short) {
         const uint16_t* swb =
@@ -1251,14 +1587,61 @@ static void write_channel(const RinMediaAacEncoderV1* enc, uint32_t ch,
     }
 }
 
+/* Bisect the global scalefactor offset over the encoder's
+ * current spectra: the smallest offset whose frame fits the
+ * budget (bits are non-increasing in the offset). Fills the
+ * per-channel plans at the chosen offset and the shared
+ * max_sfb; returns the chosen offset. */
+static int bisect_frame(RinMediaAacEncoderV1* enc,
+                        int is_short, const AacTnsPlan tns[2],
+                        size_t budget_bits, AacChannelPlan plans[2],
+                        int* max_sfb_out)
+{
+    int lo = AAC_DELTA_MIN;
+    int hi = AAC_DELTA_MAX;
+    int max_sfb = 1;
+    uint32_t ch;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        int msf = 1;
+        size_t bits;
+        for (ch = 0u; ch < enc->channels; ++ch) {
+            if (is_short)
+                analyse_short(enc, ch, mid, &plans[ch]);
+            else
+                analyse_channel(enc, ch, mid, &plans[ch]);
+            plans[ch].tns_bits = tns[ch].bits;
+            if (plan_max_sfb(&plans[ch]) > msf)
+                msf = plan_max_sfb(&plans[ch]);
+        }
+        bits = frame_bits(enc, plans, msf);
+        if (bits <= budget_bits)
+            hi = mid;
+        else
+            lo = mid + 1;
+    }
+    for (ch = 0u; ch < enc->channels; ++ch) {
+        if (is_short)
+            analyse_short(enc, ch, lo, &plans[ch]);
+        else
+            analyse_channel(enc, ch, lo, &plans[ch]);
+        plans[ch].tns_bits = tns[ch].bits;
+        if (plan_max_sfb(&plans[ch]) > max_sfb)
+            max_sfb = plan_max_sfb(&plans[ch]);
+    }
+    *max_sfb_out = max_sfb;
+    return lo;
+}
+
 static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
                       uint8_t* output, size_t output_capacity,
                       size_t* bytes_written)
 {
     AacChannelPlan plans[2];
+    AacTnsPlan tns[2];
     size_t budget_bits, hard_bits, avg_bits, reservoir_max;
     int max_sfb = 1;
-    int lo, hi, delta;
+    int delta;
     int seq, is_short, attack;
     uint32_t ch;
     AacBitWriter bw;
@@ -1298,37 +1681,40 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
     budget_bits = avg_bits + (size_t)enc->reservoir_bits;
     if (budget_bits > hard_bits) budget_bits = hard_bits;
 
-    /* Bisect the global scalefactor offset: the smallest offset
-     * whose frame fits the budget (bits are non-increasing in the
-     * offset). */
-    lo = AAC_DELTA_MIN;
-    hi = AAC_DELTA_MAX;
-    while (lo < hi) {
-        int mid = lo + (hi - lo) / 2;
-        int msf = 1;
-        size_t bits;
-        for (ch = 0u; ch < enc->channels; ++ch) {
-            if (is_short)
-                analyse_short(enc, ch, mid, &plans[ch]);
-            else
-                analyse_channel(enc, ch, mid, &plans[ch]);
-            if (plan_max_sfb(&plans[ch]) > msf)
-                msf = plan_max_sfb(&plans[ch]);
-        }
-        bits = frame_bits(enc, plans, msf);
-        if (bits <= budget_bits)
-            hi = mid;
-        else
-            lo = mid + 1;
-    }
-    delta = lo;
+    /* Allocation runs on the unshaped spectra first. In
+     * automatic mode that first pass doubles as the frame-level
+     * TNS gate (see the gate comment with the TNS constants):
+     * shaping is considered only for a bit-constrained frame
+     * (chosen offset above the nominal operating point), or
+     * unconditionally in force-on mode. When a filter engages,
+     * the spectra are shaped in place and the allocation is
+     * re-run on them, so the masking allocation, quantization
+     * and book selection all see the shaped spectrum and the
+     * TNS bits are charged to the same frame budget. When no
+     * filter engages the spectra are untouched and the first
+     * pass stands -- the off and auto-off paths are bit-exact
+     * with the pre-TNS encoder. */
     for (ch = 0u; ch < enc->channels; ++ch) {
-        if (is_short)
-            analyse_short(enc, ch, delta, &plans[ch]);
-        else
-            analyse_channel(enc, ch, delta, &plans[ch]);
-        if (plan_max_sfb(&plans[ch]) > max_sfb)
-            max_sfb = plan_max_sfb(&plans[ch]);
+        int w;
+        tns[ch].present = 0;
+        tns[ch].bits = 1u;
+        for (w = 0; w < 8; ++w) {
+            tns[ch].win[w].length = 0;
+            tns[ch].win[w].order = 0;
+        }
+    }
+    delta = bisect_frame(enc, is_short, tns, budget_bits, plans,
+                         &max_sfb);
+    if (enc->tns_mode == RIN_MEDIA_AAC_TNS_FORCE_ON ||
+        (enc->tns_mode == RIN_MEDIA_AAC_TNS_AUTO && delta > 0)) {
+        int engaged = 0;
+        for (ch = 0u; ch < enc->channels; ++ch) {
+            tns_plan_channel(enc, ch, is_short, &tns[ch]);
+            if (tns[ch].present) engaged = 1;
+        }
+        if (engaged)
+            delta = bisect_frame(enc, is_short, tns, budget_bits,
+                                 plans, &max_sfb);
     }
 
     bw.output = output;
@@ -1340,15 +1726,18 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
         bw_put(&bw, 0u, 4u); /* element instance tag */
         /* SCE order: global_gain, then ics_info (inside
          * write_channel via ics_after_gain), then the rest. */
-        write_channel(enc, 0u, &plans[0], seq, max_sfb, 1, &bw);
+        write_channel(enc, 0u, &plans[0], &tns[0], seq, max_sfb, 1,
+                      &bw);
     } else {
         bw_put(&bw, 1u, 3u); /* channel_pair_element */
         bw_put(&bw, 0u, 4u);
         bw_put(&bw, 1u, 1u); /* common_window */
         write_ics_info(seq, max_sfb, &bw);
         bw_put(&bw, 0u, 2u); /* ms_mask_present = 0 */
-        write_channel(enc, 0u, &plans[0], seq, max_sfb, 0, &bw);
-        write_channel(enc, 1u, &plans[1], seq, max_sfb, 0, &bw);
+        write_channel(enc, 0u, &plans[0], &tns[0], seq, max_sfb, 0,
+                      &bw);
+        write_channel(enc, 1u, &plans[1], &tns[1], seq, max_sfb, 0,
+                      &bw);
     }
     bw_put(&bw, 7u, 3u); /* END element */
     while ((bw.bits & 7u) != 0u) bw_put(&bw, 0u, 1u);

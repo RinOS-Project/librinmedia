@@ -17,6 +17,32 @@
  * scalefactor-band offsets further below are the same kind of
  * normative constant (the standard's short-window band tables). */
 
+/* TNS (temporal noise shaping) normative constants: the reflection
+ * coefficient quantization tables (transmitted index -> reflection
+ * coefficient) for the two coefficient resolutions (3-bit and 4-bit
+ * indices; the compressed variants of each are index remappings of
+ * these same values, which this encoder does not use), and the
+ * maximum number of scalefactor bands TNS may span, per sampling
+ * index, for the 1024-line and 128-line transforms. Every quantized
+ * reflection coefficient satisfies |k| < 1, so a filter built from
+ * quantized coefficients is stable by construction. */
+static const double rin_aac_tns_coef_3[8] = {
+    0.00000000, -0.43388373, -0.78183150, -0.97492790,
+    0.98480773, 0.86602539, 0.64278758, 0.34202015
+};
+static const double rin_aac_tns_coef_4[16] = {
+    0.00000000, -0.20791170, -0.40673664, -0.58778524,
+    -0.74314481, -0.86602539, -0.95105654, -0.99452192,
+    0.99573416, 0.96182561, 0.89516330, 0.79801720,
+    0.67369562, 0.52643216, 0.36124167, 0.18374951
+};
+static const uint8_t rin_aac_tns_max_bands_1024[13] = {
+    31, 31, 34, 40, 42, 51, 46, 46, 42, 42, 42, 39, 39
+};
+static const uint8_t rin_aac_tns_max_bands_128[13] = {
+    9, 9, 10, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14
+};
+
 /* Sampling-index -> scalefactor band table selector. Indices follow
  * the MPEG-4 sampling frequency index (0 = 96000 ... 12 = 7350). */
 static const uint8_t rin_aac_swb_table_for_index[13] = {
