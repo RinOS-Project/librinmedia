@@ -4,10 +4,13 @@
  * finish, a full round-trip through this library's own container
  * inspect + packet index, and the A/V form (H.264 track + S16LE PCM
  * 'sowt' audio track) with per-packet container-level bit-exact PCM
- * comparison. Bitstream/file-level conformance against a reference
- * tool (ffprobe/ffmpeg) is run separately on the files this test
- * writes (argv[1] video-only MP4, argv[2] A/V MP4 plus its source PCM
- * at "<argv[2]>.pcm"). */
+ * comparison, and the AAC form (H.264 track + 'mp4a'/esds audio
+ * track carrying frames from rinmedia_aac_encode). Bitstream/file-
+ * level conformance against a reference tool (ffprobe/ffmpeg) is
+ * run separately on the files this test writes (argv[1] video-only
+ * MP4, argv[2] A/V MP4 plus its source PCM at "<argv[2]>.pcm",
+ * argv[3] AAC A/V MP4 plus its source PCM likewise). */
+#include "rinmedia_aac_encode.h"
 #include "rinmedia_demux.h"
 #include "rinmedia_h264_encode.h"
 #include "rinmedia_mp4_mux.h"
@@ -589,6 +592,256 @@ int main(int argc, char** argv)
             }
             printf("test_mp4_mux av: file=%s bytes=%zu pcm=%s\n", av_path,
                    av_file_size, pcm_path);
+        }
+    }
+
+    /* --- A/V mux: video track + AAC ('mp4a' + esds) audio --- */
+    {
+        const char* aac_path =
+            argc > 3 ? argv[3] : "test_mp4_mux_aac.mp4";
+        static uint8_t aac_mux_scratch[1 << 16];
+        static uint8_t aac_file[1 << 20];
+        static uint8_t aac_vblob[1 << 20];
+        static uint8_t aac_ablob[1 << 20];
+        static uint8_t aac_sample[1 << 16];
+        static int16_t aac_pcm[47 * 1024 * 2];
+        RinMediaMp4MuxV1 amux;
+        RinMediaMp4MuxAacConfigV1 aacf;
+        RinMediaAacEncodeConfigV1 aec;
+        RinMediaAacEncoderV1 aenc;
+        static uint8_t aenc_scratch[1 << 19];
+        size_t aac_vblob_size = 0, aac_ablob_size = 0;
+        size_t aac_file_size = 0;
+        uint32_t j;
+        int i;
+
+        memset(&aec, 0, sizeof aec);
+        aec.struct_size = sizeof aec;
+        aec.abi_version = RIN_MEDIA_AAC_ENCODE_ABI_V1;
+        aec.sample_rate = 48000u;
+        aec.channels = 2u;
+        aec.bitrate_per_channel = 128000u;
+        rc = rin_media_aac_encode_init(
+            &aenc, &aec, aenc_scratch,
+            rin_media_aac_encode_scratch_size(&aec));
+        CHECK(rc == RIN_MEDIA_AAC_ENCODE_OK);
+
+        memset(&aacf, 0, sizeof aacf);
+        aacf.struct_size = sizeof aacf;
+        aacf.abi_version = RIN_MEDIA_MP4_MUX_ABI_V1;
+        aacf.sample_rate = 48000u;
+        aacf.channels = 2u;
+        aacf.avg_bitrate = 256000u;
+        aacf.asc_size = (uint32_t)rin_media_aac_encode_audio_specific_config(
+            &aec, aacf.asc, sizeof aacf.asc);
+        CHECK(aacf.asc_size == 2u);
+        CHECK(rin_media_mp4_mux_aac_config_valid(&aacf) == 1);
+        {
+            RinMediaMp4MuxAacConfigV1 bad = aacf;
+            bad.avg_bitrate = 0u;
+            CHECK(rin_media_mp4_mux_aac_config_valid(&bad) == 0);
+            bad = aacf;
+            bad.asc_size = 1u;
+            CHECK(rin_media_mp4_mux_aac_config_valid(&bad) == 0);
+            bad = aacf;
+            bad.asc[0] = (uint8_t)(1u << 3); /* object type 1, not LC */
+            CHECK(rin_media_mp4_mux_aac_config_valid(&bad) == 0);
+            bad = aacf;
+            bad.channels = 0u;
+            CHECK(rin_media_mp4_mux_aac_config_valid(&bad) == 0);
+        }
+
+        rc = rin_media_mp4_mux_init_aac(
+            &amux, &cfg, &aacf, aac_mux_scratch,
+            rin_media_mp4_mux_scratch_size(&cfg));
+        CHECK(rc == RIN_MEDIA_MP4_MUX_OK);
+        CHECK(amux.has_audio == 1u);
+        CHECK(amux.audio_codec == RIN_MEDIA_MP4_MUX_AUDIO_CODEC_AAC_MP4A);
+
+        /* The PCM entry point refuses an AAC muxer, and the AAC
+         * entry point refuses a video-only muxer. */
+        {
+            size_t ss = 0;
+            rc = rin_media_mp4_mux_add_audio_sample(
+                &amux, (const uint8_t*)aac_pcm, 4096u, 1024u, aac_sample,
+                sizeof aac_sample, &ss);
+            CHECK(rc == RIN_MEDIA_MP4_MUX_UNSUPPORTED);
+            {
+                RinMediaMp4MuxV1 vmux;
+                static uint8_t vscratch[1 << 16];
+                rc = rin_media_mp4_mux_init(&vmux, &cfg, vscratch,
+                                            sizeof vscratch);
+                CHECK(rc == RIN_MEDIA_MP4_MUX_OK);
+                rc = rin_media_mp4_mux_add_aac_sample(
+                    &vmux, aac_sample, 16u, 1024u, aac_sample,
+                    sizeof aac_sample, &ss);
+                CHECK(rc == RIN_MEDIA_MP4_MUX_UNSUPPORTED);
+            }
+            rc = rin_media_mp4_mux_add_aac_sample(
+                &amux, aac_sample, 16u, 0u, aac_sample,
+                sizeof aac_sample, &ss);
+            CHECK(rc == RIN_MEDIA_MP4_MUX_INVALID);
+            CHECK(amux.audio_sample_count == 0u);
+        }
+
+        /* 47 AAC frames of a deterministic stereo tone (a stepped
+         * 500 Hz sine from a quarter-wave table; the exact content
+         * does not matter, what matters is that the frames are the
+         * AAC encoder's real output). */
+        for (i = 0; i < 47 * 1024; ++i) {
+            static const int16_t qw[4] = {0, 11585, 16384, 11585};
+            int16_t v = qw[(i / 12) & 3];
+            if (((i / 12) & 4) != 0) v = (int16_t)-v;
+            aac_pcm[2 * i] = v;
+            aac_pcm[2 * i + 1] = v;
+        }
+        for (j = 0; j < 47u; ++j) {
+            uint8_t raw[8192];
+            size_t raw_len = 0, ss = 0;
+            rc = rin_media_aac_encode_frame(&aenc, aac_pcm + j * 2048,
+                                            raw, sizeof raw, &raw_len);
+            CHECK(rc == RIN_MEDIA_AAC_ENCODE_OK && raw_len > 0u);
+            rc = rin_media_mp4_mux_add_aac_sample(
+                &amux, raw, raw_len, 1024u, aac_sample,
+                sizeof aac_sample, &ss);
+            CHECK(rc == RIN_MEDIA_MP4_MUX_OK);
+            CHECK(ss == raw_len);
+            memcpy(aac_ablob + aac_ablob_size, aac_sample, ss);
+            aac_ablob_size += ss;
+        }
+        CHECK(amux.audio_sample_count == 47u);
+        CHECK(amux.audio_total_duration_ticks == 47u * 1024u);
+        CHECK(amux.audio_total_sample_bytes == aac_ablob_size);
+
+        /* Same 30 video frames as the other phases. */
+        {
+            RinMediaH264EncodeConfigV1 ecfg = enc_config();
+            RinMediaH264EncoderV1 enc;
+            static uint8_t enc_scratch[1 << 20];
+            static uint8_t au[1 << 16];
+            static uint8_t y[WIDTH * HEIGHT],
+                u[(WIDTH / 2) * (HEIGHT / 2)],
+                v[(WIDTH / 2) * (HEIGHT / 2)];
+            size_t enc_need = rin_media_h264_encode_scratch_size(&ecfg);
+            rc = rin_media_h264_encode_init(&enc, &ecfg, enc_scratch,
+                                            enc_need);
+            CHECK(rc == RIN_MEDIA_H264_ENCODE_OK);
+            for (j = 0; j < (uint32_t)FRAMES; ++j) {
+                size_t written = 0;
+                size_t sample_size = 0;
+                make_frame((int)j, y, u, v);
+                rc = rin_media_h264_encode_frame(
+                    &enc, y, WIDTH, u, WIDTH / 2, v, WIDTH / 2, au,
+                    sizeof au, &written);
+                CHECK(rc == RIN_MEDIA_H264_ENCODE_OK && written > 0u);
+                rc = rin_media_mp4_mux_add_access_unit(
+                    &amux, au, written, FRAME_DURATION,
+                    RIN_MEDIA_MP4_MUX_SAMPLE_KEYFRAME, aac_sample,
+                    sizeof aac_sample, &sample_size);
+                CHECK(rc == RIN_MEDIA_MP4_MUX_OK);
+                memcpy(aac_vblob + aac_vblob_size, aac_sample,
+                       sample_size);
+                aac_vblob_size += sample_size;
+            }
+        }
+
+        aac_file_size = rin_media_mp4_mux_file_size(&amux);
+        CHECK(aac_file_size > aac_vblob_size + aac_ablob_size);
+        {
+            size_t written = 777u;
+            rc = rin_media_mp4_mux_finish_av(
+                &amux, aac_vblob, aac_vblob_size, aac_ablob,
+                aac_ablob_size - 1u, aac_file, sizeof aac_file, &written);
+            CHECK(rc == RIN_MEDIA_MP4_MUX_INVALID);
+            CHECK(written == 0u);
+            rc = rin_media_mp4_mux_finish_av(
+                &amux, aac_vblob, aac_vblob_size, aac_ablob,
+                aac_ablob_size, aac_file, aac_file_size - 1u, &written);
+            CHECK(rc == RIN_MEDIA_MP4_MUX_OUTPUT_TOO_SMALL);
+            CHECK(written == 0u);
+            rc = rin_media_mp4_mux_finish_av(
+                &amux, aac_vblob, aac_vblob_size, aac_ablob,
+                aac_ablob_size, aac_file, sizeof aac_file, &written);
+            CHECK(rc == RIN_MEDIA_MP4_MUX_OK);
+            CHECK(written == aac_file_size);
+        }
+
+        /* Round-trip through the library's own inspect + index. */
+        {
+            RinMediaDemuxInfoV1 info;
+            RinMediaDemuxPacketTableV1 table;
+            uint32_t k;
+            uint32_t audio_packets = 0u;
+            uint64_t audio_ts = 0u;
+            size_t audio_off = 0;
+            memset(&info, 0, sizeof info);
+            info.struct_size = sizeof info;
+            info.abi_version = RIN_MEDIA_DEMUX_ABI_V1;
+            rc = rin_media_container_inspect(aac_file, aac_file_size,
+                                             &info, sizeof info);
+            CHECK(rc == RIN_MEDIA_DEMUX_OK);
+            CHECK(info.track_count == 2u);
+            if (info.track_count == 2u) {
+                CHECK(info.tracks[0].kind == RIN_MEDIA_DEMUX_TRACK_VIDEO);
+                CHECK(info.tracks[1].kind == RIN_MEDIA_DEMUX_TRACK_AUDIO);
+                CHECK(strcmp(info.tracks[1].codec_name, "mp4a") == 0);
+                CHECK(info.tracks[1].time_scale == 48000u);
+                CHECK(info.tracks[1].duration_ticks == 47u * 1024u);
+                CHECK(info.tracks[1].sample_rate == 48000u);
+                CHECK(info.tracks[1].channel_count == 2u);
+            }
+            memset(&table, 0, sizeof table);
+            table.struct_size = sizeof table;
+            table.abi_version = RIN_MEDIA_DEMUX_ABI_V1;
+            rc = rin_media_container_index_packets(
+                aac_file, aac_file_size, &info, sizeof info, &table,
+                sizeof table);
+            CHECK(rc == RIN_MEDIA_DEMUX_OK);
+            for (k = 0; k < table.packet_count; ++k) {
+                const RinMediaDemuxPacketV1* p = &table.packets[k];
+                if (p->track_id == 2u) {
+                    static uint8_t packet[8192];
+                    size_t copied = 0;
+                    CHECK(p->timestamp_ticks == audio_ts);
+                    CHECK(p->duration_ticks == 1024u);
+                    CHECK(p->byte_size ==
+                          amux.audio_sample_sizes[audio_packets]);
+                    rc = rin_media_container_copy_packet(
+                        aac_file, aac_file_size, p, sizeof *p, packet,
+                        sizeof packet, &copied);
+                    CHECK(rc == RIN_MEDIA_DEMUX_OK);
+                    CHECK(copied == p->byte_size);
+                    CHECK(memcmp(packet, aac_ablob + audio_off,
+                                 copied) == 0);
+                    audio_off += copied;
+                    audio_ts += p->duration_ticks;
+                    ++audio_packets;
+                }
+            }
+            CHECK(audio_packets == 47u);
+        }
+
+        /* Write the AAC A/V file and its source PCM for external
+         * (ffprobe/ffmpeg) verification. */
+        {
+            char pcm_path[1024];
+            FILE* f = fopen(aac_path, "wb");
+            CHECK(f != NULL);
+            if (f) {
+                CHECK(fwrite(aac_file, 1, aac_file_size, f) ==
+                      aac_file_size);
+                fclose(f);
+            }
+            snprintf(pcm_path, sizeof pcm_path, "%s.pcm", aac_path);
+            f = fopen(pcm_path, "wb");
+            CHECK(f != NULL);
+            if (f) {
+                CHECK(fwrite(aac_pcm, 2, 47u * 1024u * 2u, f) ==
+                      47u * 1024u * 2u);
+                fclose(f);
+            }
+            printf("test_mp4_mux aac: file=%s bytes=%zu pcm=%s\n",
+                   aac_path, aac_file_size, pcm_path);
         }
     }
 

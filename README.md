@@ -151,7 +151,7 @@ codec authority.
 | errors | Legacy APIs return status constants such as OK, data error, unsupported, and end-of-file. C++ methods return booleans or frame counts and expose last-error/cancellation state where declared. Callers must check results and stop use after failure. |
 | ABI stability | C headers provide source-level C interfaces with packed structures; C++ classes follow compiler and standard-library ABI. No general cross-version binary ABI promise is published. |
 | security | Treat media as untrusted. Use authenticated File Portal descriptors for the modern pipeline, enforce service authorization at the boundary, bound decode output, and do not pass arbitrary paths or shared-memory names as authority. |
-| build | The C++ session/service layer is built through the owning RinOS media targets and their configured FFmpeg dependencies. The allocation-free C surface (container inspect, PCM, FLAC, AAC inspect, capabilities, H.264 encode, MP4 mux) also builds standalone with the top-level `CMakeLists.txt` (`cmake -S . -B build && cmake --build build`), producing the `rinmedia` static library with no dependency beyond libc/libm. |
+| build | The C++ session/service layer is built through the owning RinOS media targets and their configured FFmpeg dependencies. The allocation-free C surface (container inspect, PCM, FLAC, AAC inspect, capabilities, H.264 encode, AAC encode, MP4 mux) also builds standalone with the top-level `CMakeLists.txt` (`cmake -S . -B build && cmake --build build`), producing the `rinmedia` static library with no dependency beyond libc/libm. |
 | test | The standalone C build runs its checks with CTest (`ctest --test-dir build`). The C++ layer is validated through the media, audio, and session targets in the consuming RinOS build. |
 
 `rinmedia_aac.h` provides a public, allocation-free MPEG-4 AudioSpecificConfig
@@ -206,9 +206,45 @@ was validated against a reference H.264 decoder on this host
 (2026-12-06): flat, gradient, checkerboard, textured, and mixed
 frames at QP 0–51 decode without error concealment.
 
+`rinmedia_aac_encode.h` provides an original, allocation-free
+AAC-LC encoder, written from the ISO/IEC 14496-3 structure for the
+same license-driven reason as the H.264 encoder (the configured
+FFmpeg profile carries no AAC encoder). It takes interleaved S16
+PCM, 1024 sample frames per channel per call, at the MPEG-4 sample
+rates with mono or stereo, and emits raw AAC frames
+(`raw_data_block`) or ADTS-framed output, plus the
+AudioSpecificConfig (which `rinmedia_aac.h`'s inspect parses back).
+The documented subset is deliberately constrained: long windows
+only (no short-window switching, so transients smear over the
+window instead of being coded sharply), no TNS/PNS/pulse/gain
+control, no mid/side or intensity stereo (the pair is coded as a
+common-window CPE with independent channels), one spectral Huffman
+codebook (book 11, whose table is the standard's normative
+constants, like the other tables in `rinmedia_aac_tables.h`), no
+psychoacoustic model (scalefactor-band peak-based allocation), and
+no bit reservoir (every frame independently fits the configured
+per-channel bitrate). Decoded output lags the input by one frame
+(1024 samples), the usual MDCT framing delay; the header states
+the flush rule for non-multiple-of-1024 streams. Validated on this
+host (2026-12-06) against the FFmpeg 8.1.2 reference decoder: nine
+deterministic signals (silence, sines at several rates/levels,
+stereo pair, sweep, click train, full-scale, -60 dBFS, a
+non-multiple-of-1024 stream) all decode with zero errors and exact
+frame counts; per-channel SNR is 51.7 dB (1 kHz sine, 48 kHz
+stereo, 128 kbit/s per channel), 53.2 dB (stereo sine pair),
+44.8 dB (log sweep), 54.3 dB (full-scale), 33.6 dB (-60 dBFS
+sine, relative). Known quality limits of the subset, measured the
+same day: dense spectra are bitrate-starved by the single-codebook
+design — a -30 dBFS 23 Hz sawtooth pattern measures about 0 dB SNR
+at 128 kbit/s per channel (24.5 dB at the 288 kbit/s maximum) and
+white noise about 1.2 dB; a hard mid-signal truncation smears over
+the final frame before the cut. Small-value spectral codebooks are
+the known next quality step. ASan/UBSan runs of the standalone
+test suite are clean.
+
 `rinmedia_mp4_mux.h` provides an original, allocation-free MP4
 (ISO-BMFF) writer for a single H.264 video track, pairing with the
-encoder above. MP4 was chosen over Matroska because this library's
+encoders above. MP4 was chosen over Matroska because this library's
 reader is table-driven for MP4 (stsz/stts/stsc/stco/stss), so the
 writer's output round-trips through `rin_media_container_inspect` /
 `rin_media_container_index_packets` unchanged. Access units are
@@ -229,8 +265,7 @@ The muxer optionally carries one audio track
 (`rin_media_mp4_mux_init_audio` / `rin_media_mp4_mux_add_audio_sample`
 / `rin_media_mp4_mux_finish_av`): interleaved S16LE PCM stored as a
 QuickTime `sowt` sample entry, the PCM-in-MP4 form the reference
-tools decode losslessly (AAC in MP4 awaits a future AAC encoder in
-this library; `rinmedia_aac` is inspect-only). The audio timescale
+tools decode losslessly. The audio timescale
 is the sample rate, one duration tick is one sample frame per
 channel, and a payload whose frame count disagrees with its declared
 duration is rejected rather than padded or trimmed. The mdat holds
@@ -243,6 +278,22 @@ this host (2026-12-06): a 30-frame video + 47-sample (48000-frame)
 per-packet sizes, timestamps, and bit-exact PCM payloads, and
 ffprobe/ffmpeg 8.1.2 report both streams (1.000 s each) and decode
 the audio bit-exactly.
+
+With the AAC encoder above, the muxer alternatively carries AAC
+audio (`rin_media_mp4_mux_init_aac` /
+`rin_media_mp4_mux_add_aac_sample`): raw AAC frames in an `mp4a`
+sample entry whose `esds` box carries the caller's
+AudioSpecificConfig and track bitrate. One sample is one
+raw_data_block; its duration is in sample frames per channel (1024
+for a full LC frame) and the payload size is independent of it.
+The muxer writes no priming/edit-list metadata, so the one-frame
+decode delay documented for the encoder is presented as-is.
+Validated on this host (2026-12-06): a 30-frame video + 47-frame
+48 kHz stereo AAC file round-trips through inspect/index with
+exact per-packet sizes, timestamps, durations, and payloads;
+ffprobe reports the audio stream as AAC 48 kHz stereo and ffmpeg
+decodes it with zero errors (48.6 dB SNR on the mux test's stepped
+tone, one-frame delay accounted).
 
 The legacy `rinwav.h` S16 reader sign-extends 24-bit PCM before its bounded
 8-bit downshift and rejects non-finite IEEE float samples before conversion;

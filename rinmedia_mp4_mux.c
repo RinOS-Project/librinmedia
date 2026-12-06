@@ -60,9 +60,26 @@ int rin_media_mp4_mux_audio_config_valid(
     return 1;
 }
 
+int rin_media_mp4_mux_aac_config_valid(
+    const RinMediaMp4MuxAacConfigV1* config)
+{
+    if (!config || config->struct_size < sizeof(*config) ||
+        config->abi_version != RIN_MEDIA_MP4_MUX_ABI_V1)
+        return 0;
+    if (config->sample_rate == 0u || config->channels == 0u ||
+        config->channels > 8u || config->avg_bitrate == 0u)
+        return 0;
+    if (config->asc_size < 2u || config->asc_size > 8u) return 0;
+    /* Audio object type is the first 5 bits of the ASC; this
+     * library's esds carries AAC (0x40) and its encoder emits LC. */
+    if ((config->asc[0] >> 3) != 2u) return 0;
+    return 1;
+}
+
 static int mux_init_impl(RinMediaMp4MuxV1* mux,
                          const RinMediaMp4MuxConfigV1* config,
                          const RinMediaMp4MuxAudioConfigV1* audio,
+                         const RinMediaMp4MuxAacConfigV1* aac,
                          uint8_t* scratch, size_t scratch_bytes)
 {
     if (!mux || !rin_media_mp4_mux_config_valid(config) || !scratch ||
@@ -70,6 +87,9 @@ static int mux_init_impl(RinMediaMp4MuxV1* mux,
         return RIN_MEDIA_MP4_MUX_INVALID;
     if (audio && !rin_media_mp4_mux_audio_config_valid(audio))
         return RIN_MEDIA_MP4_MUX_INVALID;
+    if (aac && !rin_media_mp4_mux_aac_config_valid(aac))
+        return RIN_MEDIA_MP4_MUX_INVALID;
+    if (audio && aac) return RIN_MEDIA_MP4_MUX_INVALID;
     memset(mux, 0, sizeof(*mux));
     mux->struct_size = (uint32_t)sizeof(*mux);
     mux->abi_version = RIN_MEDIA_MP4_MUX_ABI_V1;
@@ -91,6 +111,16 @@ static int mux_init_impl(RinMediaMp4MuxV1* mux,
         mux->has_audio = 1u;
         mux->audio_sample_rate = audio->sample_rate;
         mux->audio_channels = audio->channels;
+        mux->audio_codec = RIN_MEDIA_MP4_MUX_AUDIO_CODEC_PCM_SOWT;
+    }
+    if (aac) {
+        mux->has_audio = 1u;
+        mux->audio_sample_rate = aac->sample_rate;
+        mux->audio_channels = aac->channels;
+        mux->audio_codec = RIN_MEDIA_MP4_MUX_AUDIO_CODEC_AAC_MP4A;
+        mux->audio_avg_bitrate = aac->avg_bitrate;
+        mux->audio_asc_size = aac->asc_size;
+        memcpy(mux->audio_asc, aac->asc, aac->asc_size);
     }
     mux->ready = 1u;
     return RIN_MEDIA_MP4_MUX_OK;
@@ -100,7 +130,7 @@ int rin_media_mp4_mux_init(RinMediaMp4MuxV1* mux,
                            const RinMediaMp4MuxConfigV1* config,
                            uint8_t* scratch, size_t scratch_bytes)
 {
-    return mux_init_impl(mux, config, NULL, scratch, scratch_bytes);
+    return mux_init_impl(mux, config, NULL, NULL, scratch, scratch_bytes);
 }
 
 int rin_media_mp4_mux_init_audio(RinMediaMp4MuxV1* mux,
@@ -109,7 +139,16 @@ int rin_media_mp4_mux_init_audio(RinMediaMp4MuxV1* mux,
                                  uint8_t* scratch, size_t scratch_bytes)
 {
     if (!audio) return RIN_MEDIA_MP4_MUX_INVALID;
-    return mux_init_impl(mux, config, audio, scratch, scratch_bytes);
+    return mux_init_impl(mux, config, audio, NULL, scratch, scratch_bytes);
+}
+
+int rin_media_mp4_mux_init_aac(RinMediaMp4MuxV1* mux,
+                               const RinMediaMp4MuxConfigV1* config,
+                               const RinMediaMp4MuxAacConfigV1* aac,
+                               uint8_t* scratch, size_t scratch_bytes)
+{
+    if (!aac) return RIN_MEDIA_MP4_MUX_INVALID;
+    return mux_init_impl(mux, config, NULL, aac, scratch, scratch_bytes);
 }
 
 int rin_media_mp4_mux_add_audio_sample(RinMediaMp4MuxV1* mux,
@@ -124,7 +163,9 @@ int rin_media_mp4_mux_add_audio_sample(RinMediaMp4MuxV1* mux,
     *sample_size = 0u;
     if (!mux || !mux->ready || mux->finished)
         return RIN_MEDIA_MP4_MUX_INVALID;
-    if (!mux->has_audio) return RIN_MEDIA_MP4_MUX_UNSUPPORTED;
+    if (!mux->has_audio ||
+        mux->audio_codec != RIN_MEDIA_MP4_MUX_AUDIO_CODEC_PCM_SOWT)
+        return RIN_MEDIA_MP4_MUX_UNSUPPORTED;
     if (!pcm || size == 0u || duration_ticks == 0u)
         return RIN_MEDIA_MP4_MUX_INVALID;
     if (mux->audio_sample_count >= RIN_MEDIA_MP4_MUX_MAX_AUDIO_SAMPLES)
@@ -141,6 +182,39 @@ int rin_media_mp4_mux_add_audio_sample(RinMediaMp4MuxV1* mux,
         return RIN_MEDIA_MP4_MUX_OUTPUT_TOO_SMALL;
     }
     memcpy(sample, pcm, size);
+    mux->audio_sample_sizes[mux->audio_sample_count] = (uint32_t)size;
+    mux->audio_sample_durations[mux->audio_sample_count] = duration_ticks;
+    mux->audio_sample_count += 1u;
+    mux->audio_total_duration_ticks += duration_ticks;
+    mux->audio_total_sample_bytes += size;
+    *sample_size = size;
+    return RIN_MEDIA_MP4_MUX_OK;
+}
+
+int rin_media_mp4_mux_add_aac_sample(RinMediaMp4MuxV1* mux,
+                                     const uint8_t* frame, size_t size,
+                                     uint32_t duration_ticks,
+                                     uint8_t* sample,
+                                     size_t sample_capacity,
+                                     size_t* sample_size)
+{
+    if (!sample_size) return RIN_MEDIA_MP4_MUX_INVALID;
+    *sample_size = 0u;
+    if (!mux || !mux->ready || mux->finished)
+        return RIN_MEDIA_MP4_MUX_INVALID;
+    if (!mux->has_audio ||
+        mux->audio_codec != RIN_MEDIA_MP4_MUX_AUDIO_CODEC_AAC_MP4A)
+        return RIN_MEDIA_MP4_MUX_UNSUPPORTED;
+    if (!frame || size == 0u || duration_ticks == 0u)
+        return RIN_MEDIA_MP4_MUX_INVALID;
+    if (mux->audio_sample_count >= RIN_MEDIA_MP4_MUX_MAX_AUDIO_SAMPLES)
+        return RIN_MEDIA_MP4_MUX_LIMIT;
+    if (size > (size_t)UINT32_MAX) return RIN_MEDIA_MP4_MUX_INVALID;
+    if (!sample || sample_capacity < size) {
+        *sample_size = size;
+        return RIN_MEDIA_MP4_MUX_OUTPUT_TOO_SMALL;
+    }
+    memcpy(sample, frame, size);
     mux->audio_sample_sizes[mux->audio_sample_count] = (uint32_t)size;
     mux->audio_sample_durations[mux->audio_sample_count] = duration_ticks;
     mux->audio_sample_count += 1u;
@@ -461,6 +535,16 @@ static size_t mux_trak_size(size_t entry_size, uint32_t runs,
     return 8u + 92u + mdia;
 }
 
+/* Byte size of the esds box for the configured ASC: box header +
+ * full-box header + ES_Descriptor (tag/len + ES_ID/flags +
+ * DecoderConfigDescriptor + DecoderSpecificInfo + SLConfig). All
+ * descriptor lengths are single-byte (every payload is < 128). */
+static size_t mux_esds_size(const RinMediaMp4MuxV1* mux)
+{
+    return 8u + 4u + (2u + 3u) + (2u + 13u) + (2u + mux->audio_asc_size) +
+           (2u + 1u);
+}
+
 static size_t mux_moov_size(const RinMediaMp4MuxV1* mux)
 {
     /* Video stsd entry: avc1 entry (86) + avcC box + colr box (18). */
@@ -472,8 +556,12 @@ static size_t mux_moov_size(const RinMediaMp4MuxV1* mux)
                                  mux->keyframe_count, mux->sample_count,
                                  20u);
     if (mux->has_audio) {
-        /* Audio stsd entry: 'sowt' AudioSampleEntry, 36 bytes. */
-        total += mux_trak_size(36u,
+        /* Audio stsd entry: AudioSampleEntry, 36 bytes ('sowt'), or
+         * 36 + the esds box for 'mp4a'. */
+        size_t audio_entry = 36u;
+        if (mux->audio_codec == RIN_MEDIA_MP4_MUX_AUDIO_CODEC_AAC_MP4A)
+            audio_entry += mux_esds_size(mux);
+        total += mux_trak_size(audio_entry,
                                mux_stts_runs(mux->audio_sample_durations,
                                              mux->audio_sample_count),
                                0u, mux->audio_sample_count, 16u);
@@ -577,6 +665,48 @@ static void mux_write_stbl(BoxWriter* w, const RinMediaMp4MuxV1* mux,
             bw_u16(w, 1u); /* matrix: BT.709 */
             bw_end_box(w, colr);
         }
+        bw_end_box(w, entry);
+    } else if (mux->audio_codec ==
+               RIN_MEDIA_MP4_MUX_AUDIO_CODEC_AAC_MP4A) {
+        /* 'mp4a' AudioSampleEntry (version 0) + esds. */
+        size_t entry = bw_begin_box(w, "mp4a");
+        size_t esds;
+        bw_zeros(w, 6u);      /* reserved */
+        bw_u16(w, 1u);        /* data_reference_index */
+        bw_u16(w, 0u);        /* version */
+        bw_u16(w, 0u);        /* revision_level */
+        bw_u32(w, 0u);        /* vendor */
+        bw_u16(w, (uint16_t)mux->audio_channels);
+        bw_u16(w, 16u);       /* sample_size: 16 bits */
+        bw_u16(w, 0u);        /* compression_ID */
+        bw_u16(w, 0u);        /* packet_size */
+        bw_u32(w, mux->audio_sample_rate << 16); /* 16.16 fixed point */
+        esds = bw_begin_box(w, "esds");
+        bw_full_header(w, 0u, 0u);
+        /* ES_Descriptor (tag 0x03): ES_ID = audio track_ID (2), no
+         * stream dependence / URL / OCR flags. */
+        bw_u8(w, 0x03u);
+        bw_u8(w, (uint8_t)(3u + 15u + (2u + mux->audio_asc_size) + 3u));
+        bw_u16(w, 2u);        /* ES_ID */
+        bw_u8(w, 0u);         /* flags + stream priority */
+        /* DecoderConfigDescriptor (tag 0x04). */
+        bw_u8(w, 0x04u);
+        bw_u8(w, (uint8_t)(13u + 2u + mux->audio_asc_size));
+        bw_u8(w, 0x40u);      /* objectTypeIndication: AAC */
+        bw_u8(w, 0x05u);      /* streamType: audio, upstream 0 */
+        bw_u8(w, 0u);         /* bufferSizeDB (3 bytes): 0 */
+        bw_u16(w, 0u);
+        bw_u32(w, mux->audio_avg_bitrate); /* maxBitrate */
+        bw_u32(w, mux->audio_avg_bitrate); /* avgBitrate */
+        /* DecoderSpecificInfo (tag 0x05): the ASC itself. */
+        bw_u8(w, 0x05u);
+        bw_u8(w, (uint8_t)mux->audio_asc_size);
+        bw_bytes(w, mux->audio_asc, mux->audio_asc_size);
+        /* SLConfigDescriptor (tag 0x06): predefined 0x02 (MP4). */
+        bw_u8(w, 0x06u);
+        bw_u8(w, 1u);
+        bw_u8(w, 0x02u);
+        bw_end_box(w, esds);
         bw_end_box(w, entry);
     } else {
         /* 'sowt' AudioSampleEntry (version 0): the PCM bytes are

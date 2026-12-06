@@ -43,11 +43,28 @@ extern "C" {
  * rate, so one duration tick is one sample frame per channel, and
  * rin_media_mp4_mux_add_audio_sample() refuses a payload whose frame
  * count disagrees with the caller's duration instead of approximating
- * timing. AAC in MP4 is NOT supported here: librinmedia has no AAC
- * encoder yet (rinmedia_aac is inspect-only), so AAC sample entries
- * become possible only with that future work. The mdat layout is one
- * chunk per track (video chunk first, then the audio chunk); A/V sync
- * is carried by the per-track timestamps, both starting at zero.
+ * timing.
+ *
+ * AAC audio (added once librinmedia gained its AAC-LC encoder,
+ * rinmedia_aac_encode): a muxer created by
+ * rin_media_mp4_mux_init_aac() instead carries raw AAC frames in an
+ * 'mp4a' sample entry with an 'esds' box whose
+ * DecoderSpecificInfo is the caller's AudioSpecificConfig (the
+ * two bytes rin_media_aac_encode_audio_specific_config() emits for
+ * AAC-LC). One sample is one raw_data_block; duration_ticks is in
+ * sample frames per channel (1024 for a full LC frame) and, unlike
+ * PCM, the payload size is not tied to the duration -- AAC frames
+ * are variable-size by construction. The entry's channel count and
+ * the ASC must agree; the muxer stores what the caller configured
+ * and does not re-derive one from the other. The mdat layout is one
+ * chunk per track (video chunk first, then the audio chunk); A/V
+ * sync is carried by the per-track timestamps, both starting at
+ * zero. Note the AAC delay documented in rinmedia_aac_encode.h:
+ * decoded audio lags the source by one frame, which container-level
+ * priming metadata (edit lists / iTunSMPB) would normally carry;
+ * this muxer does not write such metadata, so players present the
+ * decoded stream with its one-frame delay, exactly as the raw
+ * stream decodes.
  *
  * The muxer is allocation-free and failure-atomic, in the same style
  * as the rest of this library: the sample table and parameter sets
@@ -115,7 +132,18 @@ typedef struct RinMediaMp4MuxV1 {
     uint32_t* audio_sample_sizes;     /* into scratch */
     uint32_t* audio_sample_durations; /* into scratch */
     uint32_t reserved1[4];
+    /* AAC state (appended; all zero for PCM / video-only muxers). */
+    uint32_t audio_codec; /* RIN_MEDIA_MP4_MUX_AUDIO_CODEC_* */
+    uint32_t audio_avg_bitrate; /* bits/s, written into esds */
+    uint32_t audio_asc_size;    /* bytes used in audio_asc */
+    uint8_t audio_asc[8];       /* AudioSpecificConfig bytes */
+    uint32_t reserved2[2];
 } RinMediaMp4MuxV1;
+
+enum {
+    RIN_MEDIA_MP4_MUX_AUDIO_CODEC_PCM_SOWT = 0u,
+    RIN_MEDIA_MP4_MUX_AUDIO_CODEC_AAC_MP4A = 1u
+};
 
 typedef struct RinMediaMp4MuxAudioConfigV1 {
     uint32_t struct_size;
@@ -125,9 +153,26 @@ typedef struct RinMediaMp4MuxAudioConfigV1 {
     uint32_t reserved0[2];
 } RinMediaMp4MuxAudioConfigV1;
 
+typedef struct RinMediaMp4MuxAacConfigV1 {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t sample_rate; /* Hz, > 0; also the audio track timescale */
+    uint32_t channels;    /* 1..8; must agree with the ASC */
+    uint32_t avg_bitrate; /* total bits/s for the track, > 0;
+                           * written as both max and average bitrate
+                           * in the esds DecoderConfigDescriptor */
+    uint32_t asc_size;    /* 2..8 bytes in asc[] */
+    uint8_t asc[8];       /* AudioSpecificConfig; the first 5 bits
+                           * must name AAC-LC (audio object type 2),
+                           * the only profile this library encodes */
+    uint32_t reserved0[2];
+} RinMediaMp4MuxAacConfigV1;
+
 int rin_media_mp4_mux_config_valid(const RinMediaMp4MuxConfigV1* config);
 int rin_media_mp4_mux_audio_config_valid(
     const RinMediaMp4MuxAudioConfigV1* config);
+int rin_media_mp4_mux_aac_config_valid(
+    const RinMediaMp4MuxAacConfigV1* config);
 
 /* Bytes of caller-owned scratch the muxer needs for this config, or 0
  * when the config is invalid. The scratch covers both the video and
@@ -144,6 +189,13 @@ int rin_media_mp4_mux_init_audio(RinMediaMp4MuxV1* mux,
                                  const RinMediaMp4MuxConfigV1* config,
                                  const RinMediaMp4MuxAudioConfigV1* audio,
                                  uint8_t* scratch, size_t scratch_bytes);
+
+/* Like rin_media_mp4_mux_init, but the finished file also carries
+ * one AAC ('mp4a' + esds) audio track described by `aac`. */
+int rin_media_mp4_mux_init_aac(RinMediaMp4MuxV1* mux,
+                               const RinMediaMp4MuxConfigV1* config,
+                               const RinMediaMp4MuxAacConfigV1* aac,
+                               uint8_t* scratch, size_t scratch_bytes);
 
 /* Convert one Annex B H.264 access unit to an AVCC sample (4-byte
  * length-prefixed NAL units, SPS/PPS/AUD removed) in the caller's
@@ -176,6 +228,22 @@ int rin_media_mp4_mux_add_audio_sample(RinMediaMp4MuxV1* mux,
                                        uint8_t* sample,
                                        size_t sample_capacity,
                                        size_t* sample_size);
+
+/* Record one raw AAC frame (one raw_data_block, no ADTS header) on
+ * a muxer created by rin_media_mp4_mux_init_aac. duration_ticks is
+ * the frame's duration in sample frames per channel (1024 for a
+ * full AAC-LC frame); the payload size is independent of it.
+ * The frame bytes are copied unchanged into *sample; the caller
+ * appends them to its AUDIO blob in call order, as with PCM.
+ * Returns UNSUPPORTED on a muxer not configured for AAC.
+ * OUTPUT_TOO_SMALL and failure atomicity behave as in
+ * rin_media_mp4_mux_add_access_unit. */
+int rin_media_mp4_mux_add_aac_sample(RinMediaMp4MuxV1* mux,
+                                     const uint8_t* frame, size_t size,
+                                     uint32_t duration_ticks,
+                                     uint8_t* sample,
+                                     size_t sample_capacity,
+                                     size_t* sample_size);
 
 /* Exact byte size of the finished file for the samples recorded so
  * far, or 0 when the muxer is not ready / has no samples. */
