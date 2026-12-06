@@ -20,11 +20,28 @@ extern "C" {
  *    or stereo (one channel_pair_element with a common window; no
  *    mid/side or intensity stereo), sample rates from the MPEG-4
  *    sampling-frequency table (96000 .. 7350 Hz).
- *  - Long windows only (ONLY_LONG_SEQUENCE) with the sine window.
- *    There is no short-window switching: transients are coded with
- *    long windows, which smears quantization noise around the
- *    transient (pre-echo) instead of corrupting the signal; callers
- *    needing transient fidelity should treat this as a known limit.
+ *  - Window switching with the sine window shapes: the full
+ *    window-sequence machinery (ONLY_LONG_SEQUENCE,
+ *    LONG_START_SEQUENCE, EIGHT_SHORT_SEQUENCE, LONG_STOP_SEQUENCE)
+ *    with 128-line short windows grouped in consecutive window
+ *    pairs (four groups of two). A transient detector drives the
+ *    automatic mode: the 2048-sample analysis segment is split
+ *    into sixteen 128-sample blocks and an attack is declared
+ *    when a block in the segment's second half carries more than
+ *    eight times the running mean energy of the blocks before it,
+ *    is above a -54 dBFS block-energy floor (so silence and steady
+ *    content never trigger), and is followed by decay (the mean
+ *    energy after it is less than half its own), which separates
+ *    an isolated transient from a sustained onset. An attack while long makes
+ *    the current frame a LONG_START (the following frame is then
+ *    EIGHT_SHORT, as the standard's transition rules require);
+ *    while short, a fresh attack holds EIGHT_SHORT, otherwise the
+ *    encoder returns through LONG_STOP. The config's window_mode
+ *    can instead force long windows only, or force the short
+ *    machinery to cycle continuously (both intended for tests and
+ *    diagnostics). The encoder has no lookahead: decisions use
+ *    only the current frame and the overlap history, so the
+ *    stream delay is unchanged (see below).
  *  - No TNS, no PNS, no pulse data, no gain control, no LTP.
  *  - Spectral data uses the Huffman codebooks 1..11: each
  *    scalefactor band selects, per frame, the legal book with the
@@ -73,6 +90,13 @@ enum {
     RIN_MEDIA_AAC_ENCODE_LIMIT = -5
 };
 
+/* Window-sequence policy for RinMediaAacEncodeConfigV1.window_mode. */
+enum {
+    RIN_MEDIA_AAC_WINDOW_AUTO = 0,       /* transient detector */
+    RIN_MEDIA_AAC_WINDOW_FORCE_LONG = 1, /* never switch to short */
+    RIN_MEDIA_AAC_WINDOW_FORCE_SHORT = 2 /* cycle the short path */
+};
+
 typedef struct RinMediaAacEncodeConfigV1 {
     uint32_t struct_size;
     uint16_t abi_version;
@@ -80,7 +104,8 @@ typedef struct RinMediaAacEncodeConfigV1 {
     uint32_t sample_rate;         /* one of the 13 MPEG-4 rates */
     uint32_t channels;            /* 1 (mono) or 2 (stereo) */
     uint32_t bitrate_per_channel; /* bits/second; 0 = 64000 default */
-    uint32_t reserved1[4];
+    uint32_t window_mode;         /* RIN_MEDIA_AAC_WINDOW_*; 0 = auto */
+    uint32_t reserved1[3];
 } RinMediaAacEncodeConfigV1;
 
 typedef struct RinMediaAacEncoderV1 {
@@ -99,7 +124,9 @@ typedef struct RinMediaAacEncoderV1 {
     double* spectrum[2];    /* per channel, 1024 lines, in scratch */
     int16_t* quant[2];      /* per channel, 1024 values, in scratch */
     int32_t scalefactors[2][64];
-    uint32_t reserved[4];
+    uint32_t prev_window_seq; /* window sequence of the last frame */
+    uint32_t window_mode;     /* copied from the config at init */
+    uint32_t reserved[2];
 } RinMediaAacEncoderV1;
 
 int rin_media_aac_encode_config_valid(

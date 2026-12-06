@@ -154,6 +154,153 @@ static int encode_signal(TestEncoder* te, int kind, uint32_t channels,
     return 0;
 }
 
+/* ---- window switching (slice 7 step 1) ---- */
+
+/* Extract the window_sequence field from one raw frame: SCE
+ * carries ics_info after global_gain; CPE carries it after the
+ * common_window bit. */
+static int frame_seq(const uint8_t* raw, uint32_t channels)
+{
+    int pos = channels == 1u ? 3 + 4 + 8 + 1 : 3 + 4 + 1 + 1;
+    int byte = pos / 8;
+    int shift = 6 - (pos % 8);
+    return (raw[byte] >> shift) & 3;
+}
+
+static int legal_transition(int prev, int next)
+{
+    switch (prev) {
+    case 0: return next == 0 || next == 1; /* ONLY_LONG */
+    case 1: return next == 2;              /* LONG_START -> SHORT */
+    case 2: return next == 2 || next == 3; /* SHORT -> SHORT/STOP */
+    case 3: return next == 0 || next == 1; /* LONG_STOP */
+    }
+    return 0;
+}
+
+static int test_encoder_init_wm(TestEncoder* te, uint32_t rate,
+                                uint32_t channels, uint32_t bitrate,
+                                uint32_t wm)
+{
+    RinMediaAacEncodeConfigV1 cfg = make_config(rate, channels, bitrate);
+    size_t need;
+    cfg.window_mode = wm;
+    need = rin_media_aac_encode_scratch_size(&cfg);
+    memset(te, 0, sizeof *te);
+    te->scratch = (uint8_t*)malloc(need != 0u ? need : 1u);
+    if (te->scratch == NULL) return -1;
+    return rin_media_aac_encode_init(&te->enc, &cfg, te->scratch, need);
+}
+
+/* Encode `frames` frames of one harness signal kind, collecting
+ * the window sequence of each frame. */
+static void collect_seqs(int kind, uint32_t rate, uint32_t channels,
+                         uint32_t br, uint32_t wm, int frames,
+                         int* seqs_out)
+{
+    TestEncoder te;
+    int16_t frame[2048];
+    uint8_t out[8192];
+    int i;
+    CHECK(test_encoder_init_wm(&te, rate, channels, br, wm) == 0);
+    for (i = 0; i < frames; ++i) {
+        size_t w = 0u;
+        fill_pcm(frame, kind, channels, rate, (long)i * 1024, 1024);
+        CHECK(rin_media_aac_encode_frame(&te.enc, frame, out,
+                                         sizeof out, &w) == 0);
+        CHECK(w > 0u);
+        seqs_out[i] = frame_seq(out, channels);
+    }
+    free(te.scratch);
+}
+
+static void test_window_switching(void)
+{
+    int seqs[20];
+    int i, shorts;
+
+    /* Invalid window_mode is rejected. */
+    {
+        RinMediaAacEncodeConfigV1 cfg = make_config(48000u, 2u, 96000u);
+        cfg.window_mode = 3u;
+        CHECK(rin_media_aac_encode_config_valid(&cfg) == 0);
+        CHECK(rin_media_aac_encode_scratch_size(&cfg) == 0u);
+    }
+
+    /* Steady tonal signals stay ONLY_LONG in automatic mode. */
+    collect_seqs(1, 48000u, 2u, 96000u, RIN_MEDIA_AAC_WINDOW_AUTO,
+                 16, seqs);
+    for (i = 0; i < 16; ++i) CHECK(seqs[i] == 0);
+    collect_seqs(5, 48000u, 2u, 96000u, RIN_MEDIA_AAC_WINDOW_AUTO,
+                 16, seqs);
+    for (i = 0; i < 16; ++i) CHECK(seqs[i] == 0);
+    collect_seqs(3, 48000u, 1u, 96000u, RIN_MEDIA_AAC_WINDOW_AUTO,
+                 16, seqs);
+    for (i = 0; i < 16; ++i) CHECK(seqs[i] == 0);
+
+    /* Forced long: even the click train never switches. */
+    collect_seqs(4, 48000u, 2u, 96000u,
+                 RIN_MEDIA_AAC_WINDOW_FORCE_LONG, 16, seqs);
+    for (i = 0; i < 16; ++i) CHECK(seqs[i] == 0);
+
+    /* Forced short: a steady sine cycles LONG_START, then
+     * EIGHT_SHORT continuously. */
+    collect_seqs(1, 48000u, 2u, 96000u,
+                 RIN_MEDIA_AAC_WINDOW_FORCE_SHORT, 6, seqs);
+    CHECK(seqs[0] == 1);
+    for (i = 1; i < 6; ++i) CHECK(seqs[i] == 2);
+
+    /* Automatic clicks: legal transitions throughout, the first
+     * frame is a LONG_START and short frames actually occur. */
+    collect_seqs(4, 48000u, 2u, 96000u, RIN_MEDIA_AAC_WINDOW_AUTO,
+                 16, seqs);
+    CHECK(seqs[0] == 1);
+    shorts = 0;
+    for (i = 0; i < 16; ++i) {
+        if (seqs[i] == 2) ++shorts;
+        if (i > 0) CHECK(legal_transition(seqs[i - 1], seqs[i]));
+    }
+    CHECK(shorts >= 2);
+
+    /* Transient mid-stream: quiet steady tone, clicks added on
+     * top for four frames, then tone again. The encoder must
+     * leave ONLY_LONG, visit EIGHT_SHORT, and return to
+     * ONLY_LONG, with every transition legal. */
+    {
+        TestEncoder te;
+        int16_t frame[2048];
+        uint8_t out[8192];
+        CHECK(test_encoder_init_wm(&te, 48000u, 2u, 128000u,
+                                   RIN_MEDIA_AAC_WINDOW_AUTO) == 0);
+        for (i = 0; i < 20; ++i) {
+            size_t w = 0u;
+            int n;
+            for (n = 0; n < 1024; ++n) {
+                long g = (long)i * 1024 + n;
+                double v = 0.03 * sin(2.0 * 3.141592653589793 *
+                                      1000.0 * (double)g / 48000.0);
+                if (i >= 8 && i < 12 && (g % 2048) == 0) v += 0.9;
+                frame[n * 2] = (int16_t)lrint(v * 32767.0);
+                frame[n * 2 + 1] = frame[n * 2];
+            }
+            CHECK(rin_media_aac_encode_frame(&te.enc, frame, out,
+                                             sizeof out, &w) == 0);
+            seqs[i] = frame_seq(out, 2u);
+        }
+        free(te.scratch);
+        CHECK(seqs[0] == 0);
+        CHECK(seqs[8] == 1);  /* LONG_START on the first click */
+        CHECK(seqs[9] == 2);  /* then EIGHT_SHORT */
+        shorts = 0;
+        for (i = 0; i < 20; ++i) {
+            if (seqs[i] == 2) ++shorts;
+            if (i > 0) CHECK(legal_transition(seqs[i - 1], seqs[i]));
+        }
+        CHECK(shorts >= 1);
+        CHECK(seqs[19] == 0); /* back to ONLY_LONG */
+    }
+}
+
 int main(int argc, char** argv)
 {
     const char* dir = argc > 1 ? argv[1] : ".";
@@ -382,6 +529,8 @@ int main(int argc, char** argv)
         free(pcm);
     }
     free(te.scratch);
+
+    test_window_switching();
 
     printf("test_aac_encode: checks=%d failures=%d\n", checks, failures);
     return failures == 0 ? 0 : 1;

@@ -13,9 +13,9 @@
  * separate sign bits; book 11's magnitude 16 is the escape marker).
  * These are the standard's fixed constants, not implementation
  * code; the encoder logic in rinmedia_aac_encode.c is an original
- * implementation that only reads them. Short-window tables are
- * intentionally absent: this encoder subset uses long windows
- * only. */
+ * implementation that only reads them. The 128-line short-window
+ * scalefactor-band offsets further below are the same kind of
+ * normative constant (the standard's short-window band tables). */
 
 /* Sampling-index -> scalefactor band table selector. Indices follow
  * the MPEG-4 sampling frequency index (0 = 96000 ... 12 = 7350). */
@@ -94,6 +94,38 @@ static const uint16_t rin_aac_swb_6[41] = {
 static const uint16_t* const rin_aac_swb_offset_1024[7] = {
     rin_aac_swb_0, rin_aac_swb_1, rin_aac_swb_2, rin_aac_swb_3,
     rin_aac_swb_4, rin_aac_swb_5, rin_aac_swb_6
+};
+
+/* Short-window (128-line) scalefactor-band offsets: the standard's
+ * normative short-window band tables. Five distinct tables cover
+ * the thirteen sampling indices; every band width in every table
+ * is a multiple of 4, so Huffman tuples never straddle a band or
+ * window boundary within a section. */
+static const uint8_t rin_aac_swb_table128_for_index[13] = {
+    0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 3, 4, 4
+};
+static const uint8_t rin_aac_num_swb_128[13] = {
+    12, 12, 12, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15
+};
+
+static const uint16_t rin_aac_swb128_0[13] = {
+    0, 4, 8, 12, 16, 20, 24, 32, 40, 48, 64, 92, 128
+};
+static const uint16_t rin_aac_swb128_1[15] = {
+    0, 4, 8, 12, 16, 20, 28, 36, 44, 56, 68, 80, 96, 112, 128
+};
+static const uint16_t rin_aac_swb128_2[16] = {
+    0, 4, 8, 12, 16, 20, 24, 28, 36, 44, 52, 64, 76, 92, 108, 128
+};
+static const uint16_t rin_aac_swb128_3[16] = {
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 60, 72, 88, 108, 128
+};
+static const uint16_t rin_aac_swb128_4[16] = {
+    0, 4, 8, 12, 16, 20, 24, 28, 36, 44, 52, 60, 72, 88, 108, 128
+};
+static const uint16_t* const rin_aac_swb_offset_128[5] = {
+    rin_aac_swb128_0, rin_aac_swb128_1, rin_aac_swb128_2,
+    rin_aac_swb128_3, rin_aac_swb128_4
 };
 
 static const uint32_t rin_aac_sf_code[121] = {

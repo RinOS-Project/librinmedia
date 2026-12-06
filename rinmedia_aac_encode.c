@@ -48,6 +48,8 @@ int rin_media_aac_encode_config_valid(
         (config->bitrate_per_channel < 6000u ||
          config->bitrate_per_channel > 288000u))
         return 0;
+    if (config->window_mode > RIN_MEDIA_AAC_WINDOW_FORCE_SHORT)
+        return 0;
     return 1;
 }
 
@@ -57,22 +59,31 @@ static uint32_t effective_bitrate(const RinMediaAacEncodeConfigV1* config)
            config->bitrate_per_channel : 64000u;
 }
 
-/* Scratch layout: cosine table (8192 doubles), window table (2048
- * doubles), then per channel: overlap (1024 doubles), spectrum
- * (1024 doubles), quantized values (1024 int16). */
+/* Scratch layout: cosine table (8192 doubles), long window table
+ * (2048 doubles), short window table (256 doubles), per channel
+ * an analysis segment (2048 doubles), then per channel: overlap
+ * (1024 doubles), spectrum (1024 doubles), quantized values
+ * (1024 int16). */
 #define AAC_COS_DOUBLES 8192u
 #define AAC_WIN_DOUBLES 2048u
+#define AAC_SWIN_DOUBLES 256u
+#define AAC_SEG_DOUBLES 2048u
 #define AAC_CHAN_DOUBLES 2048u
 #define AAC_CHAN_Q_BYTES (1024u * sizeof(int16_t))
 
 static size_t scratch_layout(uint32_t channels, size_t* cos_off,
-                             size_t* win_off, size_t* chan_off)
+                             size_t* win_off, size_t* swin_off,
+                             size_t* seg_off, size_t* chan_off)
 {
     size_t off = 0u;
     *cos_off = off;
     off += AAC_COS_DOUBLES * sizeof(double);
     *win_off = off;
     off += AAC_WIN_DOUBLES * sizeof(double);
+    *swin_off = off;
+    off += AAC_SWIN_DOUBLES * sizeof(double);
+    *seg_off = off;
+    off += (size_t)channels * AAC_SEG_DOUBLES * sizeof(double);
     *chan_off = off;
     off += (size_t)channels * (AAC_CHAN_DOUBLES * sizeof(double) +
                                AAC_CHAN_Q_BYTES);
@@ -82,9 +93,9 @@ static size_t scratch_layout(uint32_t channels, size_t* cos_off,
 size_t rin_media_aac_encode_scratch_size(
     const RinMediaAacEncodeConfigV1* config)
 {
-    size_t a, b, c;
+    size_t a, b, c, d, e;
     if (!rin_media_aac_encode_config_valid(config)) return 0u;
-    return scratch_layout(config->channels, &a, &b, &c);
+    return scratch_layout(config->channels, &a, &b, &c, &d, &e);
 }
 
 int rin_media_aac_encode_init(
@@ -92,7 +103,7 @@ int rin_media_aac_encode_init(
     const RinMediaAacEncodeConfigV1* config, uint8_t* scratch,
     size_t scratch_bytes)
 {
-    size_t cos_off, win_off, chan_off, need;
+    size_t cos_off, win_off, swin_off, seg_off, chan_off, need;
     uint32_t ch;
     int i;
 
@@ -101,7 +112,7 @@ int rin_media_aac_encode_init(
     if (!rin_media_aac_encode_config_valid(config))
         return RIN_MEDIA_AAC_ENCODE_UNSUPPORTED;
     need = scratch_layout(config->channels, &cos_off, &win_off,
-                          &chan_off);
+                          &swin_off, &seg_off, &chan_off);
     if (scratch_bytes < need) return RIN_MEDIA_AAC_ENCODE_LIMIT;
 
     memset(encoder, 0, sizeof(*encoder));
@@ -114,6 +125,8 @@ int rin_media_aac_encode_init(
     encoder->num_swb =
         rin_aac_num_swb_1024[encoder->sampling_index];
     encoder->bitrate_per_channel = effective_bitrate(config);
+    encoder->prev_window_seq = 0u; /* ONLY_LONG_SEQUENCE */
+    encoder->window_mode = config->window_mode;
     encoder->scratch = scratch;
     encoder->scratch_bytes = scratch_bytes;
     encoder->cos_table = (double*)(scratch + cos_off);
@@ -126,6 +139,13 @@ int rin_media_aac_encode_init(
             window[i] = sin(3.14159265358979323846 *
                             ((double)i + 0.5) / 2048.0);
     }
+    {
+        double* swindow = (double*)(scratch + swin_off);
+        for (i = 0; i < (int)AAC_SWIN_DOUBLES; ++i)
+            swindow[i] = sin(3.14159265358979323846 *
+                             ((double)i + 0.5) / 256.0);
+    }
+    (void)seg_off;
     for (ch = 0u; ch < config->channels; ++ch) {
         uint8_t* base = scratch + chan_off +
             (size_t)ch * (AAC_CHAN_DOUBLES * sizeof(double) +
@@ -180,6 +200,78 @@ static void bw_put(AacBitWriter* bw, uint32_t value, unsigned count)
 
 /* ---- analysis: MDCT, scalefactor choice, quantization, bit count */
 
+/* Window sequences (ISO/IEC 14496-3 numbering). */
+enum {
+    AAC_SEQ_ONLY_LONG = 0,
+    AAC_SEQ_LONG_START = 1,
+    AAC_SEQ_EIGHT_SHORT = 2,
+    AAC_SEQ_LONG_STOP = 3
+};
+
+/* Short windows are grouped in consecutive pairs: four groups of
+ * two windows carry one section/scalefactor set per group. */
+#define AAC_NUM_GROUPS 4
+#define AAC_GROUP_LEN 2
+
+static double* seg_ptr(const RinMediaAacEncoderV1* enc, uint32_t ch)
+{
+    size_t a, b, c, seg_off, e;
+    (void)scratch_layout(enc->channels, &a, &b, &c, &seg_off, &e);
+    return (double*)(enc->scratch + seg_off) +
+           (size_t)ch * AAC_SEG_DOUBLES;
+}
+
+static const double* win_table(const RinMediaAacEncoderV1* enc)
+{
+    size_t a, win_off, c, d, e;
+    (void)scratch_layout(enc->channels, &a, &win_off, &c, &d, &e);
+    return (const double*)(enc->scratch + win_off);
+}
+
+static const double* swin_table(const RinMediaAacEncoderV1* enc)
+{
+    size_t a, b, swin_off, d, e;
+    (void)scratch_layout(enc->channels, &a, &b, &swin_off, &d, &e);
+    return (const double*)(enc->scratch + swin_off);
+}
+
+/* Build one channel's 2048-sample analysis segment: overlap
+ * history followed by the current frame. */
+static void build_segment(const RinMediaAacEncoderV1* enc,
+                          const int16_t* pcm, uint32_t channels,
+                          uint32_t ch, double* seg)
+{
+    int n;
+    for (n = 0; n < 1024; ++n) seg[n] = enc->overlap[ch][n];
+    for (n = 0; n < 1024; ++n)
+        seg[1024 + n] =
+            (double)pcm[(size_t)n * channels + ch] / 32768.0;
+}
+
+/* Window weight of sample n for a long-family sequence. The shapes
+ * are the standard's: the start window keeps the long left slope,
+ * is flat through sample 1471, follows the short right slope
+ * (centred at 1536) and is zero to the segment end; the stop
+ * window is the mirror image (short left slope centred at 512). */
+static double long_window_weight(int seq, int n, const double* win,
+                                 const double* swin)
+{
+    switch (seq) {
+    case AAC_SEQ_LONG_START:
+        if (n < 1024) return win[n];
+        if (n < 1472) return 1.0;
+        if (n < 1600) return swin[128 + (n - 1472)];
+        return 0.0;
+    case AAC_SEQ_LONG_STOP:
+        if (n < 448) return 0.0;
+        if (n < 576) return swin[n - 448];
+        if (n < 1024) return 1.0;
+        return win[n];
+    default: /* AAC_SEQ_ONLY_LONG */
+        return win[n];
+    }
+}
+
 /* Forward MDCT over the 2048-sample windowed segment (previous
  * frame in the first half, current frame in the second):
  *   X[k] = sum_n z[n] cos((2 pi / 2048) (n + 512.5) (k + 0.5))
@@ -187,23 +279,17 @@ static void bw_put(AacBitWriter* bw, uint32_t value, unsigned count)
  * 2 pi * ((2n + 1025) (2k + 1) mod 8192) / 8192. The 512.5 phase
  * offset is the one the reference decoder's IMDCT inverts (a
  * 256.5 offset decodes with frame-rate amplitude wobble, verified
- * empirically during development). */
-static void compute_mdct(const RinMediaAacEncoderV1* enc,
-                         const double* window, const int16_t* pcm,
-                         uint32_t channels, uint32_t ch, double* spec)
+ * empirically during development). The window applied is the
+ * sequence's shape (only-long, start or stop). */
+static void compute_mdct_long(const RinMediaAacEncoderV1* enc,
+                              const double* seg, int seq, double* spec)
 {
+    const double* window = win_table(enc);
+    const double* swindow = swin_table(enc);
     double z[2048];
     int n, k;
-    const double* overlap = enc->overlap[ch];
-    for (n = 0; n < 2048; ++n) {
-        double x;
-        if (n < 1024)
-            x = overlap[n];
-        else
-            x = (double)pcm[(size_t)(n - 1024) * channels + ch] /
-                32768.0;
-        z[n] = x * window[n];
-    }
+    for (n = 0; n < 2048; ++n)
+        z[n] = seg[n] * long_window_weight(seq, n, window, swindow);
     for (k = 0; k < 1024; ++k) {
         double sum = 0.0;
         uint32_t odd = (uint32_t)(2 * k + 1);
@@ -216,10 +302,122 @@ static void compute_mdct(const RinMediaAacEncoderV1* enc,
     }
 }
 
+/* Short MDCT of one channel: eight 128-line transforms. Window w
+ * starts at segment offset 448 + 128*w (the standard's short
+ * window placement inside the 2048 segment) and uses the 256-point
+ * sine window; the phase offset (n + 64.5) is the N=256 analogue
+ * of the long transform's. Results land in window-major order:
+ * window w's line k at index w*128 + k. */
+static void compute_mdct_short(const RinMediaAacEncoderV1* enc,
+                               const double* seg, double* spec)
+{
+    const double* swindow = swin_table(enc);
+    int w, k;
+    for (w = 0; w < 8; ++w) {
+        const double* s = seg + 448 + 128 * w;
+        for (k = 0; k < 128; ++k) {
+            double sum = 0.0;
+            uint32_t odd = (uint32_t)(2 * k + 1);
+            int n;
+            for (n = 0; n < 256; ++n) {
+                uint32_t idx =
+                    (uint32_t)(((uint32_t)(2 * n + 129)) * odd * 8u) &
+                    8191u;
+                sum += s[n] * swindow[n] * enc->cos_table[idx];
+            }
+            spec[w * 128 + k] = sum;
+        }
+    }
+}
+
+/* Transient detector (see the header for the full description).
+ * The analysis segment is split into sixteen 128-sample blocks,
+ * energies summed over channels; an attack is a block in the
+ * segment's second half that
+ *   - exceeds eight times the running mean energy of the blocks
+ *     before it (steady periodic content varies by far less),
+ *   - exceeds an absolute floor of 5.12e-4 (128 samples at 0.002
+ *     RMS, about -54 dBFS), so silence and near-silence never
+ *     trigger on numerical noise, and
+ *   - is followed by decay: the mean energy of the blocks after
+ *     it is less than half its own. The decay condition separates
+ *     an isolated transient from a sustained onset (a signal
+ *     starting from silence stays loud after its first loud
+ *     block, so a stream onset or a level step is coded with long
+ *     windows, whose pre-echo lands in the preceding silence
+ *     where nothing masks the distinction in the measurements
+ *     that matter -- and sustained content gains nothing from
+ *     short windows). */
+static int detect_attack(const double* seg0, const double* seg1,
+                         uint32_t channels)
+{
+    double energy[16];
+    double run_sum = 0.0;
+    int b, n, j;
+
+    for (b = 0; b < 16; ++b) {
+        double e = 0.0;
+        for (n = 0; n < 128; ++n) {
+            double v = seg0[b * 128 + n];
+            e += v * v;
+            if (channels == 2u) {
+                double w = seg1[b * 128 + n];
+                e += w * w;
+            }
+        }
+        energy[b] = e;
+    }
+    for (j = 0; j < 16; ++j) {
+        if (j >= 8) {
+            double mean = run_sum / (double)j;
+            if (energy[j] > 8.0 * mean && energy[j] > 5.12e-4) {
+                double after = 0.0;
+                int m;
+                if (j == 15) return 1;
+                for (m = j + 1; m < 16; ++m) after += energy[m];
+                after /= (double)(15 - j);
+                if (after * 2.0 < energy[j]) return 1;
+            }
+        }
+        run_sum += energy[j];
+    }
+    return 0;
+}
+
+/* Choose the next window sequence from the previous one, the
+ * attack flag and the configured policy, following the standard's
+ * legal transitions. */
+static int choose_sequence(const RinMediaAacEncoderV1* enc, int attack)
+{
+    int prev = (int)enc->prev_window_seq;
+    if (enc->window_mode == RIN_MEDIA_AAC_WINDOW_FORCE_LONG) {
+        if (prev == AAC_SEQ_LONG_START) return AAC_SEQ_EIGHT_SHORT;
+        if (prev == AAC_SEQ_EIGHT_SHORT) return AAC_SEQ_LONG_STOP;
+        return AAC_SEQ_ONLY_LONG;
+    }
+    if (enc->window_mode == RIN_MEDIA_AAC_WINDOW_FORCE_SHORT) {
+        if (prev == AAC_SEQ_LONG_START) return AAC_SEQ_EIGHT_SHORT;
+        if (prev == AAC_SEQ_EIGHT_SHORT) return AAC_SEQ_EIGHT_SHORT;
+        return AAC_SEQ_LONG_START;
+    }
+    /* Automatic: the detector drives the state machine. */
+    if (prev == AAC_SEQ_LONG_START) return AAC_SEQ_EIGHT_SHORT;
+    if (prev == AAC_SEQ_EIGHT_SHORT)
+        return attack ? AAC_SEQ_EIGHT_SHORT : AAC_SEQ_LONG_STOP;
+    return attack ? AAC_SEQ_LONG_START : AAC_SEQ_ONLY_LONG;
+}
+
 typedef struct AacChannelPlan {
+    int is_short;        /* nonzero: EIGHT_SHORT_SEQUENCE plan */
     int32_t sf[64];      /* final scalefactor per band, -1 = zero band */
     int cb[64];          /* chosen spectral codebook per band, 0 = zero */
     int last_nonzero;    /* last band index with coefficients, or -1 */
+    /* Short-window plan: one scalefactor/codebook per (group, band);
+     * group g covers windows 2g and 2g+1. slast[g] is the last band
+     * index with coefficients in group g, or -1. */
+    int32_t ssf[AAC_NUM_GROUPS][16];
+    int scb[AAC_NUM_GROUPS][16];
+    int slast[AAC_NUM_GROUPS];
     size_t sf_bits;
     size_t spectral_bits;
 } AacChannelPlan;
@@ -336,6 +534,41 @@ static int aac_choose_book(const int16_t* quant, int start, int end,
     return best_cb;
 }
 
+/* Cheapest legal codebook for one (group, band) of a short frame:
+ * the same band in each window of the group, coded with the
+ * group's shared book, so the cost sums the per-window segment
+ * costs. ranges holds one [lo, hi) pair per window in the group;
+ * every width is a multiple of 4 (see the short tables), so the
+ * tuple-alignment argument of aac_choose_book applies per segment. */
+static int aac_choose_book_multi(const int16_t* quant,
+                                 const int (*ranges)[2], int nranges,
+                                 size_t* cost_out)
+{
+    int max_magnitude = 0;
+    int best_cb = 11;
+    size_t best_cost = (size_t)-1;
+    int cb, r, k;
+    for (r = 0; r < nranges; ++r)
+        for (k = ranges[r][0]; k < ranges[r][1]; ++k) {
+            int m = quant[k] < 0 ? -quant[k] : quant[k];
+            if (m > max_magnitude) max_magnitude = m;
+        }
+    for (cb = 1; cb <= 11; ++cb) {
+        const AacBook* book = &aac_books[cb];
+        size_t cost = 0u;
+        if (cb != 11 && max_magnitude > book->maxval) continue;
+        for (r = 0; r < nranges; ++r)
+            for (k = ranges[r][0]; k < ranges[r][1]; k += book->dim)
+                cost += aac_tuple_bits(cb, quant + k);
+        if (cost < best_cost) {
+            best_cb = cb;
+            best_cost = cost;
+        }
+    }
+    *cost_out = best_cost;
+    return best_cb;
+}
+
 static int quantize_value(double x, double scale)
 {
     double v = pow(fabs(x) * scale, 0.75);
@@ -362,6 +595,8 @@ static void analyse_channel(const RinMediaAacEncoderV1* enc,
     int32_t raw_sf[64];
     int nonzero[64];
     int b, k, i;
+
+    plan->is_short = 0;
 
     for (k = 0; k < 1024; ++k)
         if (fabs(spec[k]) > frame_peak) frame_peak = fabs(spec[k]);
@@ -486,30 +721,219 @@ static void analyse_channel(const RinMediaAacEncoderV1* enc,
     (void)i;
 }
 
-static size_t section_bits(const AacChannelPlan* plan, int max_sfb)
+/* Short-frame counterpart of analyse_channel: one scalefactor and
+ * codebook per (group, band), the peak taken over the group's two
+ * windows, the same target-peak scalefactor rule, the same
+ * difference pre-limiting and clamp-by-construction quantization,
+ * with the transmitted chain running in (group, band) order.
+ * Spectrum and quant buffers use the window-major short layout
+ * (window w's line k at w*128 + k). */
+static void analyse_short(const RinMediaAacEncoderV1* enc, uint32_t ch,
+                          int delta, AacChannelPlan* plan)
+{
+    const uint32_t idx = enc->sampling_index;
+    const uint16_t* swb =
+        rin_aac_swb_offset_128[rin_aac_swb_table128_for_index[idx]];
+    const int nswb = rin_aac_num_swb_128[idx];
+    const double* spec = enc->spectrum[ch];
+    int16_t* quant = enc->quant[ch];
+    double frame_peak = 0.0;
+    double gate;
+    int32_t raw_sf[AAC_NUM_GROUPS * 16];
+    int nonzero[AAC_NUM_GROUPS * 16];
+    int g, b, k, t;
+
+    plan->is_short = 1;
+    for (k = 0; k < 1024; ++k)
+        if (fabs(spec[k]) > frame_peak) frame_peak = fabs(spec[k]);
+    gate = frame_peak * AAC_GATE_REL;
+    if (gate < AAC_GATE_ABS) gate = AAC_GATE_ABS;
+
+    for (g = 0; g < AAC_NUM_GROUPS; ++g) {
+        plan->slast[g] = -1;
+        for (b = 0; b < 16; ++b) {
+            plan->ssf[g][b] = -1;
+            plan->scb[g][b] = 0;
+        }
+    }
+    for (t = 0; t < AAC_NUM_GROUPS * nswb; ++t) {
+        int gg = t / nswb;
+        int bb = t % nswb;
+        double peak = 0.0;
+        double need;
+        int32_t s;
+        int w;
+        for (w = 0; w < AAC_GROUP_LEN; ++w) {
+            int base = (gg * AAC_GROUP_LEN + w) * 128;
+            for (k = swb[bb]; k < swb[bb + 1]; ++k)
+                if (fabs(spec[base + k]) > peak)
+                    peak = fabs(spec[base + k]);
+        }
+        if (peak <= gate) {
+            nonzero[t] = 0;
+            raw_sf[t] = -1;
+            continue;
+        }
+        nonzero[t] = 1;
+        need = 4.0 * log2(AAC_QUANT_REF * peak / 256.0);
+        s = (int32_t)lrint(need);
+        {
+            double cap_need = 4.0 * log2(AAC_QUANT_REF * peak) -
+                (4.0 / 3.0) * log2((double)AAC_MAX_Q);
+            int32_t cap_s = (int32_t)ceil(cap_need);
+            if (cap_s > s) s = cap_s;
+        }
+        if (s < 0) s = 0;
+        if (s > 255) s = 255;
+        raw_sf[t] = s;
+    }
+
+    /* Difference pre-limiting in transmission order, as in
+     * analyse_channel. */
+    for (t = AAC_NUM_GROUPS * nswb - 2; t >= 0; --t) {
+        if (!nonzero[t]) continue;
+        {
+            int j = t + 1;
+            while (j < AAC_NUM_GROUPS * nswb && !nonzero[j]) ++j;
+            if (j < AAC_NUM_GROUPS * nswb &&
+                raw_sf[j] - raw_sf[t] > 60)
+                raw_sf[t] = raw_sf[j] - 60;
+        }
+    }
+    {
+        int prev = -1;
+        for (t = 0; t < AAC_NUM_GROUPS * nswb; ++t) {
+            if (!nonzero[t]) continue;
+            if (prev >= 0 && raw_sf[t] < raw_sf[prev] - 60)
+                raw_sf[t] = raw_sf[prev] - 60;
+            prev = t;
+        }
+    }
+
+    plan->sf_bits = 0u;
+    plan->spectral_bits = 0u;
+    for (t = 0; t < AAC_NUM_GROUPS * nswb; ++t) {
+        if (!nonzero[t]) continue;
+        raw_sf[t] += delta;
+        if (raw_sf[t] < 0) raw_sf[t] = 0;
+        if (raw_sf[t] > 255) raw_sf[t] = 255;
+    }
+    {
+        int prev_sf = -1;
+        for (t = 0; t < AAC_NUM_GROUPS * nswb; ++t) {
+            int gg = t / nswb;
+            int bb = t % nswb;
+            int ranges[AAC_GROUP_LEN][2];
+            int any = 0;
+            int w;
+            for (w = 0; w < AAC_GROUP_LEN; ++w) {
+                int base = (gg * AAC_GROUP_LEN + w) * 128;
+                ranges[w][0] = base + swb[bb];
+                ranges[w][1] = base + swb[bb + 1];
+            }
+            if (raw_sf[t] < 0) {
+                for (w = 0; w < AAC_GROUP_LEN; ++w)
+                    for (k = ranges[w][0]; k < ranges[w][1]; ++k)
+                        quant[k] = 0;
+                continue;
+            }
+            if (prev_sf >= 0) {
+                if (raw_sf[t] > prev_sf + 60)
+                    raw_sf[t] = prev_sf + 60;
+                if (raw_sf[t] < prev_sf - 60)
+                    raw_sf[t] = prev_sf - 60;
+            }
+            {
+                double scale = AAC_QUANT_REF *
+                    pow(2.0, -0.25 * (double)raw_sf[t]);
+                for (w = 0; w < AAC_GROUP_LEN; ++w)
+                    for (k = ranges[w][0]; k < ranges[w][1]; ++k) {
+                        quant[k] =
+                            (int16_t)quantize_value(spec[k], scale);
+                        if (quant[k] != 0) any = 1;
+                    }
+            }
+            if (!any) continue; /* ssf stays -1: pair drops out */
+            plan->ssf[gg][bb] = raw_sf[t];
+            plan->slast[gg] = bb;
+            if (prev_sf < 0) {
+                plan->sf_bits += rin_aac_sf_bits[60]; /* diff 0 */
+            } else {
+                int diff = raw_sf[t] - prev_sf;
+                plan->sf_bits += rin_aac_sf_bits[diff + 60];
+            }
+            prev_sf = raw_sf[t];
+            {
+                size_t cost = 0u;
+                plan->scb[gg][bb] = aac_choose_book_multi(
+                    quant, (const int (*)[2])ranges, AAC_GROUP_LEN,
+                    &cost);
+                plan->spectral_bits += cost;
+            }
+        }
+    }
+}
+
+/* Section-data bits for one run-coded codebook array: 4 bits per
+ * section plus len_bits per length chunk (runs longer than the
+ * escape value are split into escape-sized chunks). Long sections
+ * use 5-bit lengths with escape 31; short sections (one array per
+ * group) use 3-bit lengths with escape 7. */
+static size_t section_bits_for(const int* cbs, int max_sfb,
+                               int len_bits, int esc)
 {
     size_t bits = 0u;
     int b = 0;
     while (b < max_sfb) {
-        int cb = plan->cb[b];
+        int cb = cbs[b];
         int run = 1;
-        while (b + run < max_sfb && plan->cb[b + run] == cb)
+        while (b + run < max_sfb && cbs[b + run] == cb)
             ++run;
-        bits += 4u + 5u * (size_t)(run / 31 + 1);
+        bits += 4u + (size_t)len_bits * (size_t)(run / esc + 1);
         b += run;
     }
     return bits;
+}
+
+static size_t section_bits(const AacChannelPlan* plan, int max_sfb)
+{
+    if (!plan->is_short)
+        return section_bits_for(plan->cb, max_sfb, 5, 31);
+    {
+        size_t bits = 0u;
+        int g;
+        for (g = 0; g < AAC_NUM_GROUPS; ++g)
+            bits += section_bits_for(plan->scb[g], max_sfb, 3, 7);
+        return bits;
+    }
+}
+
+/* The max_sfb a plan needs: at least 1 (an all-zero frame still
+ * signals one band), else one past the last nonzero band (per
+ * group for short frames, taking the largest group). */
+static int plan_max_sfb(const AacChannelPlan* plan)
+{
+    int m = 1;
+    if (!plan->is_short) {
+        if (plan->last_nonzero + 1 > m) m = plan->last_nonzero + 1;
+    } else {
+        int g;
+        for (g = 0; g < AAC_NUM_GROUPS; ++g)
+            if (plan->slast[g] + 1 > m) m = plan->slast[g] + 1;
+    }
+    return m;
 }
 
 static size_t frame_bits(const RinMediaAacEncoderV1* enc,
                          const AacChannelPlan* plans, int max_sfb)
 {
     size_t bits;
+    size_t ics = plans[0].is_short ? 15u : 11u;
     uint32_t ch;
     if (enc->channels == 1u)
-        bits = 3u + 4u + 11u;         /* SCE: id, tag, ics_info */
+        bits = 3u + 4u + ics;         /* SCE: id, tag, ics_info */
     else
-        bits = 3u + 4u + 1u + 11u + 2u; /* CPE: + common, ms mask */
+        bits = 3u + 4u + 1u + ics + 2u; /* CPE: + common, ms mask */
     for (ch = 0u; ch < enc->channels; ++ch)
         bits += 8u + section_bits(&plans[ch], max_sfb) +
                 plans[ch].sf_bits + 3u + plans[ch].spectral_bits;
@@ -518,25 +942,37 @@ static size_t frame_bits(const RinMediaAacEncoderV1* enc,
 
 /* ---- writing ---- */
 
-static void write_section(AacBitWriter* bw, const AacChannelPlan* plan,
-                          int max_sfb)
+static void write_section_for(AacBitWriter* bw, const int* cbs,
+                              int max_sfb, int len_bits, int esc)
 {
     int b = 0;
     while (b < max_sfb) {
-        int cb = plan->cb[b];
+        int cb = cbs[b];
         int run = 1;
         int left;
-        while (b + run < max_sfb && plan->cb[b + run] == cb)
+        while (b + run < max_sfb && cbs[b + run] == cb)
             ++run;
         bw_put(bw, (uint32_t)cb, 4u);
         left = run;
         for (;;) {
-            int incr = left > 31 ? 31 : left;
-            bw_put(bw, (uint32_t)incr, 5u);
+            int incr = left > esc ? esc : left;
+            bw_put(bw, (uint32_t)incr, (unsigned)len_bits);
             left -= incr;
-            if (incr != 31) break;
+            if (incr != esc) break;
         }
         b += run;
+    }
+}
+
+static void write_section(AacBitWriter* bw, const AacChannelPlan* plan,
+                          int max_sfb)
+{
+    if (!plan->is_short) {
+        write_section_for(bw, plan->cb, max_sfb, 5, 31);
+    } else {
+        int g;
+        for (g = 0; g < AAC_NUM_GROUPS; ++g)
+            write_section_for(bw, plan->scb[g], max_sfb, 3, 7);
     }
 }
 
@@ -552,82 +988,143 @@ static void write_escape(AacBitWriter* bw, int magnitude)
     bw_put(bw, (uint32_t)(magnitude - (1 << e)), (unsigned)e);
 }
 
-static void write_ics_info(int max_sfb, AacBitWriter* bw)
+static void write_ics_info(int seq, int max_sfb, AacBitWriter* bw)
 {
-    /* reserved, ONLY_LONG_SEQUENCE, sine window, max_sfb,
-     * predictor_present = 0 */
+    /* reserved, window_sequence, sine window shape */
     bw_put(bw, 0u, 1u);
-    bw_put(bw, 0u, 2u);
+    bw_put(bw, (uint32_t)seq, 2u);
     bw_put(bw, 0u, 1u);
-    bw_put(bw, (uint32_t)max_sfb, 6u);
-    bw_put(bw, 0u, 1u);
+    if (seq == AAC_SEQ_EIGHT_SHORT) {
+        int w;
+        bw_put(bw, (uint32_t)max_sfb, 4u);
+        /* Group lengths for four groups of two windows: for
+         * window w = 1..7, a 1 bit means "same group as w - 1". */
+        for (w = 1; w < 8; ++w)
+            bw_put(bw, (w % AAC_GROUP_LEN) != 0 ? 1u : 0u, 1u);
+    } else {
+        bw_put(bw, (uint32_t)max_sfb, 6u);
+        bw_put(bw, 0u, 1u); /* predictor_present = 0 */
+    }
+}
+
+/* Write the spectral tuples of one coefficient range [start, end)
+ * under codebook cb (sign bits for unsigned books, escapes for
+ * book 11), exactly as aac_tuple_bits counts them. */
+static void write_spectral_range(AacBitWriter* bw, int cb,
+                                 const int16_t* quant, int start,
+                                 int end)
+{
+    const AacBook* book = &aac_books[cb];
+    int k;
+    for (k = start; k < end; k += book->dim) {
+        const int16_t* q = quant + k;
+        uint32_t index = 0u;
+        int j;
+        for (j = 0; j < book->dim; ++j) {
+            int v = q[j];
+            int m = v < 0 ? -v : v;
+            if (cb == 11) {
+                if (m > 16) m = 16;
+                index = index * book->range + (uint32_t)m;
+            } else if (book->is_unsigned) {
+                index = index * book->range + (uint32_t)m;
+            } else {
+                index = index * book->range +
+                        (uint32_t)(v + book->maxval);
+            }
+        }
+        bw_put(bw, book->code[index], book->bits[index]);
+        if (book->is_unsigned) {
+            for (j = 0; j < book->dim; ++j)
+                if (q[j] != 0) bw_put(bw, q[j] < 0 ? 1u : 0u, 1u);
+        }
+        if (cb == 11) {
+            for (j = 0; j < book->dim; ++j) {
+                int m = q[j] < 0 ? -q[j] : q[j];
+                if (m >= 16) write_escape(bw, m);
+            }
+        }
+    }
 }
 
 static void write_channel(const RinMediaAacEncoderV1* enc, uint32_t ch,
-                          const AacChannelPlan* plan, int max_sfb,
-                          int ics_after_gain, AacBitWriter* bw)
+                          const AacChannelPlan* plan, int seq,
+                          int max_sfb, int ics_after_gain,
+                          AacBitWriter* bw)
 {
-    const uint16_t* swb =
-        rin_aac_swb_offset_1024[rin_aac_swb_table_for_index[
-            enc->sampling_index]];
     const int16_t* quant = enc->quant[ch];
-    int b, k;
     int global_gain = 0;
     int prev_sf;
+    int b;
 
-    for (b = 0; b < (int)enc->num_swb; ++b)
-        if (plan->sf[b] >= 0) { global_gain = plan->sf[b]; break; }
+    if (!plan->is_short) {
+        for (b = 0; b < (int)enc->num_swb; ++b)
+            if (plan->sf[b] >= 0) { global_gain = plan->sf[b]; break; }
+    } else {
+        int g;
+        int found = 0;
+        for (g = 0; g < AAC_NUM_GROUPS && !found; ++g)
+            for (b = 0; b < 16; ++b)
+                if (plan->ssf[g][b] >= 0) {
+                    global_gain = plan->ssf[g][b];
+                    found = 1;
+                    break;
+                }
+    }
     bw_put(bw, (uint32_t)global_gain, 8u);
-    if (ics_after_gain) write_ics_info(max_sfb, bw);
+    if (ics_after_gain) write_ics_info(seq, max_sfb, bw);
     write_section(bw, plan, max_sfb);
     prev_sf = global_gain;
-    for (b = 0; b < (int)enc->num_swb; ++b) {
-        if (plan->sf[b] < 0) continue;
-        {
-            int diff = plan->sf[b] - prev_sf;
-            bw_put(bw, rin_aac_sf_code[diff + 60],
-                   rin_aac_sf_bits[diff + 60]);
+    if (!plan->is_short) {
+        for (b = 0; b < (int)enc->num_swb; ++b) {
+            if (plan->sf[b] < 0) continue;
+            {
+                int diff = plan->sf[b] - prev_sf;
+                bw_put(bw, rin_aac_sf_code[diff + 60],
+                       rin_aac_sf_bits[diff + 60]);
+            }
+            prev_sf = plan->sf[b];
         }
-        prev_sf = plan->sf[b];
+    } else {
+        int g;
+        for (g = 0; g < AAC_NUM_GROUPS; ++g)
+            for (b = 0; b < 16; ++b) {
+                if (plan->ssf[g][b] < 0) continue;
+                {
+                    int diff = plan->ssf[g][b] - prev_sf;
+                    bw_put(bw, rin_aac_sf_code[diff + 60],
+                           rin_aac_sf_bits[diff + 60]);
+                }
+                prev_sf = plan->ssf[g][b];
+            }
     }
     bw_put(bw, 0u, 1u); /* pulse_data_present */
     bw_put(bw, 0u, 1u); /* tns_data_present */
     bw_put(bw, 0u, 1u); /* gain_control_data_present */
-    for (b = 0; b < (int)enc->num_swb; ++b) {
-        const AacBook* book;
-        int cb;
-        if (plan->sf[b] < 0) continue;
-        cb = plan->cb[b];
-        book = &aac_books[cb];
-        for (k = swb[b]; k < swb[b + 1]; k += book->dim) {
-            const int16_t* q = quant + k;
-            uint32_t index = 0u;
-            int j;
-            for (j = 0; j < book->dim; ++j) {
-                int v = q[j];
-                int m = v < 0 ? -v : v;
-                if (cb == 11) {
-                    if (m > 16) m = 16;
-                    index = index * book->range + (uint32_t)m;
-                } else if (book->is_unsigned) {
-                    index = index * book->range + (uint32_t)m;
-                } else {
-                    index = index * book->range +
-                            (uint32_t)(v + book->maxval);
-                }
-            }
-            bw_put(bw, book->code[index], book->bits[index]);
-            if (book->is_unsigned) {
-                for (j = 0; j < book->dim; ++j)
-                    if (q[j] != 0) bw_put(bw, q[j] < 0 ? 1u : 0u, 1u);
-            }
-            if (cb == 11) {
-                for (j = 0; j < book->dim; ++j) {
-                    int m = q[j] < 0 ? -q[j] : q[j];
-                    if (m >= 16) write_escape(bw, m);
-                }
-            }
+    if (!plan->is_short) {
+        const uint16_t* swb =
+            rin_aac_swb_offset_1024[rin_aac_swb_table_for_index[
+                enc->sampling_index]];
+        for (b = 0; b < (int)enc->num_swb; ++b) {
+            if (plan->sf[b] < 0) continue;
+            write_spectral_range(bw, plan->cb[b], quant, swb[b],
+                                 swb[b + 1]);
         }
+    } else {
+        const uint16_t* swb =
+            rin_aac_swb_offset_128[rin_aac_swb_table128_for_index[
+                enc->sampling_index]];
+        int g, w;
+        for (g = 0; g < AAC_NUM_GROUPS; ++g)
+            for (b = 0; b < 16; ++b) {
+                if (plan->ssf[g][b] < 0) continue;
+                for (w = 0; w < AAC_GROUP_LEN; ++w) {
+                    int base = (g * AAC_GROUP_LEN + w) * 128;
+                    write_spectral_range(bw, plan->scb[g][b], quant,
+                                         base + swb[b],
+                                         base + swb[b + 1]);
+                }
+            }
     }
 }
 
@@ -635,23 +1132,34 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
                       uint8_t* output, size_t output_capacity,
                       size_t* bytes_written)
 {
-    size_t cos_off, win_off, chan_off;
-    const double* window;
     AacChannelPlan plans[2];
     size_t budget_bits, hard_bits;
     int max_sfb = 1;
     int lo, hi, delta;
+    int seq, is_short, attack;
     uint32_t ch;
     AacBitWriter bw;
 
-    scratch_layout(enc->channels, &cos_off, &win_off, &chan_off);
-    (void)cos_off;
-    (void)chan_off;
-    window = (const double*)(enc->scratch + win_off);
-
+    /* Analysis segments (overlap history + current frame) drive
+     * both the transient detector and the transforms. The window
+     * sequence is chosen per element (shared by both channels of
+     * a pair, as the common-window syntax requires). */
     for (ch = 0u; ch < enc->channels; ++ch)
-        compute_mdct(enc, window, pcm, enc->channels, ch,
-                     enc->spectrum[ch]);
+        build_segment(enc, pcm, enc->channels, ch, seg_ptr(enc, ch));
+    attack = detect_attack(seg_ptr(enc, 0u),
+                           enc->channels == 2u ? seg_ptr(enc, 1u)
+                                               : NULL,
+                           enc->channels);
+    seq = choose_sequence(enc, attack);
+    is_short = (seq == AAC_SEQ_EIGHT_SHORT);
+    for (ch = 0u; ch < enc->channels; ++ch) {
+        if (is_short)
+            compute_mdct_short(enc, seg_ptr(enc, ch),
+                               enc->spectrum[ch]);
+        else
+            compute_mdct_long(enc, seg_ptr(enc, ch), seq,
+                              enc->spectrum[ch]);
+    }
 
     budget_bits = (size_t)enc->bitrate_per_channel * enc->channels *
                   1024u / enc->sample_rate;
@@ -668,9 +1176,12 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
         int msf = 1;
         size_t bits;
         for (ch = 0u; ch < enc->channels; ++ch) {
-            analyse_channel(enc, ch, mid, &plans[ch]);
-            if (plans[ch].last_nonzero + 1 > msf)
-                msf = plans[ch].last_nonzero + 1;
+            if (is_short)
+                analyse_short(enc, ch, mid, &plans[ch]);
+            else
+                analyse_channel(enc, ch, mid, &plans[ch]);
+            if (plan_max_sfb(&plans[ch]) > msf)
+                msf = plan_max_sfb(&plans[ch]);
         }
         bits = frame_bits(enc, plans, msf);
         if (bits <= budget_bits)
@@ -680,9 +1191,12 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
     }
     delta = lo;
     for (ch = 0u; ch < enc->channels; ++ch) {
-        analyse_channel(enc, ch, delta, &plans[ch]);
-        if (plans[ch].last_nonzero + 1 > max_sfb)
-            max_sfb = plans[ch].last_nonzero + 1;
+        if (is_short)
+            analyse_short(enc, ch, delta, &plans[ch]);
+        else
+            analyse_channel(enc, ch, delta, &plans[ch]);
+        if (plan_max_sfb(&plans[ch]) > max_sfb)
+            max_sfb = plan_max_sfb(&plans[ch]);
     }
 
     bw.output = output;
@@ -694,15 +1208,15 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
         bw_put(&bw, 0u, 4u); /* element instance tag */
         /* SCE order: global_gain, then ics_info (inside
          * write_channel via ics_after_gain), then the rest. */
-        write_channel(enc, 0u, &plans[0], max_sfb, 1, &bw);
+        write_channel(enc, 0u, &plans[0], seq, max_sfb, 1, &bw);
     } else {
         bw_put(&bw, 1u, 3u); /* channel_pair_element */
         bw_put(&bw, 0u, 4u);
         bw_put(&bw, 1u, 1u); /* common_window */
-        write_ics_info(max_sfb, &bw);
+        write_ics_info(seq, max_sfb, &bw);
         bw_put(&bw, 0u, 2u); /* ms_mask_present = 0 */
-        write_channel(enc, 0u, &plans[0], max_sfb, 0, &bw);
-        write_channel(enc, 1u, &plans[1], max_sfb, 0, &bw);
+        write_channel(enc, 0u, &plans[0], seq, max_sfb, 0, &bw);
+        write_channel(enc, 1u, &plans[1], seq, max_sfb, 0, &bw);
     }
     bw_put(&bw, 7u, 3u); /* END element */
     while ((bw.bits & 7u) != 0u) bw_put(&bw, 0u, 1u);
@@ -711,13 +1225,15 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
         return RIN_MEDIA_AAC_ENCODE_OUTPUT_TOO_SMALL;
     *bytes_written = bw.bits / 8u;
 
-    /* Commit the overlap history only on success. */
+    /* Commit the overlap history and the window-sequence state
+     * only on success. */
     for (ch = 0u; ch < enc->channels; ++ch) {
         int n;
         for (n = 0; n < 1024; ++n)
             enc->overlap[ch][n] =
                 (double)pcm[(size_t)n * enc->channels + ch] / 32768.0;
     }
+    enc->prev_window_seq = (uint32_t)seq;
     return RIN_MEDIA_AAC_ENCODE_OK;
 }
 

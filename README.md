@@ -214,14 +214,23 @@ PCM, 1024 sample frames per channel per call, at the MPEG-4 sample
 rates with mono or stereo, and emits raw AAC frames
 (`raw_data_block`) or ADTS-framed output, plus the
 AudioSpecificConfig (which `rinmedia_aac.h`'s inspect parses back).
-The documented subset is deliberately constrained: long windows
-only (no short-window switching, so transients smear over the
-window instead of being coded sharply), no TNS/PNS/pulse/gain
-control, no mid/side or intensity stereo (the pair is coded as a
-common-window CPE with independent channels), no
-psychoacoustic model (scalefactor-band peak-based allocation), and
-no bit reservoir (every frame independently fits the configured
-per-channel bitrate). Spectral data uses all eleven spectral
+The documented subset is deliberately constrained: no
+TNS/PNS/pulse/gain control, no mid/side or intensity stereo (the
+pair is coded as a common-window CPE with independent channels),
+no psychoacoustic model (scalefactor-band peak-based allocation),
+and no bit reservoir (every frame independently fits the
+configured per-channel bitrate). Window switching is implemented
+(added 2026-12-06): the full window-sequence machinery with
+128-line short windows grouped in pairs, driven by an energy-surge
+transient detector with a decay condition (documented in the
+header), plus config flags to force long-only or short-cycling
+behaviour for tests. Measured the same day with the same method:
+the click train improves to 12.2 dB SNR (was 9.2 dB) with the
+pre-click error energy roughly halved, while every steady tonal
+signal encodes bit-identically to the long-only revision (the
+detector never fires on steady content); forced-short frames
+decode with zero errors (click train 17.9 dB, sine 42.9 dB).
+Spectral data uses all eleven spectral
 Huffman codebooks (whose tables are the standard's normative
 constants, like the other tables in `rinmedia_aac_tables.h`):
 each scalefactor band picks the legal book with the lowest actual
@@ -242,14 +251,13 @@ the -30 dBFS 23 Hz sawtooth pattern measures 10.6 dB SNR at
 24.9 dB at the 288 kbit/s maximum; at 64 kbit/s per channel the
 frame budget still starves it to about 0 dB), white noise
 10.3 dB at 128 kbit/s (was 1.2 dB), and the click
-train 9.2 dB (was -0.4 dB; the remaining click error is the
-long-window smear, not bit starvation). The tonal signals above
-decode bit-identically to the book-11-only revision. Remaining
-known limits: no psychoacoustic model and no short windows, so
-dense spectra still sit well below a full encoder's figures
-(FFmpeg's own encoder measures 41.2 dB on the sawtooth pattern);
-a hard mid-signal truncation smears over the final frame before
-the cut. ASan/UBSan runs of the standalone
+train 9.2 dB (was -0.4 dB with book 11 only). The tonal signals
+above decode bit-identically to the book-11-only revision.
+Remaining known limits: no psychoacoustic model and no bit
+reservoir, so dense spectra still sit well below a full
+encoder's figures (FFmpeg's own encoder measures 41.2 dB on the
+sawtooth pattern); a hard mid-signal truncation smears over the
+final frame before the cut. ASan/UBSan runs of the standalone
 test suite are clean.
 
 `rinmedia_mp4_mux.h` provides an original, allocation-free MP4
