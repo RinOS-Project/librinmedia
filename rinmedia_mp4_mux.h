@@ -25,11 +25,29 @@ extern "C" {
  * muxer converts the encoder's Annex B access units: parameter sets
  * are extracted into avcC and stripped from the samples.
  *
- * Scope of this slice: one video track, samples in DTS order with
- * PTS == DTS (the paired H.264 encoder emits only IDR I pictures, so
- * every sample is a keyframe), caller-supplied per-sample durations.
- * Audio tracks, B pictures / composition offsets, and fragmented MP4
- * are explicit unsupported boundaries, not silently approximated.
+ * Scope: one video track, samples in DTS order with PTS == DTS (the
+ * paired H.264 encoder emits only IDR I pictures, so every sample is
+ * a keyframe), caller-supplied per-sample durations. B pictures /
+ * composition offsets and fragmented MP4 are explicit unsupported
+ * boundaries, not silently approximated.
+ *
+ * Audio (added in the A/V slice): the muxer may additionally carry
+ * ONE audio track of interleaved signed 16-bit little-endian PCM,
+ * stored as a QuickTime 'sowt' sample entry (version-0 audio sample
+ * entry, channel count + 16.16 sample rate). 'sowt' was chosen
+ * because it is the PCM-in-MP4 form the reference tools accept and
+ * decode losslessly today: ffprobe reports it as pcm_s16le with the
+ * exact rate/channels, ffmpeg decodes it bit-exactly, and this
+ * library's own reader reports the track (kind, 'sowt' codec, rate,
+ * channels, packet index). The audio track timescale is the sample
+ * rate, so one duration tick is one sample frame per channel, and
+ * rin_media_mp4_mux_add_audio_sample() refuses a payload whose frame
+ * count disagrees with the caller's duration instead of approximating
+ * timing. AAC in MP4 is NOT supported here: librinmedia has no AAC
+ * encoder yet (rinmedia_aac is inspect-only), so AAC sample entries
+ * become possible only with that future work. The mdat layout is one
+ * chunk per track (video chunk first, then the audio chunk); A/V sync
+ * is carried by the per-track timestamps, both starting at zero.
  *
  * The muxer is allocation-free and failure-atomic, in the same style
  * as the rest of this library: the sample table and parameter sets
@@ -39,6 +57,7 @@ extern "C" {
  * size is known. On any error the output parameters are cleared and
  * the muxer state is unchanged, so the caller may retry. */
 #define RIN_MEDIA_MP4_MUX_MAX_SAMPLES 256u
+#define RIN_MEDIA_MP4_MUX_MAX_AUDIO_SAMPLES 256u
 #define RIN_MEDIA_MP4_MUX_MAX_SPS_BYTES 512u
 #define RIN_MEDIA_MP4_MUX_MAX_PPS_BYTES 256u
 
@@ -85,17 +104,46 @@ typedef struct RinMediaMp4MuxV1 {
     uint8_t* sps;               /* into scratch */
     uint8_t* pps;               /* into scratch */
     uint32_t reserved0[4];
+    /* Audio track state (appended; has_audio == 0 for a video-only
+     * muxer created by rin_media_mp4_mux_init). */
+    uint32_t has_audio;
+    uint32_t audio_sample_rate;
+    uint32_t audio_channels;
+    uint32_t audio_sample_count;
+    uint64_t audio_total_duration_ticks; /* in audio_sample_rate ticks */
+    uint64_t audio_total_sample_bytes;
+    uint32_t* audio_sample_sizes;     /* into scratch */
+    uint32_t* audio_sample_durations; /* into scratch */
+    uint32_t reserved1[4];
 } RinMediaMp4MuxV1;
 
+typedef struct RinMediaMp4MuxAudioConfigV1 {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t sample_rate; /* Hz, > 0; also the audio track timescale */
+    uint32_t channels;    /* 1..8, interleaved S16LE PCM */
+    uint32_t reserved0[2];
+} RinMediaMp4MuxAudioConfigV1;
+
 int rin_media_mp4_mux_config_valid(const RinMediaMp4MuxConfigV1* config);
+int rin_media_mp4_mux_audio_config_valid(
+    const RinMediaMp4MuxAudioConfigV1* config);
 
 /* Bytes of caller-owned scratch the muxer needs for this config, or 0
- * when the config is invalid. */
+ * when the config is invalid. The scratch covers both the video and
+ * the (optional) audio sample tables. */
 size_t rin_media_mp4_mux_scratch_size(const RinMediaMp4MuxConfigV1* config);
 
 int rin_media_mp4_mux_init(RinMediaMp4MuxV1* mux,
                            const RinMediaMp4MuxConfigV1* config,
                            uint8_t* scratch, size_t scratch_bytes);
+
+/* Like rin_media_mp4_mux_init, but the finished file also carries
+ * one PCM audio track described by `audio`. */
+int rin_media_mp4_mux_init_audio(RinMediaMp4MuxV1* mux,
+                                 const RinMediaMp4MuxConfigV1* config,
+                                 const RinMediaMp4MuxAudioConfigV1* audio,
+                                 uint8_t* scratch, size_t scratch_bytes);
 
 /* Convert one Annex B H.264 access unit to an AVCC sample (4-byte
  * length-prefixed NAL units, SPS/PPS/AUD removed) in the caller's
@@ -113,17 +161,49 @@ int rin_media_mp4_mux_add_access_unit(RinMediaMp4MuxV1* mux,
                                       uint8_t* sample, size_t sample_capacity,
                                       size_t* sample_size);
 
+/* Record one audio sample: `pcm` is interleaved S16LE PCM of
+ * duration_ticks sample frames per channel, so size must equal
+ * duration_ticks * channels * 2 exactly (a mismatch is INVALID, the
+ * muxer never pads or trims timing silently). 'sowt' stores the PCM
+ * bytes unchanged, so the converted sample written to *sample is a
+ * byte copy; the caller appends it to its own AUDIO blob (kept
+ * separate from the video blob) in call order. OUTPUT_TOO_SMALL and
+ * failure atomicity behave as in rin_media_mp4_mux_add_access_unit.
+ * Returns UNSUPPORTED on a muxer created without audio. */
+int rin_media_mp4_mux_add_audio_sample(RinMediaMp4MuxV1* mux,
+                                       const uint8_t* pcm, size_t size,
+                                       uint32_t duration_ticks,
+                                       uint8_t* sample,
+                                       size_t sample_capacity,
+                                       size_t* sample_size);
+
 /* Exact byte size of the finished file for the samples recorded so
  * far, or 0 when the muxer is not ready / has no samples. */
 size_t rin_media_mp4_mux_file_size(const RinMediaMp4MuxV1* mux);
 
 /* Assemble ftyp + mdat + moov. samples_blob must be exactly the
  * concatenation of the converted samples in add order (its size must
- * equal the recorded total). *bytes_written is failure-atomic. */
+ * equal the recorded total). *bytes_written is failure-atomic. Only
+ * valid for a video-only muxer; use rin_media_mp4_mux_finish_av when
+ * an audio track was configured. */
 int rin_media_mp4_mux_finish(RinMediaMp4MuxV1* mux,
                              const uint8_t* samples_blob,
                              size_t samples_blob_size, uint8_t* output,
                              size_t output_capacity, size_t* bytes_written);
+
+/* Assemble ftyp + mdat + moov for a muxer with an audio track.
+ * video_blob / audio_blob are the concatenations of the converted
+ * samples of each track in add order; both sizes must equal the
+ * recorded totals exactly. A muxer configured with audio requires at
+ * least one audio sample at finish. *bytes_written is
+ * failure-atomic. */
+int rin_media_mp4_mux_finish_av(RinMediaMp4MuxV1* mux,
+                                const uint8_t* video_blob,
+                                size_t video_blob_size,
+                                const uint8_t* audio_blob,
+                                size_t audio_blob_size, uint8_t* output,
+                                size_t output_capacity,
+                                size_t* bytes_written);
 
 #ifdef __cplusplus
 }

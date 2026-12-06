@@ -232,11 +232,37 @@ static int mp4_handler_kind(const uint8_t* data, size_t length,
     return 1;
 }
 
+/* Audio sample entry types whose version-0 layout carries a channel
+ * count at entry+24 and a 16.16 fixed-point sample rate at entry+32. */
+static int mp4_audio_entry_type(uint32_t type)
+{
+    switch (type) {
+    case UINT32_C(0x736f7774): /* sowt */
+    case UINT32_C(0x74776f73): /* twos */
+    case UINT32_C(0x696e3234): /* in24 */
+    case UINT32_C(0x696e3332): /* in32 */
+    case UINT32_C(0x666c3332): /* fl32 */
+    case UINT32_C(0x666c3634): /* fl64 */
+    case UINT32_C(0x6c70636d): /* lpcm */
+    case UINT32_C(0x6970636d): /* ipcm */
+    case UINT32_C(0x6d703461): /* mp4a */
+    case UINT32_C(0x72617720): /* raw  */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static int mp4_sample_entry(const uint8_t* data, size_t length,
-                            uint32_t* codec_id, char* codec_name)
+                            uint32_t* codec_id, char* codec_name,
+                            uint32_t* sample_rate, uint32_t* channel_count)
 {
     uint32_t entry_size;
-    if (!data || !codec_id || !codec_name || length < 8u) return 0;
+    if (!data || !codec_id || !codec_name || !sample_rate ||
+        !channel_count || length < 8u)
+        return 0;
+    *sample_rate = 0u;
+    *channel_count = 0u;
     entry_size = read_be32(data);
     if (entry_size < 8u || entry_size > length ||
         !bounded_text(data + 4u, 4u, RIN_MEDIA_DEMUX_CODEC_NAME_MAX))
@@ -244,6 +270,10 @@ static int mp4_sample_entry(const uint8_t* data, size_t length,
     *codec_id = fourcc_value(data + 4u);
     memcpy(codec_name, data + 4u, 4u);
     codec_name[4] = '\0';
+    if (mp4_audio_entry_type(*codec_id) && entry_size >= 36u) {
+        *channel_count = ((uint32_t)data[24] << 8u) | data[25];
+        *sample_rate = read_be32(data + 32u) >> 16u;
+    }
     return 1;
 }
 
@@ -305,7 +335,9 @@ static int mp4_find_track_fields(const uint8_t* data, size_t begin, size_t end,
             *seen_fields |= UINT32_C(0x08);
             if (length < 16u || read_be32(payload + 4u) != 1u ||
                 !mp4_sample_entry(payload + 8u, length - 8u,
-                                  &track->codec_id, track->codec_name))
+                                  &track->codec_id, track->codec_name,
+                                  &track->sample_rate,
+                                  &track->channel_count))
                 return 0;
         } else if (mp4_box_is_container(box.type) &&
                    !mp4_find_track_fields(data, box.payload, box.end, track,

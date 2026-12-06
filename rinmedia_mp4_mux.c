@@ -1,12 +1,14 @@
 /* SPDX-License-Identifier: MIT */
-/* Original ISO-BMFF (MP4) muxer for one H.264 video track.
+/* Original ISO-BMFF (MP4) muxer for one H.264 video track plus an
+ * optional S16LE PCM ('sowt') audio track.
  *
  * Written from the ISO-BMFF box structure that this library's own
- * reader (rinmedia_demux.c) parses: ftyp, a single mdat chunk holding
- * every AVCC sample back to back, and a moov whose sample tables
- * (stts/stss/stsc/stsz/stco) describe that chunk. No third-party muxer
- * code is used. See rinmedia_mp4_mux.h for the container-choice
- * rationale and the supported subset. */
+ * reader (rinmedia_demux.c) parses: ftyp, one mdat holding one chunk
+ * per track (video AVCC samples first, then the audio chunk), and a
+ * moov whose per-track sample tables (stts/stss/stsc/stsz/stco)
+ * describe those chunks. No third-party muxer code is used. See
+ * rinmedia_mp4_mux.h for the container-choice rationale and the
+ * supported subset. */
 #include "rinmedia_mp4_mux.h"
 
 #include <string.h>
@@ -15,13 +17,18 @@
     ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | \
      (uint32_t)(d))
 
-/* Scratch layout: sample sizes, durations, keyframe flags, SPS, PPS. */
+/* Scratch layout: video sample sizes, durations, keyframe flags,
+ * SPS, PPS, then the audio sample sizes and durations. */
 #define MUX_OFF_SIZES 0u
 #define MUX_OFF_DURATIONS (RIN_MEDIA_MP4_MUX_MAX_SAMPLES * 4u)
 #define MUX_OFF_KEYFRAMES (MUX_OFF_DURATIONS + RIN_MEDIA_MP4_MUX_MAX_SAMPLES * 4u)
 #define MUX_OFF_SPS (MUX_OFF_KEYFRAMES + RIN_MEDIA_MP4_MUX_MAX_SAMPLES)
 #define MUX_OFF_PPS (MUX_OFF_SPS + RIN_MEDIA_MP4_MUX_MAX_SPS_BYTES)
-#define MUX_SCRATCH_BYTES (MUX_OFF_PPS + RIN_MEDIA_MP4_MUX_MAX_PPS_BYTES)
+#define MUX_OFF_AUDIO_SIZES (MUX_OFF_PPS + RIN_MEDIA_MP4_MUX_MAX_PPS_BYTES)
+#define MUX_OFF_AUDIO_DURATIONS \
+    (MUX_OFF_AUDIO_SIZES + RIN_MEDIA_MP4_MUX_MAX_AUDIO_SAMPLES * 4u)
+#define MUX_SCRATCH_BYTES \
+    (MUX_OFF_AUDIO_DURATIONS + RIN_MEDIA_MP4_MUX_MAX_AUDIO_SAMPLES * 4u)
 
 int rin_media_mp4_mux_config_valid(const RinMediaMp4MuxConfigV1* config)
 {
@@ -41,12 +48,27 @@ size_t rin_media_mp4_mux_scratch_size(const RinMediaMp4MuxConfigV1* config)
     return MUX_SCRATCH_BYTES;
 }
 
-int rin_media_mp4_mux_init(RinMediaMp4MuxV1* mux,
-                           const RinMediaMp4MuxConfigV1* config,
-                           uint8_t* scratch, size_t scratch_bytes)
+int rin_media_mp4_mux_audio_config_valid(
+    const RinMediaMp4MuxAudioConfigV1* config)
+{
+    if (!config || config->struct_size < sizeof(*config) ||
+        config->abi_version != RIN_MEDIA_MP4_MUX_ABI_V1)
+        return 0;
+    if (config->sample_rate == 0u || config->channels == 0u ||
+        config->channels > 8u)
+        return 0;
+    return 1;
+}
+
+static int mux_init_impl(RinMediaMp4MuxV1* mux,
+                         const RinMediaMp4MuxConfigV1* config,
+                         const RinMediaMp4MuxAudioConfigV1* audio,
+                         uint8_t* scratch, size_t scratch_bytes)
 {
     if (!mux || !rin_media_mp4_mux_config_valid(config) || !scratch ||
         scratch_bytes < MUX_SCRATCH_BYTES)
+        return RIN_MEDIA_MP4_MUX_INVALID;
+    if (audio && !rin_media_mp4_mux_audio_config_valid(audio))
         return RIN_MEDIA_MP4_MUX_INVALID;
     memset(mux, 0, sizeof(*mux));
     mux->struct_size = (uint32_t)sizeof(*mux);
@@ -61,7 +83,70 @@ int rin_media_mp4_mux_init(RinMediaMp4MuxV1* mux,
     mux->sample_keyframes = scratch + MUX_OFF_KEYFRAMES;
     mux->sps = scratch + MUX_OFF_SPS;
     mux->pps = scratch + MUX_OFF_PPS;
+    mux->audio_sample_sizes =
+        (uint32_t*)(void*)(scratch + MUX_OFF_AUDIO_SIZES);
+    mux->audio_sample_durations =
+        (uint32_t*)(void*)(scratch + MUX_OFF_AUDIO_DURATIONS);
+    if (audio) {
+        mux->has_audio = 1u;
+        mux->audio_sample_rate = audio->sample_rate;
+        mux->audio_channels = audio->channels;
+    }
     mux->ready = 1u;
+    return RIN_MEDIA_MP4_MUX_OK;
+}
+
+int rin_media_mp4_mux_init(RinMediaMp4MuxV1* mux,
+                           const RinMediaMp4MuxConfigV1* config,
+                           uint8_t* scratch, size_t scratch_bytes)
+{
+    return mux_init_impl(mux, config, NULL, scratch, scratch_bytes);
+}
+
+int rin_media_mp4_mux_init_audio(RinMediaMp4MuxV1* mux,
+                                 const RinMediaMp4MuxConfigV1* config,
+                                 const RinMediaMp4MuxAudioConfigV1* audio,
+                                 uint8_t* scratch, size_t scratch_bytes)
+{
+    if (!audio) return RIN_MEDIA_MP4_MUX_INVALID;
+    return mux_init_impl(mux, config, audio, scratch, scratch_bytes);
+}
+
+int rin_media_mp4_mux_add_audio_sample(RinMediaMp4MuxV1* mux,
+                                       const uint8_t* pcm, size_t size,
+                                       uint32_t duration_ticks,
+                                       uint8_t* sample,
+                                       size_t sample_capacity,
+                                       size_t* sample_size)
+{
+    uint64_t frame_bytes;
+    if (!sample_size) return RIN_MEDIA_MP4_MUX_INVALID;
+    *sample_size = 0u;
+    if (!mux || !mux->ready || mux->finished)
+        return RIN_MEDIA_MP4_MUX_INVALID;
+    if (!mux->has_audio) return RIN_MEDIA_MP4_MUX_UNSUPPORTED;
+    if (!pcm || size == 0u || duration_ticks == 0u)
+        return RIN_MEDIA_MP4_MUX_INVALID;
+    if (mux->audio_sample_count >= RIN_MEDIA_MP4_MUX_MAX_AUDIO_SAMPLES)
+        return RIN_MEDIA_MP4_MUX_LIMIT;
+    /* One duration tick is one sample frame per channel; the payload
+     * must carry exactly that many frames. No silent pad/trim. */
+    frame_bytes = (uint64_t)mux->audio_channels * 2u;
+    if (size % frame_bytes != 0u ||
+        (uint64_t)duration_ticks != size / frame_bytes)
+        return RIN_MEDIA_MP4_MUX_INVALID;
+    if (size > (size_t)UINT32_MAX) return RIN_MEDIA_MP4_MUX_INVALID;
+    if (!sample || sample_capacity < size) {
+        *sample_size = size;
+        return RIN_MEDIA_MP4_MUX_OUTPUT_TOO_SMALL;
+    }
+    memcpy(sample, pcm, size);
+    mux->audio_sample_sizes[mux->audio_sample_count] = (uint32_t)size;
+    mux->audio_sample_durations[mux->audio_sample_count] = duration_ticks;
+    mux->audio_sample_count += 1u;
+    mux->audio_total_duration_ticks += duration_ticks;
+    mux->audio_total_sample_bytes += size;
+    *sample_size = size;
     return RIN_MEDIA_MP4_MUX_OK;
 }
 
@@ -342,12 +427,12 @@ static void bw_matrix(BoxWriter* w)
     bw_u32(w, 0x40000000u);
 }
 
-static uint32_t mux_stts_runs(const RinMediaMp4MuxV1* mux)
+static uint32_t mux_stts_runs(const uint32_t* durations, uint32_t count)
 {
     uint32_t runs = 0u;
     uint32_t i;
-    for (i = 0u; i < mux->sample_count; ++i) {
-        if (i == 0u || mux->sample_durations[i] != mux->sample_durations[i - 1u])
+    for (i = 0u; i < count; ++i) {
+        if (i == 0u || durations[i] != durations[i - 1u])
             ++runs;
     }
     return runs;
@@ -358,29 +443,77 @@ static size_t mux_avcc_size(const RinMediaMp4MuxV1* mux)
     return 11u + mux->sps_size + mux->pps_size;
 }
 
+/* Byte size of one trak for a track with the given stsd entry size,
+ * stts run count, keyframe count (stss; 0 for audio) and sample
+ * count. media_header_size is 20 for vmhd (video) and 16 for smhd
+ * (audio). */
+static size_t mux_trak_size(size_t entry_size, uint32_t runs,
+                            uint32_t keyframes, uint32_t sample_count,
+                            size_t media_header_size)
+{
+    size_t stsd = 8u + 8u + entry_size;
+    size_t stts = 8u + 8u + (size_t)runs * 8u;
+    size_t stss = keyframes != 0u ? 8u + 8u + (size_t)keyframes * 4u : 0u;
+    size_t stbl = 8u + stsd + stts + stss + 28u +
+                  (8u + 12u + (size_t)sample_count * 4u) + 20u;
+    size_t minf = 8u + media_header_size + 36u + stbl;
+    size_t mdia = 8u + 32u + 45u + minf;
+    return 8u + 92u + mdia;
+}
+
 static size_t mux_moov_size(const RinMediaMp4MuxV1* mux)
 {
-    /* stsd: header + version/entry-count + avc1 entry (86) + avcC box
-     * + colr box (18). */
-    size_t stsd = 8u + 8u + 86u + (8u + mux_avcc_size(mux)) + 18u;
-    size_t stts = 8u + 8u + (size_t)mux_stts_runs(mux) * 8u;
-    size_t stss = mux->keyframe_count != 0u
-                      ? 8u + 8u + (size_t)mux->keyframe_count * 4u
-                      : 0u;
-    size_t stbl = 8u + stsd + stts + stss + 28u +
-                  (8u + 12u + (size_t)mux->sample_count * 4u) + 20u;
-    size_t minf = 8u + 20u + 36u + stbl;
-    size_t mdia = 8u + 32u + 45u + minf;
-    size_t trak = 8u + 92u + mdia;
-    return 8u + 108u + trak;
+    /* Video stsd entry: avc1 entry (86) + avcC box + colr box (18). */
+    size_t video_entry = 86u + (8u + mux_avcc_size(mux)) + 18u;
+    size_t total = 8u + 108u +
+                   mux_trak_size(video_entry,
+                                 mux_stts_runs(mux->sample_durations,
+                                               mux->sample_count),
+                                 mux->keyframe_count, mux->sample_count,
+                                 20u);
+    if (mux->has_audio) {
+        /* Audio stsd entry: 'sowt' AudioSampleEntry, 36 bytes. */
+        total += mux_trak_size(36u,
+                               mux_stts_runs(mux->audio_sample_durations,
+                                             mux->audio_sample_count),
+                               0u, mux->audio_sample_count, 16u);
+    }
+    return total;
+}
+
+/* Track duration in movie-timescale ticks (the movie timescale is
+ * the video track's timescale), clamped to u32. */
+static uint32_t mux_rescale_u32(uint64_t ticks, uint32_t from_rate,
+                                uint32_t to_rate)
+{
+    uint64_t scaled;
+    if (from_rate == 0u || to_rate == 0u) return 0u;
+    if (ticks > (UINT64_MAX - from_rate / 2u) / to_rate)
+        return UINT32_MAX;
+    scaled = (ticks * to_rate + from_rate / 2u) / from_rate;
+    return scaled > UINT32_MAX ? UINT32_MAX : (uint32_t)scaled;
+}
+
+static uint32_t mux_movie_duration(const RinMediaMp4MuxV1* mux)
+{
+    uint64_t duration = mux->total_duration_ticks;
+    if (mux->has_audio) {
+        uint32_t audio = mux_rescale_u32(mux->audio_total_duration_ticks,
+                                         mux->audio_sample_rate,
+                                         mux->time_scale);
+        if (audio > duration) duration = audio;
+    }
+    return duration > UINT32_MAX ? UINT32_MAX : (uint32_t)duration;
 }
 
 size_t rin_media_mp4_mux_file_size(const RinMediaMp4MuxV1* mux)
 {
     if (!mux || !mux->ready || mux->sample_count == 0u ||
-        mux->total_sample_bytes > (uint64_t)UINT32_MAX)
+        mux->total_sample_bytes > (uint64_t)UINT32_MAX ||
+        mux->audio_total_sample_bytes > (uint64_t)UINT32_MAX)
         return 0u;
-    return 32u + 8u + (size_t)mux->total_sample_bytes + mux_moov_size(mux);
+    return 32u + 8u + (size_t)mux->total_sample_bytes +
+           (size_t)mux->audio_total_sample_bytes + mux_moov_size(mux);
 }
 
 static void mux_write_avcc(BoxWriter* w, const RinMediaMp4MuxV1* mux)
@@ -401,8 +534,14 @@ static void mux_write_avcc(BoxWriter* w, const RinMediaMp4MuxV1* mux)
 }
 
 static void mux_write_stbl(BoxWriter* w, const RinMediaMp4MuxV1* mux,
-                           uint32_t chunk_offset)
+                           int is_audio, uint32_t chunk_offset)
 {
+    const uint32_t count =
+        is_audio ? mux->audio_sample_count : mux->sample_count;
+    const uint32_t* sizes =
+        is_audio ? mux->audio_sample_sizes : mux->sample_sizes;
+    const uint32_t* durations =
+        is_audio ? mux->audio_sample_durations : mux->sample_durations;
     size_t stbl = bw_begin_box(w, "stbl");
     size_t box;
     uint32_t i;
@@ -410,7 +549,7 @@ static void mux_write_stbl(BoxWriter* w, const RinMediaMp4MuxV1* mux,
     box = bw_begin_box(w, "stsd");
     bw_full_header(w, 0u, 0u);
     bw_u32(w, 1u); /* entry_count */
-    {
+    if (!is_audio) {
         size_t entry = bw_begin_box(w, "avc1");
         bw_zeros(w, 6u);      /* reserved */
         bw_u16(w, 1u);        /* data_reference_index */
@@ -439,24 +578,38 @@ static void mux_write_stbl(BoxWriter* w, const RinMediaMp4MuxV1* mux,
             bw_end_box(w, colr);
         }
         bw_end_box(w, entry);
+    } else {
+        /* 'sowt' AudioSampleEntry (version 0): the PCM bytes are
+         * stored little-endian exactly as the caller supplied them. */
+        size_t entry = bw_begin_box(w, "sowt");
+        bw_zeros(w, 6u);      /* reserved */
+        bw_u16(w, 1u);        /* data_reference_index */
+        bw_u16(w, 0u);        /* version */
+        bw_u16(w, 0u);        /* revision_level */
+        bw_u32(w, 0u);        /* vendor */
+        bw_u16(w, (uint16_t)mux->audio_channels);
+        bw_u16(w, 16u);       /* sample_size: 16 bits */
+        bw_u16(w, 0u);        /* compression_ID */
+        bw_u16(w, 0u);        /* packet_size */
+        bw_u32(w, mux->audio_sample_rate << 16); /* 16.16 fixed point */
+        bw_end_box(w, entry);
     }
     bw_end_box(w, box);
 
     box = bw_begin_box(w, "stts");
     bw_full_header(w, 0u, 0u);
-    bw_u32(w, mux_stts_runs(mux));
-    for (i = 0u; i < mux->sample_count;) {
+    bw_u32(w, mux_stts_runs(durations, count));
+    for (i = 0u; i < count;) {
         uint32_t run = 1u;
-        while (i + run < mux->sample_count &&
-               mux->sample_durations[i + run] == mux->sample_durations[i])
+        while (i + run < count && durations[i + run] == durations[i])
             ++run;
         bw_u32(w, run);
-        bw_u32(w, mux->sample_durations[i]);
+        bw_u32(w, durations[i]);
         i += run;
     }
     bw_end_box(w, box);
 
-    if (mux->keyframe_count != 0u) {
+    if (!is_audio && mux->keyframe_count != 0u) {
         box = bw_begin_box(w, "stss");
         bw_full_header(w, 0u, 0u);
         bw_u32(w, mux->keyframe_count);
@@ -467,17 +620,17 @@ static void mux_write_stbl(BoxWriter* w, const RinMediaMp4MuxV1* mux,
 
     box = bw_begin_box(w, "stsc");
     bw_full_header(w, 0u, 0u);
-    bw_u32(w, 1u);               /* entry_count */
-    bw_u32(w, 1u);               /* first_chunk */
-    bw_u32(w, mux->sample_count); /* samples_per_chunk: the single chunk */
-    bw_u32(w, 1u);               /* sample_description_index */
+    bw_u32(w, 1u);        /* entry_count */
+    bw_u32(w, 1u);        /* first_chunk */
+    bw_u32(w, count);     /* samples_per_chunk: the single chunk */
+    bw_u32(w, 1u);        /* sample_description_index */
     bw_end_box(w, box);
 
     box = bw_begin_box(w, "stsz");
     bw_full_header(w, 0u, 0u);
     bw_u32(w, 0u); /* sample_size: per-sample table follows */
-    bw_u32(w, mux->sample_count);
-    for (i = 0u; i < mux->sample_count; ++i) bw_u32(w, mux->sample_sizes[i]);
+    bw_u32(w, count);
+    for (i = 0u; i < count; ++i) bw_u32(w, sizes[i]);
     bw_end_box(w, box);
 
     box = bw_begin_box(w, "stco");
@@ -489,14 +642,110 @@ static void mux_write_stbl(BoxWriter* w, const RinMediaMp4MuxV1* mux,
     bw_end_box(w, stbl);
 }
 
+static void mux_write_trak(BoxWriter* w, const RinMediaMp4MuxV1* mux,
+                           int is_audio, uint32_t chunk_offset)
+{
+    const uint32_t track_timescale =
+        is_audio ? mux->audio_sample_rate : mux->time_scale;
+    const uint64_t track_ticks = is_audio
+                                     ? mux->audio_total_duration_ticks
+                                     : mux->total_duration_ticks;
+    const uint32_t media_duration = track_ticks > UINT32_MAX
+                                        ? UINT32_MAX
+                                        : (uint32_t)track_ticks;
+    /* tkhd durations are expressed in the movie timescale. */
+    const uint32_t header_duration =
+        is_audio ? mux_rescale_u32(track_ticks, mux->audio_sample_rate,
+                                   mux->time_scale)
+                 : media_duration;
+    size_t trak = bw_begin_box(w, "trak");
+    size_t box;
+
+    box = bw_begin_box(w, "tkhd");
+    bw_full_header(w, 0u, 0x000007u); /* enabled | in_movie | in_preview */
+    bw_u32(w, 0u);
+    bw_u32(w, 0u);
+    bw_u32(w, is_audio ? 2u : 1u); /* track_ID */
+    bw_u32(w, 0u);                 /* reserved */
+    bw_u32(w, header_duration);
+    bw_zeros(w, 8u);
+    bw_u16(w, 0u); /* layer */
+    bw_u16(w, 0u); /* alternate_group */
+    bw_u16(w, is_audio ? 0x0100u : 0u); /* volume: 1.0 for audio */
+    bw_u16(w, 0u);
+    bw_matrix(w);
+    bw_u32(w, is_audio ? 0u : mux->width << 16);
+    bw_u32(w, is_audio ? 0u : mux->height << 16);
+    bw_end_box(w, box);
+
+    {
+        size_t mdia = bw_begin_box(w, "mdia");
+        box = bw_begin_box(w, "mdhd");
+        bw_full_header(w, 0u, 0u);
+        bw_u32(w, 0u);
+        bw_u32(w, 0u);
+        bw_u32(w, track_timescale);
+        bw_u32(w, media_duration);
+        bw_u16(w, 0x55c4u); /* language: und */
+        bw_u16(w, 0u);
+        bw_end_box(w, box);
+
+        box = bw_begin_box(w, "hdlr");
+        bw_full_header(w, 0u, 0u);
+        bw_u32(w, 0u); /* pre_defined */
+        bw_tag(w, is_audio ? "soun" : "vide");
+        bw_zeros(w, 12u);
+        bw_bytes(w, is_audio ? "SoundHandler" : "VideoHandler",
+                 13u); /* includes the NUL */
+        bw_end_box(w, box);
+
+        {
+            size_t minf = bw_begin_box(w, "minf");
+            if (!is_audio) {
+                box = bw_begin_box(w, "vmhd");
+                bw_full_header(w, 0u, 1u);
+                bw_u16(w, 0u); /* graphicsmode: copy */
+                bw_u16(w, 0u);
+                bw_u16(w, 0u);
+                bw_u16(w, 0u); /* opcolor[3] */
+                bw_end_box(w, box);
+            } else {
+                box = bw_begin_box(w, "smhd");
+                bw_full_header(w, 0u, 0u);
+                bw_u16(w, 0u); /* balance: centre */
+                bw_u16(w, 0u); /* reserved */
+                bw_end_box(w, box);
+            }
+
+            box = bw_begin_box(w, "dinf");
+            {
+                size_t dref = bw_begin_box(w, "dref");
+                bw_full_header(w, 0u, 0u);
+                bw_u32(w, 1u);
+                {
+                    size_t url = bw_begin_box(w, "url ");
+                    bw_full_header(w, 0u, 1u); /* self-contained */
+                    bw_end_box(w, url);
+                }
+                bw_end_box(w, dref);
+            }
+            bw_end_box(w, box);
+
+            mux_write_stbl(w, mux, is_audio, chunk_offset);
+            bw_end_box(w, minf);
+        }
+        bw_end_box(w, mdia);
+    }
+    bw_end_box(w, trak);
+}
+
 static void mux_write_moov(BoxWriter* w, const RinMediaMp4MuxV1* mux,
-                           uint32_t chunk_offset)
+                           uint32_t video_chunk_offset,
+                           uint32_t audio_chunk_offset)
 {
     size_t moov = bw_begin_box(w, "moov");
     size_t box;
-    uint32_t duration = mux->total_duration_ticks > UINT32_MAX
-                            ? UINT32_MAX
-                            : (uint32_t)mux->total_duration_ticks;
+    uint32_t duration = mux_movie_duration(mux);
 
     box = bw_begin_box(w, "mvhd");
     bw_full_header(w, 0u, 0u);
@@ -509,97 +758,38 @@ static void mux_write_moov(BoxWriter* w, const RinMediaMp4MuxV1* mux,
     bw_u16(w, 0u);
     bw_zeros(w, 8u);
     bw_matrix(w);
-    bw_zeros(w, 24u);       /* pre_defined[6] */
-    bw_u32(w, 2u);          /* next_track_ID */
+    bw_zeros(w, 24u);                    /* pre_defined[6] */
+    bw_u32(w, mux->has_audio ? 3u : 2u); /* next_track_ID */
     bw_end_box(w, box);
 
-    {
-        size_t trak = bw_begin_box(w, "trak");
-        box = bw_begin_box(w, "tkhd");
-        bw_full_header(w, 0u, 0x000007u); /* enabled | in_movie | in_preview */
-        bw_u32(w, 0u);
-        bw_u32(w, 0u);
-        bw_u32(w, 1u); /* track_ID */
-        bw_u32(w, 0u); /* reserved */
-        bw_u32(w, duration);
-        bw_zeros(w, 8u);
-        bw_u16(w, 0u); /* layer */
-        bw_u16(w, 0u); /* alternate_group */
-        bw_u16(w, 0u); /* volume: video track */
-        bw_u16(w, 0u);
-        bw_matrix(w);
-        bw_u32(w, mux->width << 16);
-        bw_u32(w, mux->height << 16);
-        bw_end_box(w, box);
-
-        {
-            size_t mdia = bw_begin_box(w, "mdia");
-            box = bw_begin_box(w, "mdhd");
-            bw_full_header(w, 0u, 0u);
-            bw_u32(w, 0u);
-            bw_u32(w, 0u);
-            bw_u32(w, mux->time_scale);
-            bw_u32(w, duration);
-            bw_u16(w, 0x55c4u); /* language: und */
-            bw_u16(w, 0u);
-            bw_end_box(w, box);
-
-            box = bw_begin_box(w, "hdlr");
-            bw_full_header(w, 0u, 0u);
-            bw_u32(w, 0u); /* pre_defined */
-            bw_tag(w, "vide");
-            bw_zeros(w, 12u);
-            bw_bytes(w, "VideoHandler", 13u); /* includes the NUL */
-            bw_end_box(w, box);
-
-            {
-                size_t minf = bw_begin_box(w, "minf");
-                box = bw_begin_box(w, "vmhd");
-                bw_full_header(w, 0u, 1u);
-                bw_u16(w, 0u); /* graphicsmode: copy */
-                bw_u16(w, 0u);
-                bw_u16(w, 0u);
-                bw_u16(w, 0u); /* opcolor[3] */
-                bw_end_box(w, box);
-
-                box = bw_begin_box(w, "dinf");
-                {
-                    size_t dref = bw_begin_box(w, "dref");
-                    bw_full_header(w, 0u, 0u);
-                    bw_u32(w, 1u);
-                    {
-                        size_t url = bw_begin_box(w, "url ");
-                        bw_full_header(w, 0u, 1u); /* self-contained */
-                        bw_end_box(w, url);
-                    }
-                    bw_end_box(w, dref);
-                }
-                bw_end_box(w, box);
-
-                mux_write_stbl(w, mux, chunk_offset);
-                bw_end_box(w, minf);
-            }
-            bw_end_box(w, mdia);
-        }
-        bw_end_box(w, trak);
-    }
+    mux_write_trak(w, mux, 0, video_chunk_offset);
+    if (mux->has_audio) mux_write_trak(w, mux, 1, audio_chunk_offset);
     bw_end_box(w, moov);
 }
 
-int rin_media_mp4_mux_finish(RinMediaMp4MuxV1* mux,
-                             const uint8_t* samples_blob,
-                             size_t samples_blob_size, uint8_t* output,
-                             size_t output_capacity, size_t* bytes_written)
+static int mux_finish_impl(RinMediaMp4MuxV1* mux,
+                           const uint8_t* video_blob, size_t video_blob_size,
+                           const uint8_t* audio_blob, size_t audio_blob_size,
+                           uint8_t* output, size_t output_capacity,
+                           size_t* bytes_written)
 {
     BoxWriter w;
     size_t total;
     if (!bytes_written) return RIN_MEDIA_MP4_MUX_INVALID;
     *bytes_written = 0u;
     if (!mux || !mux->ready || mux->finished || mux->sample_count == 0u ||
-        !samples_blob || samples_blob_size != mux->total_sample_bytes ||
+        !video_blob || video_blob_size != mux->total_sample_bytes ||
         mux->total_duration_ticks > UINT32_MAX ||
         mux->sps_size < 4u || mux->pps_size == 0u)
         return RIN_MEDIA_MP4_MUX_INVALID;
+    if (mux->has_audio) {
+        if (mux->audio_sample_count == 0u || !audio_blob ||
+            audio_blob_size != mux->audio_total_sample_bytes ||
+            mux->audio_total_duration_ticks > UINT32_MAX)
+            return RIN_MEDIA_MP4_MUX_INVALID;
+    } else if (audio_blob_size != 0u) {
+        return RIN_MEDIA_MP4_MUX_INVALID;
+    }
     total = rin_media_mp4_mux_file_size(mux);
     if (total == 0u) return RIN_MEDIA_MP4_MUX_INVALID;
     if (!output || output_capacity < total) return RIN_MEDIA_MP4_MUX_OUTPUT_TOO_SMALL;
@@ -621,13 +811,43 @@ int rin_media_mp4_mux_finish(RinMediaMp4MuxV1* mux,
     }
     {
         size_t mdat = bw_begin_box(&w, "mdat");
-        bw_bytes(&w, samples_blob, samples_blob_size);
+        bw_bytes(&w, video_blob, video_blob_size);
+        if (mux->has_audio) bw_bytes(&w, audio_blob, audio_blob_size);
         bw_end_box(&w, mdat);
     }
-    mux_write_moov(&w, mux, 40u /* ftyp (32) + mdat header (8) */);
+    /* One chunk per track: video samples start right after the mdat
+     * header (ftyp 32 + 8), the audio chunk follows the video blob. */
+    mux_write_moov(&w, mux, 40u,
+                   (uint32_t)(40u + video_blob_size));
     if (!w.ok || w.pos != total) return RIN_MEDIA_MP4_MUX_INVALID;
 
     mux->finished = 1u;
     *bytes_written = total;
     return RIN_MEDIA_MP4_MUX_OK;
+}
+
+int rin_media_mp4_mux_finish(RinMediaMp4MuxV1* mux,
+                             const uint8_t* samples_blob,
+                             size_t samples_blob_size, uint8_t* output,
+                             size_t output_capacity, size_t* bytes_written)
+{
+    if (mux && mux->has_audio) {
+        if (bytes_written) *bytes_written = 0u;
+        return RIN_MEDIA_MP4_MUX_INVALID; /* use finish_av */
+    }
+    return mux_finish_impl(mux, samples_blob, samples_blob_size, NULL, 0u,
+                           output, output_capacity, bytes_written);
+}
+
+int rin_media_mp4_mux_finish_av(RinMediaMp4MuxV1* mux,
+                                const uint8_t* video_blob,
+                                size_t video_blob_size,
+                                const uint8_t* audio_blob,
+                                size_t audio_blob_size, uint8_t* output,
+                                size_t output_capacity,
+                                size_t* bytes_written)
+{
+    return mux_finish_impl(mux, video_blob, video_blob_size, audio_blob,
+                           audio_blob_size, output, output_capacity,
+                           bytes_written);
 }

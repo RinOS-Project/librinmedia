@@ -27,5 +27,6 @@ if(BUILD_TESTING)
     add_executable(test_mp4_mux tests/test_mp4_mux.c)
     target_link_libraries(test_mp4_mux PRIVATE rinmedia)
     add_test(NAME mp4_mux COMMAND test_mp4_mux
-             ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_mux.mp4)
+             ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_mux.mp4
+             ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_mux_av.mp4)
 endif()

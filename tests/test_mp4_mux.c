@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: MIT */
 /* Standalone checks for the MP4 muxer (rinmedia_mp4_mux.c): Annex B
  * to AVCC conversion, parameter-set handling, failure-atomic add /
- * finish, and a full round-trip through this library's own container
- * inspect + packet index. Bitstream/file-level conformance against a
- * reference tool (ffprobe/ffmpeg) is run separately on the file this
- * test writes (argv[1], default "test_mp4_mux.mp4"). */
+ * finish, a full round-trip through this library's own container
+ * inspect + packet index, and the A/V form (H.264 track + S16LE PCM
+ * 'sowt' audio track) with per-packet container-level bit-exact PCM
+ * comparison. Bitstream/file-level conformance against a reference
+ * tool (ffprobe/ffmpeg) is run separately on the files this test
+ * writes (argv[1] video-only MP4, argv[2] A/V MP4 plus its source PCM
+ * at "<argv[2]>.pcm"). */
 #include "rinmedia_demux.h"
 #include "rinmedia_h264_encode.h"
 #include "rinmedia_mp4_mux.h"
@@ -331,6 +334,261 @@ int main(int argc, char** argv)
         if (f) {
             CHECK(fwrite(file_buf, 1, file_size, f) == file_size);
             fclose(f);
+        }
+    }
+
+    /* --- A/V mux: video track + S16LE PCM ('sowt') audio track --- */
+    {
+        const char* av_path = argc > 2 ? argv[2] : "test_mp4_mux_av.mp4";
+        RinMediaMp4MuxAudioConfigV1 acfg;
+        RinMediaMp4MuxV1 avmux;
+        static uint8_t av_scratch[8192];
+        static uint8_t av_blob[1 << 20];
+        static uint8_t av_sample[1 << 16];
+        static uint8_t av_file[1 << 20];
+        static uint8_t audio_blob[1 << 20];
+        static uint8_t pcm[48000u * 4u]; /* 1 s, 48 kHz, stereo S16LE */
+        size_t av_blob_size = 0;
+        size_t audio_blob_size = 0;
+        size_t av_file_size = 0;
+        uint32_t frame_index;
+        int j;
+
+        memset(&acfg, 0, sizeof acfg);
+        acfg.struct_size = sizeof acfg;
+        acfg.abi_version = RIN_MEDIA_MP4_MUX_ABI_V1;
+        acfg.sample_rate = 48000u;
+        acfg.channels = 2u;
+        CHECK(rin_media_mp4_mux_audio_config_valid(&acfg) == 1);
+        {
+            RinMediaMp4MuxAudioConfigV1 bad = acfg;
+            bad.channels = 0u;
+            CHECK(rin_media_mp4_mux_audio_config_valid(&bad) == 0);
+            bad = acfg;
+            bad.sample_rate = 0u;
+            CHECK(rin_media_mp4_mux_audio_config_valid(&bad) == 0);
+        }
+        /* add_audio_sample on a video-only muxer is UNSUPPORTED. */
+        {
+            RinMediaMp4MuxV1 vonly;
+            static uint8_t vonly_scratch[8192];
+            size_t ss = 0;
+            CHECK(rin_media_mp4_mux_init(&vonly, &cfg, vonly_scratch,
+                                         sizeof vonly_scratch) ==
+                  RIN_MEDIA_MP4_MUX_OK);
+            rc = rin_media_mp4_mux_add_audio_sample(
+                &vonly, pcm, 4096u, 1024u, av_sample, sizeof av_sample,
+                &ss);
+            CHECK(rc == RIN_MEDIA_MP4_MUX_UNSUPPORTED);
+        }
+        rc = rin_media_mp4_mux_init_audio(&avmux, &cfg, &acfg, av_scratch,
+                                          sizeof av_scratch);
+        CHECK(rc == RIN_MEDIA_MP4_MUX_OK);
+        CHECK(avmux.has_audio == 1u);
+
+        /* Deterministic stereo PCM: 48000 frames = exactly the 1 s
+         * the 30 video frames cover at 90000 Hz / 3000-tick frames. */
+        for (frame_index = 0u; frame_index < 48000u; ++frame_index) {
+            int16_t left = (int16_t)((int)((frame_index * 37u) % 4000u) -
+                                     2000);
+            int16_t right = (int16_t)(2000 -
+                                      (int)((frame_index * 53u) % 4000u));
+            memcpy(pcm + frame_index * 4u, &left, 2u);
+            memcpy(pcm + frame_index * 4u + 2u, &right, 2u);
+        }
+
+        /* Audio timing contract: payload frames must match the
+         * declared duration exactly; a ragged payload is invalid.
+         * Both failures leave the muxer unchanged. */
+        {
+            size_t ss = 0;
+            rc = rin_media_mp4_mux_add_audio_sample(
+                &avmux, pcm, 4096u, 1000u, av_sample, sizeof av_sample,
+                &ss);
+            CHECK(rc == RIN_MEDIA_MP4_MUX_INVALID);
+            rc = rin_media_mp4_mux_add_audio_sample(
+                &avmux, pcm, 4095u, 1024u, av_sample, sizeof av_sample,
+                &ss);
+            CHECK(rc == RIN_MEDIA_MP4_MUX_INVALID);
+            CHECK(avmux.audio_sample_count == 0u);
+            /* Too-small span reports the size and keeps state. */
+            rc = rin_media_mp4_mux_add_audio_sample(
+                &avmux, pcm, 4096u, 1024u, av_sample, 16u, &ss);
+            CHECK(rc == RIN_MEDIA_MP4_MUX_OUTPUT_TOO_SMALL);
+            CHECK(ss == 4096u);
+            CHECK(avmux.audio_sample_count == 0u);
+        }
+
+        /* 46 chunks of 1024 frames + one of 896 = 48000 frames. */
+        {
+            uint32_t done = 0u;
+            for (j = 0; j < 47; ++j) {
+                uint32_t frames = (j < 46) ? 1024u : 896u;
+                size_t ss = 0;
+                rc = rin_media_mp4_mux_add_audio_sample(
+                    &avmux, pcm + (size_t)done * 4u, (size_t)frames * 4u,
+                    frames, av_sample, sizeof av_sample, &ss);
+                CHECK(rc == RIN_MEDIA_MP4_MUX_OK);
+                CHECK(ss == (size_t)frames * 4u);
+                memcpy(audio_blob + audio_blob_size, av_sample, ss);
+                audio_blob_size += ss;
+                done += frames;
+            }
+            CHECK(done == 48000u);
+        }
+        CHECK(avmux.audio_sample_count == 47u);
+        CHECK(avmux.audio_total_duration_ticks == 48000u);
+        CHECK(avmux.audio_total_sample_bytes == sizeof pcm);
+
+        /* Same encoder, same 30 frames as the video-only phase. */
+        {
+            RinMediaH264EncodeConfigV1 ecfg = enc_config();
+            RinMediaH264EncoderV1 enc;
+            static uint8_t enc_scratch[1 << 20];
+            static uint8_t au[1 << 16];
+            static uint8_t y[WIDTH * HEIGHT],
+                u[(WIDTH / 2) * (HEIGHT / 2)],
+                v[(WIDTH / 2) * (HEIGHT / 2)];
+            size_t enc_need = rin_media_h264_encode_scratch_size(&ecfg);
+            rc = rin_media_h264_encode_init(&enc, &ecfg, enc_scratch,
+                                            enc_need);
+            CHECK(rc == RIN_MEDIA_H264_ENCODE_OK);
+            for (j = 0; j < FRAMES; ++j) {
+                size_t written = 0;
+                size_t sample_size = 0;
+                make_frame(j, y, u, v);
+                rc = rin_media_h264_encode_frame(
+                    &enc, y, WIDTH, u, WIDTH / 2, v, WIDTH / 2, au,
+                    sizeof au, &written);
+                CHECK(rc == RIN_MEDIA_H264_ENCODE_OK && written > 0u);
+                rc = rin_media_mp4_mux_add_access_unit(
+                    &avmux, au, written, FRAME_DURATION,
+                    RIN_MEDIA_MP4_MUX_SAMPLE_KEYFRAME, av_sample,
+                    sizeof av_sample, &sample_size);
+                CHECK(rc == RIN_MEDIA_MP4_MUX_OK);
+                memcpy(av_blob + av_blob_size, av_sample, sample_size);
+                av_blob_size += sample_size;
+            }
+        }
+
+        /* finish() refuses an audio-configured muxer; finish_av
+         * validates both blob sizes atomically. */
+        av_file_size = rin_media_mp4_mux_file_size(&avmux);
+        CHECK(av_file_size > av_blob_size + audio_blob_size);
+        {
+            size_t written = 777u;
+            rc = rin_media_mp4_mux_finish(&avmux, av_blob, av_blob_size,
+                                          av_file, sizeof av_file,
+                                          &written);
+            CHECK(rc == RIN_MEDIA_MP4_MUX_INVALID);
+            CHECK(written == 0u);
+            rc = rin_media_mp4_mux_finish_av(
+                &avmux, av_blob, av_blob_size, audio_blob,
+                audio_blob_size - 4u, av_file, sizeof av_file, &written);
+            CHECK(rc == RIN_MEDIA_MP4_MUX_INVALID);
+            CHECK(written == 0u);
+            rc = rin_media_mp4_mux_finish_av(
+                &avmux, av_blob, av_blob_size, audio_blob,
+                audio_blob_size, av_file, av_file_size - 1u, &written);
+            CHECK(rc == RIN_MEDIA_MP4_MUX_OUTPUT_TOO_SMALL);
+            CHECK(written == 0u);
+            rc = rin_media_mp4_mux_finish_av(
+                &avmux, av_blob, av_blob_size, audio_blob,
+                audio_blob_size, av_file, sizeof av_file, &written);
+            CHECK(rc == RIN_MEDIA_MP4_MUX_OK);
+            CHECK(written == av_file_size);
+        }
+
+        /* Round-trip through the library's own inspect + index. */
+        {
+            RinMediaDemuxInfoV1 info;
+            RinMediaDemuxPacketTableV1 table;
+            uint32_t k;
+            uint32_t video_packets = 0u;
+            uint32_t audio_packets = 0u;
+            uint64_t audio_ts = 0u;
+            memset(&info, 0, sizeof info);
+            info.struct_size = sizeof info;
+            info.abi_version = RIN_MEDIA_DEMUX_ABI_V1;
+            rc = rin_media_container_inspect(av_file, av_file_size, &info,
+                                             sizeof info);
+            CHECK(rc == RIN_MEDIA_DEMUX_OK);
+            CHECK(info.track_count == 2u);
+            if (info.track_count == 2u) {
+                CHECK(info.tracks[0].kind == RIN_MEDIA_DEMUX_TRACK_VIDEO);
+                CHECK(strcmp(info.tracks[0].codec_name, "avc1") == 0);
+                CHECK(info.tracks[1].kind == RIN_MEDIA_DEMUX_TRACK_AUDIO);
+                CHECK(strcmp(info.tracks[1].codec_name, "sowt") == 0);
+                CHECK(info.tracks[1].time_scale == 48000u);
+                CHECK(info.tracks[1].duration_ticks == 48000u);
+                CHECK(info.tracks[1].sample_rate == 48000u);
+                CHECK(info.tracks[1].channel_count == 2u);
+            }
+            memset(&table, 0, sizeof table);
+            table.struct_size = sizeof table;
+            table.abi_version = RIN_MEDIA_DEMUX_ABI_V1;
+            rc = rin_media_container_index_packets(
+                av_file, av_file_size, &info, sizeof info, &table,
+                sizeof table);
+            CHECK(rc == RIN_MEDIA_DEMUX_OK);
+            CHECK(table.packet_count == FRAMES + 47u);
+            for (k = 0; k < table.packet_count; ++k) {
+                const RinMediaDemuxPacketV1* p = &table.packets[k];
+                if (p->track_id == 1u) {
+                    CHECK(p->timestamp_ticks ==
+                          (uint64_t)video_packets * FRAME_DURATION);
+                    CHECK(p->byte_size ==
+                          avmux.sample_sizes[video_packets]);
+                    ++video_packets;
+                } else if (p->track_id == 2u) {
+                    static uint8_t packet[8192];
+                    size_t copied = 0;
+                    CHECK(p->timestamp_ticks == audio_ts);
+                    CHECK(p->duration_ticks ==
+                          avmux.audio_sample_durations[audio_packets]);
+                    CHECK(p->byte_size ==
+                          avmux.audio_sample_sizes[audio_packets]);
+                    CHECK(p->byte_offset ==
+                          40u + av_blob_size +
+                              (size_t)audio_ts * 4u);
+                    rc = rin_media_container_copy_packet(
+                        av_file, av_file_size, p, sizeof *p, packet,
+                        sizeof packet, &copied);
+                    CHECK(rc == RIN_MEDIA_DEMUX_OK);
+                    CHECK(copied == p->byte_size);
+                    /* Container-level bit-exactness of the PCM. */
+                    CHECK(memcmp(packet, pcm + (size_t)audio_ts * 4u,
+                                 copied) == 0);
+                    audio_ts += p->duration_ticks;
+                    ++audio_packets;
+                } else {
+                    CHECK(0);
+                }
+            }
+            CHECK(video_packets == FRAMES);
+            CHECK(audio_packets == 47u);
+            CHECK(audio_ts == 48000u);
+        }
+
+        /* Write the A/V file and the source PCM for external
+         * (ffprobe/ffmpeg) verification. */
+        {
+            char pcm_path[1024];
+            FILE* f = fopen(av_path, "wb");
+            CHECK(f != NULL);
+            if (f) {
+                CHECK(fwrite(av_file, 1, av_file_size, f) == av_file_size);
+                fclose(f);
+            }
+            snprintf(pcm_path, sizeof pcm_path, "%s.pcm", av_path);
+            f = fopen(pcm_path, "wb");
+            CHECK(f != NULL);
+            if (f) {
+                CHECK(fwrite(pcm, 1, sizeof pcm, f) == sizeof pcm);
+                fclose(f);
+            }
+            printf("test_mp4_mux av: file=%s bytes=%zu pcm=%s\n", av_path,
+                   av_file_size, pcm_path);
         }
     }
 

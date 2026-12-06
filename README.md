@@ -218,12 +218,31 @@ BT.709 colour), samples are appended by the caller to its own media
 blob, and `rin_media_mp4_mux_finish()` assembles ftyp + mdat + moov
 failure-atomically into a caller-owned span. Scope: one video track,
 DTS-order samples with PTS == DTS and caller-supplied durations, at
-most 256 samples (the reader's packet bound). Audio tracks,
-composition offsets, and fragmented MP4 are explicit unsupported
-boundaries. Validated on this host (2026-12-06): a 30-frame 64x64
-sequence round-trips through the library's own inspect/index with
-exact sizes, timestamps, and keyframe flags, and ffprobe/ffmpeg
-8.1.2 probe and decode the file with zero errors.
+most 256 samples (the reader's packet bound). Composition offsets
+and fragmented MP4 are explicit unsupported boundaries. Validated on
+this host (2026-12-06): a 30-frame 64x64 sequence round-trips
+through the library's own inspect/index with exact sizes,
+timestamps, and keyframe flags, and ffprobe/ffmpeg 8.1.2 probe and
+decode the file with zero errors.
+
+The muxer optionally carries one audio track
+(`rin_media_mp4_mux_init_audio` / `rin_media_mp4_mux_add_audio_sample`
+/ `rin_media_mp4_mux_finish_av`): interleaved S16LE PCM stored as a
+QuickTime `sowt` sample entry, the PCM-in-MP4 form the reference
+tools decode losslessly (AAC in MP4 awaits a future AAC encoder in
+this library; `rinmedia_aac` is inspect-only). The audio timescale
+is the sample rate, one duration tick is one sample frame per
+channel, and a payload whose frame count disagrees with its declared
+duration is rejected rather than padded or trimmed. The mdat holds
+one chunk per track (video first, then audio); sync is carried by
+the per-track timestamps. The demux track report now also surfaces
+an MP4 audio entry's sample rate and channel count
+(`RinMediaDemuxTrackV1.sample_rate` / `channel_count`). Validated on
+this host (2026-12-06): a 30-frame video + 47-sample (48000-frame)
+48 kHz stereo file round-trips through inspect/index with exact
+per-packet sizes, timestamps, and bit-exact PCM payloads, and
+ffprobe/ffmpeg 8.1.2 report both streams (1.000 s each) and decode
+the audio bit-exactly.
 
 The legacy `rinwav.h` S16 reader sign-extends 24-bit PCM before its bounded
 8-bit downshift and rejects non-finite IEEE float samples before conversion;

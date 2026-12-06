@@ -46,6 +46,13 @@ typedef struct RinMediaDemuxTrackV1 {
     uint32_t time_scale;
     uint64_t duration_ticks;
     char codec_name[RIN_MEDIA_DEMUX_CODEC_NAME_MAX];
+    /* Appended fields (the info struct's struct_size covers them):
+     * for an MP4 audio track these carry the sample entry's channel
+     * count and sample rate in Hz (the rate is also the track
+     * time_scale by MP4 convention). Both stay 0 for tracks whose
+     * container reader does not surface them. */
+    uint32_t sample_rate;
+    uint32_t channel_count;
 } RinMediaDemuxTrackV1;
 
 typedef struct RinMediaDemuxInfoV1 {
