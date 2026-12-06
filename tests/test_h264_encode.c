@@ -7,6 +7,7 @@
  * checks only what the library itself promises. */
 #include "rinmedia_h264_encode.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -91,8 +92,8 @@ int main(void)
     cfg.intra_mode = RIN_MEDIA_H264_INTRA_FORCE_4X4;
     CHECK(rin_media_h264_encode_config_valid(&cfg) == 1);
     cfg = make_config(64, 64, 28);
-    cfg.idr_interval = 2; /* inter coding not in this slice yet */
-    CHECK(rin_media_h264_encode_config_valid(&cfg) == 0);
+    cfg.idr_interval = 2; /* GOP of 2: P pictures between IDRs */
+    CHECK(rin_media_h264_encode_config_valid(&cfg) == 1);
 
     /* --- scratch sizing and init --- */
     cfg = make_config(64, 64, 28);
@@ -229,6 +230,88 @@ int main(void)
               RIN_MEDIA_H264_ENCODE_OK);
         CHECK(st.mb_intra_4x4 == 48 && st.mb_intra_16x16 == 0);
         free(mscratch);
+    }
+
+    /* --- GOP structure: IDR interval, P pictures, skip collapse
+     * on static content, inter coding on moving content --- */
+    {
+        RinMediaH264EncoderV1 encg;
+        RinMediaH264EncodeStatsV1 st;
+        static uint8_t gy[128 * 96], gu[64 * 48], gv[64 * 48];
+        static uint8_t gout[1 << 17];
+        size_t gneed;
+        uint8_t* gscratch;
+        int f, xx, yy;
+        cfg = make_config(128, 96, 28);
+        cfg.idr_interval = 4;
+        gneed = rin_media_h264_encode_scratch_size(&cfg);
+        gscratch = (uint8_t*)malloc(gneed);
+        CHECK(gscratch != NULL);
+        memset(&encg, 0, sizeof encg);
+        rc = rin_media_h264_encode_init(&encg, &cfg, gscratch, gneed);
+        CHECK(rc == RIN_MEDIA_H264_ENCODE_OK);
+        memset(gu, 128, sizeof gu);
+        memset(gv, 128, sizeof gv);
+        for (f = 0; f < 8; ++f) {
+            /* static texture (identical every frame) */
+            for (yy = 0; yy < 96; ++yy)
+                for (xx = 0; xx < 128; ++xx) {
+                    uint32_t s = (uint32_t)(xx * 73 + yy * 149 + xx * yy);
+                    s ^= s >> 7; s *= 2654435761u; s ^= s >> 11;
+                    gy[yy * 128 + xx] = (uint8_t)(s >> 24);
+                }
+            rc = rin_media_h264_encode_frame(&encg, gy, 128, gu, 64, gv,
+                                             64, gout, sizeof gout,
+                                             &written);
+            CHECK(rc == RIN_MEDIA_H264_ENCODE_OK);
+            st.struct_size = sizeof st;
+            CHECK(rin_media_h264_encode_stats(&encg, &st, sizeof st) ==
+                  RIN_MEDIA_H264_ENCODE_OK);
+            if (f % 4 == 0) {
+                CHECK(rin_media_h264_encode_last_frame_keyframe(&encg) ==
+                      1);
+                CHECK(st.keyframe == 1);
+                ntypes = nal_types(gout, written, types, 8);
+                CHECK(ntypes == 3 && types[2] == 5); /* SPS/PPS/IDR */
+            } else {
+                CHECK(rin_media_h264_encode_last_frame_keyframe(&encg) ==
+                      0);
+                CHECK(st.keyframe == 0);
+                ntypes = nal_types(gout, written, types, 8);
+                CHECK(ntypes == 1 && types[0] == 1); /* P slice only */
+                if (f % 4 >= 2) {
+                    /* the static picture is fully predicted: nearly
+                     * every macroblock skips */
+                    CHECK(st.mb_skip >= 40);
+                    CHECK(written < 64);
+                }
+            }
+        }
+        /* moving content: a smooth pattern translating by
+         * (1.25, 0.5) px/frame; inter macroblocks must appear.
+         * (A translating noise field would trip the scene-cut
+         * rule instead -- its mean absolute difference against the
+         * reference is large even though it is the same field.) */
+        for (f = 0; f < 3; ++f) {
+            for (yy = 0; yy < 96; ++yy)
+                for (xx = 0; xx < 128; ++xx) {
+                    double fx = xx - 1.25 * (f + 1);
+                    double fy = yy - 0.5 * (f + 1);
+                    int val = (int)(128 + 80 * sin(0.09 * fx) +
+                                    40 * cos(0.13 * fy));
+                    gy[yy * 128 + xx] =
+                        (uint8_t)(val < 0 ? 0 : val > 255 ? 255 : val);
+                }
+            rc = rin_media_h264_encode_frame(&encg, gy, 128, gu, 64, gv,
+                                             64, gout, sizeof gout,
+                                             &written);
+            CHECK(rc == RIN_MEDIA_H264_ENCODE_OK);
+            st.struct_size = sizeof st;
+            CHECK(rin_media_h264_encode_stats(&encg, &st, sizeof st) ==
+                  RIN_MEDIA_H264_ENCODE_OK);
+            if (f > 0) CHECK(st.mb_inter > 0);
+        }
+        free(gscratch);
     }
 
     /* --- NULL arguments are rejected, not dereferenced --- */

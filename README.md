@@ -200,9 +200,23 @@ each macroblock is coded Intra_16x16 or Intra_4x4 (all nine 4x4
 directional modes, chosen per block by SATD plus mode-signalling
 cost, and per macroblock between the two shapes by SSE + lambda *
 bits; `intra_mode` can also force either shape, and forcing
-Intra_16x16 reproduces the original bitstream exactly). Inter
-prediction, CABAC, and interlaced content are outside this subset
-and are not approximated.
+Intra_16x16 reproduces the original bitstream exactly). With
+`idr_interval >= 2` the encoder also codes P pictures between IDRs:
+one reference (the previous reconstructed picture), P_L0_16x16 and
+P_Skip macroblocks, a three-step integer/half/quarter-pel motion
+search over +/-16 pixels, median motion vector prediction, and a
+scene-cut rule (mean absolute luma difference against the
+reference above 32) that forces an IDR; intra macroblocks remain
+available inside P pictures and win the same rate-distortion
+comparison when inter prediction is poor. CABAC, multiple
+references, sub-16x16 inter partitions, and interlaced content are
+outside this subset and are not approximated. Measured at QP 28 on
+a 128x96 smooth fractional-pan sequence: a 6-picture GOP totals
+2876 bytes against 10869 bytes all-IDR (26%) at 42.2 dB luma PSNR
+(all-IDR: 41.7 dB), a 30-picture GOP shows no drift (first P
+picture 42.3 dB, last 42.1 dB; the encoder reconstruction is
+bit-identical to the reference decoder's output), and a static
+sequence collapses to 9-byte all-skip P pictures.
 State lives in caller-owned scratch sized by
 `rin_media_h264_encode_scratch_size()`, output spans are
 failure-atomic, and the encoder takes no filesystem, descriptor,

@@ -11,14 +11,19 @@ extern "C" {
 
 #define RIN_MEDIA_H264_ENCODE_ABI_V1 1u
 /* Constrained encoder subset: Baseline profile, 8-bit 4:2:0, frame
- * dimensions that are multiples of 16, CAVLC entropy coding. Pictures
- * are IDR I pictures whose macroblocks are chosen per macroblock
- * between Intra_16x16 and Intra_4x4 (see intra_mode below). Inter
- * coding is not part of the subset yet: idr_interval above 1 is
- * rejected by config validation rather than silently ignored.
- * B pictures, CABAC, multiple references and interlaced content are
- * likewise explicit unsupported boundaries, not silently
- * approximated features. Deblocking is disabled in every slice
+ * dimensions that are multiples of 16, CAVLC entropy coding. IDR
+ * pictures choose per macroblock between Intra_16x16 and Intra_4x4
+ * (see intra_mode below). With idr_interval >= 2, P pictures sit
+ * between IDRs (IPPP, no B pictures): one reference (the previous
+ * reconstructed picture), P_L0_16x16 and P_Skip macroblocks,
+ * quarter-pel luma motion compensation (6-tap half-pel) and
+ * eighth-pel chroma compensation, median motion vector prediction,
+ * sliding-window reference marking, and a scene-cut rule that
+ * forces an IDR when the mean absolute luma difference against the
+ * reference exceeds 32. CABAC, multiple references, sub-16x16 inter
+ * partitions and interlaced content are explicit unsupported
+ * boundaries of this subset, not silently approximated features.
+ * Deblocking is disabled in every slice
  * (disable_deblocking_filter_idc = 1), so the decoder output is
  * exactly the encoder's reconstruction. */
 #define RIN_MEDIA_H264_ENCODE_MAX_WIDTH 1920u
@@ -57,10 +62,11 @@ typedef struct RinMediaH264EncodeConfigV1 {
      * (and for intra macroblocks inside P pictures); one of the
      * RIN_MEDIA_H264_INTRA_* values. */
     uint32_t intra_mode;
-    /* Formerly reserved1[1]: IDR interval in pictures. Only 0 or 1
-     * (all-IDR, the original behaviour and exact bitstream) is
-     * accepted in this slice; larger values are rejected by
-     * rin_media_h264_encode_config_valid until inter coding lands. */
+    /* Formerly reserved1[1]: IDR interval in pictures. 0 or 1 keeps
+     * the original all-IDR behaviour (and its exact bitstream);
+     * N >= 2 makes every Nth picture an IDR with P pictures between,
+     * plus an IDR forced by the scene-cut rule documented in
+     * rinmedia_h264_encode.c. */
     uint32_t idr_interval;
     uint32_t reserved1[2]; /* must be zero */
 } RinMediaH264EncodeConfigV1;
@@ -105,7 +111,7 @@ typedef struct RinMediaH264EncoderV1 {
      * reference bookkeeping and per-picture mode statistics. */
     uint32_t intra_mode;    /* from the config */
     uint32_t idr_interval;  /* from the config */
-    uint32_t frame_num;     /* next picture's frame_num (inter mode) */
+    uint32_t frame_num;     /* frame_num of the last coded picture */
     uint32_t pic_count;     /* pictures coded since init */
     uint32_t stat_mb_i16;
     uint32_t stat_mb_i4;

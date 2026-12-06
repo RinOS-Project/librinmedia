@@ -871,10 +871,22 @@ static int h264_i4_mpm(const RinMediaH264EncoderV1* enc, int gx, int gy)
     if (gx > 0) {
         int m = enc->i4_modes[gy * gw + gx - 1];
         ma = m == 0xff ? 2 : m;
+        /* A neighbour in an inter macroblock is not an intra
+         * neighbour at all: it forces DC, like an unavailable one.
+         * (Only across a macroblock boundary; blocks of the
+         * macroblock being coded are intra by construction.) */
+        if ((gx & 3) == 0 &&
+            enc->mb_kind[(gy / 4) * (int)enc->mb_width + (gx - 1) / 4] !=
+                0u)
+            ma = -1;
     }
     if (gy > 0) {
         int m = enc->i4_modes[(gy - 1) * gw + gx];
         mb = m == 0xff ? 2 : m;
+        if ((gy & 3) == 0 &&
+            enc->mb_kind[((gy - 1) / 4) * (int)enc->mb_width + gx / 4] !=
+                0u)
+            mb = -1;
     }
     if (ma < 0 || mb < 0) return 2;
     return ma < mb ? ma : mb;
@@ -1051,9 +1063,17 @@ static int64_t h264_lambda_q10(int qp)
     return num / (100 << (-q));
 }
 
-static int64_t h264_rd_cost(int64_t sse, size_t bytes, int qp)
+static int64_t h264_rd_cost_bits(int64_t sse, int64_t bits, int qp)
 {
-    return sse + (h264_lambda_q10(qp) * (int64_t)(bytes * 8u)) / 1024;
+    return sse + (h264_lambda_q10(qp) * bits) / 1024;
+}
+
+/* Bits a writer has produced so far, including the partial byte
+ * still pending in its bit buffer. Trial encodes are priced in
+ * bits: a sub-byte macroblock must not look free next to a skip. */
+static int64_t h264_writer_bits(const H264Writer* w)
+{
+    return (int64_t)w->bytes * 8 + w->bitcount;
 }
 
 /* --- plan phase: chroma (shared by every intra macroblock type) --- */
@@ -1518,18 +1538,602 @@ static void h264_encode_mb_intra(RinMediaH264EncoderV1* enc, H264Writer* w,
         h264_mb_snapshot_take(enc, &snap, mbx, mby);
         memset(&cw, 0, sizeof(cw));
         h264_encode_mb_as(enc, &cw, frame, mbx, mby, 0, p_slice);
-        cost16 = h264_rd_cost(h264_mb_sse(enc, frame, mbx, mby), cw.bytes,
-                              (int)enc->qp);
+        cost16 = h264_rd_cost_bits(h264_mb_sse(enc, frame, mbx, mby),
+                                   h264_writer_bits(&cw), (int)enc->qp);
         h264_mb_snapshot_restore(enc, &snap, mbx, mby);
         memset(&cw, 0, sizeof(cw));
         h264_encode_mb_as(enc, &cw, frame, mbx, mby, 1, p_slice);
-        cost4 = h264_rd_cost(h264_mb_sse(enc, frame, mbx, mby), cw.bytes,
-                             (int)enc->qp);
+        cost4 = h264_rd_cost_bits(h264_mb_sse(enc, frame, mbx, mby),
+                                  h264_writer_bits(&cw), (int)enc->qp);
         h264_mb_snapshot_restore(enc, &snap, mbx, mby);
         enc->stat_mb_i16 = saved_i16;
         enc->stat_mb_i4 = saved_i4;
         h264_encode_mb_as(enc, w, frame, mbx, mby, cost4 < cost16,
                           p_slice);
+    }
+}
+
+/* --- inter (P picture) coding ------------------------------------
+ * One reference picture: the previous reconstructed picture, kept in
+ * the ref_* planes and swapped with the recon planes after every
+ * successfully encoded picture. Motion compensation is quarter-pel
+ * for luma (6-tap half-pel interpolation; quarter samples are the
+ * rounded averages of the neighbouring half-grid samples, with the
+ * diagonal half sample computed from unclipped horizontal tap sums,
+ * exactly as the reference decoder forms them) and bilinear
+ * eighth-pel for chroma. Deblocking stays disabled, so the decoder's
+ * output is bit-exactly this reconstruction. */
+
+static int h264_ref_sample(const uint8_t* ref, int stride, int w, int h,
+                           int x, int y)
+{
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x > w - 1) x = w - 1;
+    if (y > h - 1) y = h - 1;
+    return ref[y * stride + x];
+}
+
+/* Unshifted horizontal 6-tap sum centred on integer (x, y). */
+static int h264_tap6_raw(const uint8_t* ref, int stride, int w, int h,
+                         int x, int y)
+{
+    return h264_ref_sample(ref, stride, w, h, x - 2, y) -
+           5 * h264_ref_sample(ref, stride, w, h, x - 1, y) +
+           20 * h264_ref_sample(ref, stride, w, h, x, y) +
+           20 * h264_ref_sample(ref, stride, w, h, x + 1, y) -
+           5 * h264_ref_sample(ref, stride, w, h, x + 2, y) +
+           h264_ref_sample(ref, stride, w, h, x + 3, y);
+}
+
+static int h264_half_h(const uint8_t* ref, int stride, int w, int h,
+                       int x, int y)
+{
+    return h264_clip_u8(
+        h264_asr(h264_tap6_raw(ref, stride, w, h, x, y) + 16, 5));
+}
+
+static int h264_half_v(const uint8_t* ref, int stride, int w, int h,
+                       int x, int y)
+{
+    int s = h264_ref_sample(ref, stride, w, h, x, y - 2) -
+            5 * h264_ref_sample(ref, stride, w, h, x, y - 1) +
+            20 * h264_ref_sample(ref, stride, w, h, x, y) +
+            20 * h264_ref_sample(ref, stride, w, h, x, y + 1) -
+            5 * h264_ref_sample(ref, stride, w, h, x, y + 2) +
+            h264_ref_sample(ref, stride, w, h, x, y + 3);
+    return h264_clip_u8(h264_asr(s + 16, 5));
+}
+
+/* Diagonal half sample at (x + 1/2, y + 1/2): vertical 6-tap over
+ * the unshifted horizontal tap sums, (sum + 512) >> 10. */
+static int h264_half_j(const uint8_t* ref, int stride, int w, int h,
+                       int x, int y)
+{
+    int t0 = h264_tap6_raw(ref, stride, w, h, x, y - 2);
+    int t1 = h264_tap6_raw(ref, stride, w, h, x, y - 1);
+    int t2 = h264_tap6_raw(ref, stride, w, h, x, y);
+    int t3 = h264_tap6_raw(ref, stride, w, h, x, y + 1);
+    int t4 = h264_tap6_raw(ref, stride, w, h, x, y + 2);
+    int t5 = h264_tap6_raw(ref, stride, w, h, x, y + 3);
+    return h264_clip_u8(
+        h264_asr(t0 - 5 * t1 + 20 * t2 + 20 * t3 - 5 * t4 + t5 + 512, 10));
+}
+
+/* One luma sample at quarter-pel position (qx, qy). */
+static int h264_qpel_sample(const uint8_t* ref, int stride, int w, int h,
+                            int qx, int qy)
+{
+    int x = qx >> 2, y = qy >> 2;
+    int fx = qx & 3, fy = qy & 3;
+    int g, b, hv, j, k, s;
+    if (fx == 0 && fy == 0)
+        return h264_ref_sample(ref, stride, w, h, x, y);
+    g = h264_ref_sample(ref, stride, w, h, x, y);
+    b = h264_half_h(ref, stride, w, h, x, y);
+    hv = h264_half_v(ref, stride, w, h, x, y);
+    switch ((fy << 2) | fx) {
+    case 1: return (g + b + 1) >> 1;
+    case 2: return b;
+    case 3: return (b + h264_ref_sample(ref, stride, w, h, x + 1, y) + 1) >> 1;
+    case 4: return (g + hv + 1) >> 1;
+    case 8: return hv;
+    case 12: return (hv + h264_ref_sample(ref, stride, w, h, x, y + 1) + 1) >> 1;
+    default: break;
+    }
+    j = h264_half_j(ref, stride, w, h, x, y);
+    k = h264_half_v(ref, stride, w, h, x + 1, y);
+    s = h264_half_h(ref, stride, w, h, x, y + 1);
+    switch ((fy << 2) | fx) {
+    case 5: return (b + hv + 1) >> 1;
+    case 6: return (b + j + 1) >> 1;
+    case 7: return (b + k + 1) >> 1;
+    case 9: return (hv + j + 1) >> 1;
+    case 10: return j;
+    case 11: return (j + k + 1) >> 1;
+    case 13: return (s + hv + 1) >> 1;
+    case 14: return (s + j + 1) >> 1;
+    default: return (s + k + 1) >> 1; /* (3,3) */
+    }
+}
+
+/* Motion-compensated prediction of one macroblock (luma 16x16 into
+ * pred, chroma 8x8 per component into pred_u / pred_v) from the
+ * reference planes at quarter-pel vector (mvx, mvy). */
+static void h264_mc_mb(const RinMediaH264EncoderV1* enc, int mbx, int mby,
+                       int mvx, int mvy, uint8_t* pred, uint8_t* pred_u,
+                       uint8_t* pred_v)
+{
+    const int x0 = mbx * 16, y0 = mby * 16;
+    const int w = (int)enc->width, h = (int)enc->height;
+    int dx, dy, comp;
+    for (dy = 0; dy < 16; ++dy)
+        for (dx = 0; dx < 16; ++dx)
+            pred[dy * 16 + dx] = (uint8_t)h264_qpel_sample(
+                enc->ref_y, w, w, h, (x0 + dx) * 4 + mvx,
+                (y0 + dy) * 4 + mvy);
+    for (comp = 0; comp < 2; ++comp) {
+        const uint8_t* ref = comp == 0 ? enc->ref_u : enc->ref_v;
+        uint8_t* dst = comp == 0 ? pred_u : pred_v;
+        const int cw = w / 2, ch = h / 2;
+        for (dy = 0; dy < 8; ++dy) {
+            for (dx = 0; dx < 8; ++dx) {
+                /* The luma quarter-pel value is the chroma
+                 * eighth-pel offset on the half-resolution grid. */
+                int ex = (x0 / 2 + dx) * 8 + mvx;
+                int ey = (y0 / 2 + dy) * 8 + mvy;
+                int ix = ex >> 3, iy = ey >> 3;
+                int fx = ex & 7, fy = ey & 7;
+                int s00 = h264_ref_sample(ref, cw, cw, ch, ix, iy);
+                int s01 = h264_ref_sample(ref, cw, cw, ch, ix + 1, iy);
+                int s10 = h264_ref_sample(ref, cw, cw, ch, ix, iy + 1);
+                int s11 = h264_ref_sample(ref, cw, cw, ch, ix + 1, iy + 1);
+                dst[dy * 8 + dx] = (uint8_t)h264_asr(
+                    (8 - fx) * (8 - fy) * s00 + fx * (8 - fy) * s01 +
+                        (8 - fx) * fy * s10 + fx * fy * s11 + 32,
+                    6);
+            }
+        }
+    }
+}
+
+/* Neighbour motion information for prediction: kind 0 (intra) counts
+ * as reference -1 with a zero vector, kinds 1 (inter) and 2 (skip)
+ * as reference 0 with their stored vector. */
+static void h264_mv_neighbour(const RinMediaH264EncoderV1* enc, int mbx,
+                              int mby, int* ref, int* mvx, int* mvy)
+{
+    int idx = mby * (int)enc->mb_width + mbx;
+    if (enc->mb_kind[idx] == 0u) {
+        *ref = -1;
+        *mvx = 0;
+        *mvy = 0;
+    } else {
+        *ref = 0;
+        *mvx = enc->mb_mv[idx * 2];
+        *mvy = enc->mb_mv[idx * 2 + 1];
+    }
+}
+
+static int h264_mid3(int a, int b, int c)
+{
+    /* Componentwise median of the three predictors (sorting
+     * network). */
+    if (a > b) { int t = a; a = b; b = t; }
+    if (b > c) { int t = b; b = c; c = t; }
+    if (a > b) { int t = a; a = b; b = t; }
+    return b;
+}
+
+/* Median motion vector predictor for a P_L0_16x16 macroblock with
+ * reference 0 (the only reference in this subset): the median of
+ * the left / top / top-right neighbours (top-left when top-right is
+ * outside the picture), with the single-match rule when exactly one
+ * neighbour uses reference 0. */
+static void h264_mvp(const RinMediaH264EncoderV1* enc, int mbx, int mby,
+                     int* out_x, int* out_y)
+{
+    int ra = -1, rb = -1, rc = -1;
+    int ax = 0, ay = 0, bx = 0, by = 0, cx = 0, cy = 0;
+    int matches;
+    if (mbx > 0) h264_mv_neighbour(enc, mbx - 1, mby, &ra, &ax, &ay);
+    if (mby > 0) h264_mv_neighbour(enc, mbx, mby - 1, &rb, &bx, &by);
+    if (mby > 0 && mbx + 1 < (int)enc->mb_width)
+        h264_mv_neighbour(enc, mbx + 1, mby - 1, &rc, &cx, &cy);
+    else if (mby > 0 && mbx > 0)
+        h264_mv_neighbour(enc, mbx - 1, mby - 1, &rc, &cx, &cy);
+    matches = (ra == 0) + (rb == 0) + (rc == 0);
+    if (matches == 1) {
+        if (ra == 0) { *out_x = ax; *out_y = ay; }
+        else if (rb == 0) { *out_x = bx; *out_y = by; }
+        else { *out_x = cx; *out_y = cy; }
+        return;
+    }
+    *out_x = h264_mid3(ax, bx, cx);
+    *out_y = h264_mid3(ay, by, cy);
+}
+
+/* The P_Skip vector derivation: (0,0) when the left or top neighbour
+ * is outside the picture or is an inter macroblock whose vector is
+ * (0,0) with reference 0; otherwise the median predictor. */
+static void h264_skip_mv(const RinMediaH264EncoderV1* enc, int mbx, int mby,
+                         int* out_x, int* out_y)
+{
+    int ref, vx, vy;
+    *out_x = 0;
+    *out_y = 0;
+    if (mbx == 0 || mby == 0) return;
+    h264_mv_neighbour(enc, mbx - 1, mby, &ref, &vx, &vy);
+    if (ref == 0 && vx == 0 && vy == 0) return;
+    h264_mv_neighbour(enc, mbx, mby - 1, &ref, &vx, &vy);
+    if (ref == 0 && vx == 0 && vy == 0) return;
+    h264_mvp(enc, mbx, mby, out_x, out_y);
+}
+
+/* Bit length of the se(v) codeNum for a signed delta. */
+static int h264_se_bits(int v)
+{
+    uint32_t code_num = v <= 0 ? (uint32_t)(-2 * v) : (uint32_t)(2 * v - 1);
+    uint32_t n = code_num + 1u;
+    int bits = 0;
+    while (n != 0u) { bits++; n >>= 1; }
+    return 2 * bits - 1;
+}
+
+/* SAD of the motion-compensated prediction at (mvx, mvy) against the
+ * source macroblock (luma + both chroma planes). */
+static int64_t h264_mb_sad_mc(const RinMediaH264EncoderV1* enc,
+                              const H264Frame* frame, int mbx, int mby,
+                              int mvx, int mvy)
+{
+    uint8_t pred[256], pred_u[64], pred_v[64];
+    const int x0 = mbx * 16, y0 = mby * 16;
+    int64_t sad = 0;
+    int x, y, comp;
+    h264_mc_mb(enc, mbx, mby, mvx, mvy, pred, pred_u, pred_v);
+    for (y = 0; y < 16; ++y)
+        for (x = 0; x < 16; ++x) {
+            int d = (int)frame->y[(y0 + y) * (int)frame->stride_y + x0 + x] -
+                    pred[y * 16 + x];
+            sad += d < 0 ? -d : d;
+        }
+    for (comp = 0; comp < 2; ++comp) {
+        const uint8_t* src = comp == 0 ? frame->u : frame->v;
+        const uint8_t* pr = comp == 0 ? pred_u : pred_v;
+        size_t stride = comp == 0 ? frame->stride_u : frame->stride_v;
+        for (y = 0; y < 8; ++y)
+            for (x = 0; x < 8; ++x) {
+                int d = (int)src[(y0 / 2 + y) * (int)stride + x0 / 2 + x] -
+                        pr[y * 8 + x];
+                sad += d < 0 ? -d : d;
+            }
+    }
+    return sad;
+}
+
+/* Motion estimation: three-step integer search (steps 4, 2, 1 over
+ * a +/-16 pixel window, seeded by (0,0) and the predictor), then
+ * half-pel and quarter-pel refinement. Cost is SAD plus lambda
+ * times the mvd bit count, so vectors near the predictor win ties. */
+static void h264_motion_estimate(const RinMediaH264EncoderV1* enc,
+                                 const H264Frame* frame, int mbx, int mby,
+                                 int mvpx, int mvpy, int* out_x, int* out_y)
+{
+    const int64_t lambda = h264_lambda_q10((int)enc->qp) >> 10;
+    int best_x = 0, best_y = 0;
+    int64_t best_cost = -1;
+    int step, dx, dy;
+    static const int seeds[2][2] = {{0, 0}, {0, 0}};
+    int seed_x[2], seed_y[2];
+    seed_x[0] = seeds[0][0];
+    seed_y[0] = seeds[0][1];
+    seed_x[1] = mvpx;
+    seed_y[1] = mvpy;
+    for (step = 0; step < 2; ++step) {
+        int vx = seed_x[step], vy = seed_y[step];
+        int64_t c;
+        if (vx < -64) vx = -64;
+        if (vx > 64) vx = 64;
+        if (vy < -64) vy = -64;
+        if (vy > 64) vy = 64;
+        vx &= ~3;
+        vy &= ~3;
+        c = h264_mb_sad_mc(enc, frame, mbx, mby, vx, vy) +
+            lambda * (h264_se_bits(vx - mvpx) + h264_se_bits(vy - mvpy));
+        if (best_cost < 0 || c < best_cost) {
+            best_cost = c;
+            best_x = vx;
+            best_y = vy;
+        }
+    }
+    for (step = 4; step >= 1; step >>= 1) {
+        int cx = best_x, cy = best_y;
+        for (dy = -1; dy <= 1; ++dy) {
+            for (dx = -1; dx <= 1; ++dx) {
+                int vx, vy;
+                int64_t c;
+                if (dx == 0 && dy == 0) continue;
+                vx = cx + dx * step * 4;
+                vy = cy + dy * step * 4;
+                if (vx < -64 || vx > 64 || vy < -64 || vy > 64) continue;
+                c = h264_mb_sad_mc(enc, frame, mbx, mby, vx, vy) +
+                    lambda * (h264_se_bits(vx - mvpx) +
+                              h264_se_bits(vy - mvpy));
+                if (c < best_cost) {
+                    best_cost = c;
+                    best_x = vx;
+                    best_y = vy;
+                }
+            }
+        }
+    }
+    for (step = 2; step >= 1; step >>= 1) {
+        int cx = best_x, cy = best_y;
+        for (dy = -1; dy <= 1; ++dy) {
+            for (dx = -1; dx <= 1; ++dx) {
+                int vx, vy;
+                int64_t c;
+                if (dx == 0 && dy == 0) continue;
+                vx = cx + dx * step;
+                vy = cy + dy * step;
+                if (vx < -66 || vx > 66 || vy < -66 || vy > 66) continue;
+                c = h264_mb_sad_mc(enc, frame, mbx, mby, vx, vy) +
+                    lambda * (h264_se_bits(vx - mvpx) +
+                              h264_se_bits(vy - mvpy));
+                if (c < best_cost) {
+                    best_cost = c;
+                    best_x = vx;
+                    best_y = vy;
+                }
+            }
+        }
+    }
+    *out_x = best_x;
+    *out_y = best_y;
+}
+
+/* Plan an inter macroblock at the given vector: motion-compensated
+ * prediction, full-block quantization of the residual, and
+ * reconstruction, for luma and (via the shared chroma residual
+ * shape) chroma. Returns 1 when every coded level is zero (the
+ * macroblock is then a P_Skip candidate at this vector). */
+static int h264_mb_inter_plan(RinMediaH264EncoderV1* enc,
+                              const H264Frame* frame, int mbx, int mby,
+                              int mvx, int mvy, H264MbPlan* plan)
+{
+    const int x0 = mbx * 16, y0 = mby * 16;
+    const int qp = (int)enc->qp;
+    const int qpc = (int)enc->qp_chroma;
+    const int gw = (int)(enc->mb_width * 4u);
+    uint8_t pred[256], pred_u[64], pred_v[64];
+    int idx, comp, i, all_zero = 1;
+    plan->is_inter = 1;
+    plan->is_i4 = 0;
+    plan->mvx = mvx;
+    plan->mvy = mvy;
+    plan->cbp_luma = 0;
+    plan->chroma.mode = 0;
+    plan->chroma.cbp_chroma = 0;
+    h264_mc_mb(enc, mbx, mby, mvx, mvy, pred, pred_u, pred_v);
+    for (idx = 0; idx < 16; ++idx) {
+        const int bx = h264_blk_bx(idx), by = h264_blk_by(idx);
+        const int X = x0 + bx * 4, Y = y0 + by * 4;
+        int32_t residual[16], dq[16];
+        int x, y, nz = 0;
+        for (y = 0; y < 4; ++y)
+            for (x = 0; x < 4; ++x)
+                residual[y * 4 + x] =
+                    (int32_t)frame->y[(Y + y) * (int)frame->stride_y + X + x] -
+                    pred[(by * 4 + y) * 16 + bx * 4 + x];
+        h264_quant_block_full(residual, qp, plan->blk_levels[idx], dq);
+        h264_inv_transform(dq);
+        for (y = 0; y < 4; ++y)
+            for (x = 0; x < 4; ++x)
+                enc->recon_y[(Y + y) * (int)enc->width + X + x] =
+                    (uint8_t)h264_clip_u8(
+                        pred[(by * 4 + y) * 16 + bx * 4 + x] +
+                        dq[y * 4 + x]);
+        for (i = 0; i < 16; ++i)
+            if (plan->blk_levels[idx][i] != 0) nz++;
+        enc->nz_luma[(mby * 4 + by) * gw + mbx * 4 + bx] = (uint8_t)nz;
+        if (nz > 0) {
+            plan->cbp_luma |= 1 << ((by >> 1) * 2 + (bx >> 1));
+            all_zero = 0;
+        }
+    }
+    for (comp = 0; comp < 2; ++comp) {
+        const uint8_t* src = comp == 0 ? frame->u : frame->v;
+        uint8_t* rec = comp == 0 ? enc->recon_u : enc->recon_v;
+        const uint8_t* cpred = comp == 0 ? pred_u : pred_v;
+        size_t stride = comp == 0 ? frame->stride_u : frame->stride_v;
+        int32_t c_dc_raw[4];
+        int32_t c_recon_res[4][16];
+        int bx, by;
+        for (by = 0; by < 2; ++by) {
+            for (bx = 0; bx < 2; ++bx) {
+                int blk = by * 2 + bx;
+                int32_t residual[16];
+                int x, y;
+                for (y = 0; y < 4; ++y)
+                    for (x = 0; x < 4; ++x)
+                        residual[y * 4 + x] =
+                            (int32_t)src[(y0 / 2 + by * 4 + y) *
+                                             (int)stride +
+                                         x0 / 2 + bx * 4 + x] -
+                            cpred[(by * 4 + y) * 8 + bx * 4 + x];
+                h264_quant_block(residual, qpc, &c_dc_raw[blk],
+                                 plan->chroma.ac_levels[comp][blk],
+                                 c_recon_res[blk]);
+            }
+        }
+        {
+            int32_t a = c_dc_raw[0], b = c_dc_raw[1];
+            int32_t c = c_dc_raw[2], d = c_dc_raw[3];
+            int32_t had[4], dq[4];
+            had[0] = a + b + c + d;
+            had[1] = a - b + c - d;
+            had[2] = a + b - c - d;
+            had[3] = a - b - c + d;
+            for (i = 0; i < 4; ++i) {
+                int32_t level = h264_quant(h264_round_div2(had[i]), qpc, 0, 1);
+                plan->chroma.dc_levels[comp][i] = level;
+                dq[i] = h264_dequant(level, qpc, 0, 1);
+                if (level != 0) all_zero = 0;
+            }
+            {
+                int32_t ra = dq[0], rb = dq[1], rc = dq[2], rd = dq[3];
+                int32_t rec_dc[4];
+                rec_dc[0] = ra + rb + rc + rd;
+                rec_dc[1] = ra - rb + rc - rd;
+                rec_dc[2] = ra + rb - rc - rd;
+                rec_dc[3] = ra - rb - rc + rd;
+                for (i = 0; i < 4; ++i)
+                    rec_dc[i] = h264_asr(rec_dc[i] + 1, 1);
+                for (by = 0; by < 2; ++by) {
+                    for (bx = 0; bx < 2; ++bx) {
+                        int blk = by * 2 + bx;
+                        int x, y, nz = 0;
+                        c_recon_res[blk][0] = rec_dc[blk];
+                        h264_inv_transform(c_recon_res[blk]);
+                        for (y = 0; y < 4; ++y)
+                            for (x = 0; x < 4; ++x)
+                                rec[(y0 / 2 + by * 4 + y) *
+                                        (int)(enc->width / 2) +
+                                    x0 / 2 + bx * 4 + x] =
+                                    (uint8_t)h264_clip_u8(
+                                        cpred[(by * 4 + y) * 8 + bx * 4 + x] +
+                                        c_recon_res[blk][y * 4 + x]);
+                        for (i = 1; i < 16; ++i)
+                            if (plan->chroma.ac_levels[comp][blk][i] != 0)
+                                nz++;
+                        enc->nz_chroma[comp * (int)(enc->mb_width * 2) *
+                                           (int)(enc->mb_height * 2) +
+                                       (mby * 2 + by) *
+                                           (int)(enc->mb_width * 2) +
+                                       mbx * 2 + bx] = (uint8_t)nz;
+                        if (nz > 0) all_zero = 0;
+                    }
+                }
+            }
+        }
+    }
+    for (comp = 0; comp < 2; ++comp) {
+        int k;
+        for (k = 0; k < 4; ++k)
+            if (plan->chroma.dc_levels[comp][k] != 0 &&
+                plan->chroma.cbp_chroma == 0)
+                plan->chroma.cbp_chroma = 1;
+        for (k = 0; k < 4; ++k) {
+            int j;
+            for (j = 1; j < 16; ++j)
+                if (plan->chroma.ac_levels[comp][k][j] != 0)
+                    plan->chroma.cbp_chroma = 2;
+        }
+    }
+    {
+        int idx_mb = mby * (int)enc->mb_width + mbx;
+        enc->mb_kind[idx_mb] = 1u;
+        enc->mb_mv[idx_mb * 2] = (int16_t)mvx;
+        enc->mb_mv[idx_mb * 2 + 1] = (int16_t)mvy;
+        for (i = 0; i < 16; ++i) {
+            int bx = i & 3, by = i >> 2;
+            enc->i4_modes[(mby * 4 + by) * gw + mbx * 4 + bx] = 0xffu;
+        }
+    }
+    return all_zero;
+}
+
+/* Write one P_L0_16x16 macroblock (mb_type 0, no ref_idx: the PPS
+ * keeps one active reference and the slice does not override it). */
+static void h264_write_mb_inter(RinMediaH264EncoderV1* enc, H264Writer* w,
+                                const H264MbPlan* plan, int mbx, int mby)
+{
+    int mvpx, mvpy;
+    h264_mvp(enc, mbx, mby, &mvpx, &mvpy);
+    hw_ue(w, 0u); /* mb_type: P_L0_16x16 */
+    hw_se(w, plan->mvx - mvpx);
+    hw_se(w, plan->mvy - mvpy);
+    hw_ue(w, h264_cbp_code(plan->cbp_luma |
+                               (plan->chroma.cbp_chroma << 4),
+                           0));
+    if (plan->cbp_luma != 0 || plan->chroma.cbp_chroma != 0)
+        hw_se(w, 0); /* mb_qp_delta */
+    h264_write_luma_blocks_full(enc, w, plan, mbx, mby);
+    h264_write_chroma_residual(enc, w, &plan->chroma, mbx, mby);
+}
+
+/* Encode one macroblock of a P picture: try P_Skip (when the
+ * skip-derived vector predicts the block exactly), P_L0_16x16 at the
+ * estimated vector, and the intra paths; keep the RD winner.
+ * *skip_run accumulates consecutive skips for the caller. */
+static void h264_encode_mb_p(RinMediaH264EncoderV1* enc, H264Writer* w,
+                             const H264Frame* frame, int mbx, int mby,
+                             uint32_t* skip_run)
+{
+    H264MbSnapshot snap;
+    H264Writer cw;
+    H264MbPlan plan;
+    int64_t best_cost = -1, cost;
+    int best_kind = 0; /* 0 = inter, 1 = skip, 2 = intra */
+    int mvpx, mvpy, mvx = 0, mvy = 0, smvx, smvy;
+    int have_skip = 0;
+    h264_mvp(enc, mbx, mby, &mvpx, &mvpy);
+    h264_skip_mv(enc, mbx, mby, &smvx, &smvy);
+    h264_mb_snapshot_take(enc, &snap, mbx, mby);
+    /* P_Skip trial: legal only when the prediction at the derived
+     * vector quantizes to an all-zero residual. */
+    if (h264_mb_inter_plan(enc, frame, mbx, mby, smvx, smvy, &plan)) {
+        have_skip = 1;
+        /* A skipped macroblock costs only its share of the
+         * mb_skip_run code (about a bit or two amortised). */
+        best_cost = h264_rd_cost_bits(h264_mb_sse(enc, frame, mbx, mby),
+                                      2, (int)enc->qp);
+        best_kind = 1;
+    }
+    h264_mb_snapshot_restore(enc, &snap, mbx, mby);
+    /* Inter trial at the estimated vector. */
+    h264_motion_estimate(enc, frame, mbx, mby, mvpx, mvpy, &mvx, &mvy);
+    h264_mb_inter_plan(enc, frame, mbx, mby, mvx, mvy, &plan);
+    memset(&cw, 0, sizeof(cw));
+    h264_write_mb_inter(enc, &cw, &plan, mbx, mby);
+    cost = h264_rd_cost_bits(h264_mb_sse(enc, frame, mbx, mby),
+                             h264_writer_bits(&cw), (int)enc->qp);
+    if (best_cost < 0 || cost < best_cost) {
+        best_cost = cost;
+        best_kind = 0;
+    }
+    h264_mb_snapshot_restore(enc, &snap, mbx, mby);
+    /* Intra trial (the configured intra policy, as in I pictures). */
+    memset(&cw, 0, sizeof(cw));
+    h264_encode_mb_intra(enc, &cw, frame, mbx, mby, 1);
+    cost = h264_rd_cost_bits(h264_mb_sse(enc, frame, mbx, mby),
+                             h264_writer_bits(&cw), (int)enc->qp);
+    if (cost < best_cost) {
+        best_cost = cost;
+        best_kind = 2;
+    }
+    h264_mb_snapshot_restore(enc, &snap, mbx, mby);
+    if (best_kind == 1) {
+        /* Rebuild the skip reconstruction (identical to the trial's)
+         * and count the macroblock as skipped. */
+        h264_mb_inter_plan(enc, frame, mbx, mby, smvx, smvy, &plan);
+        enc->mb_kind[mby * (int)enc->mb_width + mbx] = 2u;
+        if (w->out != NULL) enc->stat_mb_skip++;
+        (*skip_run)++;
+        (void)have_skip;
+        return;
+    }
+    /* mb_skip_run precedes every non-skipped macroblock in a
+     * P slice, including when it is zero: the decoder reads it
+     * unconditionally before each coded macroblock. */
+    hw_ue(w, *skip_run);
+    *skip_run = 0;
+    if (best_kind == 0) {
+        h264_mb_inter_plan(enc, frame, mbx, mby, mvx, mvy, &plan);
+        h264_write_mb_inter(enc, w, &plan, mbx, mby);
+        if (w->out != NULL) enc->stat_mb_inter++;
+    } else {
+        h264_encode_mb_intra(enc, w, frame, mbx, mby, 1);
     }
 }
 
@@ -1594,6 +2198,29 @@ static void h264_write_slice_header(RinMediaH264EncoderV1* enc,
                      * reconstruction, which the tests rely on. */
 }
 
+static void h264_write_slice_header_p(RinMediaH264EncoderV1* enc,
+                                      H264Writer* w, uint32_t frame_num)
+{
+    hw_nal_begin(w, 3, 1); /* non-IDR slice, reference picture */
+    hw_ue(w, 0u);          /* first_mb_in_slice */
+    hw_ue(w, 0u);          /* slice_type: P */
+    hw_ue(w, 0u);          /* pic_parameter_set_id */
+    hw_u(w, frame_num, 4); /* frame_num (log2_max_frame_num = 4) */
+    /* pic_order_cnt_type == 2: no POC fields. */
+    hw_u(w, 0u, 1); /* num_ref_idx_active_override_flag: the PPS
+                     * value (one active reference) stands */
+    hw_u(w, 0u, 1); /* ref_pic_list_reordering_flag_l0 */
+    /* dec_ref_pic_marking for a non-IDR picture is only the
+     * adaptive flag: 0 selects the sliding window over the single
+     * reference (the no_output / long_term flags exist only in IDR
+     * slice headers). */
+    hw_u(w, 0u, 1); /* adaptive_ref_pic_marking_mode_flag = 0 */
+    hw_se(w, 0);    /* slice_qp_delta */
+    hw_ue(w, 1u);   /* disable_deblocking_filter_idc = 1, as in the
+                     * I slices: decoder output == reconstruction */
+    (void)enc;
+}
+
 /* Public API */
 int rin_media_h264_encode_config_valid(
     const RinMediaH264EncodeConfigV1* config)
@@ -1611,11 +2238,8 @@ int rin_media_h264_encode_config_valid(
         return 0;
     if (config->intra_mode > 2u)
         return 0;
-    /* Inter (P-picture) coding is the next slice's step; until it
-     * lands, an IDR interval above 1 is rejected here rather than
-     * silently ignored. */
-    if (config->idr_interval > 1u)
-        return 0;
+    /* Any IDR interval is meaningful: 0/1 = all-IDR, N >= 2 = P
+     * pictures between IDRs (frame_num wraps at 16 either way). */
     for (i = 0; i < sizeof(config->reserved1) / sizeof(uint32_t); ++i)
         if (config->reserved1[i] != 0u) return 0;
     return 1;
@@ -1724,15 +2348,40 @@ int rin_media_h264_encode_frame(
     frame.v = plane_v;
     frame.stride_v = stride_v;
     /* Pass 0 counts the exact access-unit size without touching the
-     * caller's buffer; pass 1 stores it. Intra-only coding makes the
-     * two passes bit-identical (no inter-frame state is read), and the
-     * stream-visible state (idr_pic_id, statistics) advances only on
-     * success. */
+     * caller's buffer; pass 1 stores it. Both passes read the same
+     * reference planes and rebuild the same reconstruction, so they
+     * are bit-identical; stream-visible state (idr_pic_id, frame_num,
+     * statistics, the reference swap) advances only on success. */
     {
         uint32_t saved_stats[4] = {encoder->stat_mb_i16, encoder->stat_mb_i4,
                                    encoder->stat_mb_inter,
                                    encoder->stat_mb_skip};
         uint32_t saved_keyframe = encoder->last_keyframe;
+        int keyframe = 1;
+        uint32_t frame_num = 0;
+        if (encoder->idr_interval >= 2u && encoder->pic_count != 0u) {
+            keyframe =
+                (encoder->pic_count % encoder->idr_interval) == 0u;
+            if (!keyframe) {
+                /* Scene-cut rule: when the mean absolute luma
+                 * difference against the reference exceeds 32, an
+                 * IDR is forced -- inter prediction across a cut
+                 * wastes bits and propagates the wrong picture. */
+                uint64_t sad = 0;
+                uint32_t x, y;
+                for (y = 0; y < encoder->height; ++y)
+                    for (x = 0; x < encoder->width; ++x) {
+                        int d = (int)plane_y[y * stride_y + x] -
+                                (int)encoder->ref_y[y * encoder->width + x];
+                        sad += (uint64_t)(d < 0 ? -d : d);
+                    }
+                if (sad > 32ull * (uint64_t)encoder->width *
+                              (uint64_t)encoder->height)
+                    keyframe = 1;
+            }
+        }
+        if (!keyframe)
+            frame_num = (encoder->frame_num + 1u) & 15u;
         for (pass = 0; pass < 2; ++pass) {
             H264Writer w;
             uint32_t mbx, mby;
@@ -1743,13 +2392,24 @@ int rin_media_h264_encode_frame(
             encoder->stat_mb_i4 = 0;
             encoder->stat_mb_inter = 0;
             encoder->stat_mb_skip = 0;
-            h264_write_sps(encoder, &w);
-            h264_write_pps(encoder, &w);
-            h264_write_slice_header(encoder, &w);
-            for (mby = 0; mby < encoder->mb_height; ++mby)
-                for (mbx = 0; mbx < encoder->mb_width; ++mbx)
-                    h264_encode_mb_intra(encoder, &w, &frame, (int)mbx,
-                                         (int)mby, 0);
+            if (keyframe) {
+                h264_write_sps(encoder, &w);
+                h264_write_pps(encoder, &w);
+                h264_write_slice_header(encoder, &w);
+                for (mby = 0; mby < encoder->mb_height; ++mby)
+                    for (mbx = 0; mbx < encoder->mb_width; ++mbx)
+                        h264_encode_mb_intra(encoder, &w, &frame, (int)mbx,
+                                             (int)mby, 0);
+            } else {
+                uint32_t skip_run = 0;
+                h264_write_slice_header_p(encoder, &w, frame_num);
+                for (mby = 0; mby < encoder->mb_height; ++mby)
+                    for (mbx = 0; mbx < encoder->mb_width; ++mbx)
+                        h264_encode_mb_p(encoder, &w, &frame, (int)mbx,
+                                         (int)mby, &skip_run);
+                if (skip_run != 0u)
+                    hw_ue(&w, skip_run); /* trailing skipped MBs */
+            }
             hw_rbsp_trailing(&w);
             if (pass == 0) {
                 if (w.bytes > output_capacity)
@@ -1760,9 +2420,24 @@ int rin_media_h264_encode_frame(
                 *bytes_written = w.bytes;
             }
         }
-        encoder->idr_pic_id = (encoder->idr_pic_id + 1u) & 0xffffu;
+        if (keyframe)
+            encoder->idr_pic_id = (encoder->idr_pic_id + 1u) & 0xffffu;
+        encoder->frame_num = frame_num;
         encoder->pic_count++;
-        encoder->last_keyframe = 1u;
+        encoder->last_keyframe = keyframe ? 1u : 0u;
+        /* The picture just reconstructed becomes the reference for
+         * the next one. */
+        {
+            uint8_t* ty = encoder->recon_y;
+            uint8_t* tu = encoder->recon_u;
+            uint8_t* tv = encoder->recon_v;
+            encoder->recon_y = encoder->ref_y;
+            encoder->recon_u = encoder->ref_u;
+            encoder->recon_v = encoder->ref_v;
+            encoder->ref_y = ty;
+            encoder->ref_u = tu;
+            encoder->ref_v = tv;
+        }
         return RIN_MEDIA_H264_ENCODE_OK;
     fail:
         encoder->stat_mb_i16 = saved_stats[0];
