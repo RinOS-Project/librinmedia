@@ -151,7 +151,7 @@ codec authority.
 | errors | Legacy APIs return status constants such as OK, data error, unsupported, and end-of-file. C++ methods return booleans or frame counts and expose last-error/cancellation state where declared. Callers must check results and stop use after failure. |
 | ABI stability | C headers provide source-level C interfaces with packed structures; C++ classes follow compiler and standard-library ABI. No general cross-version binary ABI promise is published. |
 | security | Treat media as untrusted. Use authenticated File Portal descriptors for the modern pipeline, enforce service authorization at the boundary, bound decode output, and do not pass arbitrary paths or shared-memory names as authority. |
-| build | The C++ session/service layer is built through the owning RinOS media targets and their configured FFmpeg dependencies. The allocation-free C surface (container inspect, PCM, FLAC, AAC inspect, capabilities, H.264 encode) also builds standalone with the top-level `CMakeLists.txt` (`cmake -S . -B build && cmake --build build`), producing the `rinmedia` static library with no dependency beyond libc/libm. |
+| build | The C++ session/service layer is built through the owning RinOS media targets and their configured FFmpeg dependencies. The allocation-free C surface (container inspect, PCM, FLAC, AAC inspect, capabilities, H.264 encode, MP4 mux) also builds standalone with the top-level `CMakeLists.txt` (`cmake -S . -B build && cmake --build build`), producing the `rinmedia` static library with no dependency beyond libc/libm. |
 | test | The standalone C build runs its checks with CTest (`ctest --test-dir build`). The C++ layer is validated through the media, audio, and session targets in the consuming RinOS build. |
 
 `rinmedia_aac.h` provides a public, allocation-free MPEG-4 AudioSpecificConfig
@@ -205,6 +205,25 @@ service, or hardware ownership. Conformance of the emitted streams
 was validated against a reference H.264 decoder on this host
 (2026-12-06): flat, gradient, checkerboard, textured, and mixed
 frames at QP 0–51 decode without error concealment.
+
+`rinmedia_mp4_mux.h` provides an original, allocation-free MP4
+(ISO-BMFF) writer for a single H.264 video track, pairing with the
+encoder above. MP4 was chosen over Matroska because this library's
+reader is table-driven for MP4 (stsz/stts/stsc/stco/stss), so the
+writer's output round-trips through `rin_media_container_inspect` /
+`rin_media_container_index_packets` unchanged. Access units are
+converted from Annex B to AVCC samples (parameter sets move into the
+avcC record and are stripped from samples; a `colr` nclc box records
+BT.709 colour), samples are appended by the caller to its own media
+blob, and `rin_media_mp4_mux_finish()` assembles ftyp + mdat + moov
+failure-atomically into a caller-owned span. Scope: one video track,
+DTS-order samples with PTS == DTS and caller-supplied durations, at
+most 256 samples (the reader's packet bound). Audio tracks,
+composition offsets, and fragmented MP4 are explicit unsupported
+boundaries. Validated on this host (2026-12-06): a 30-frame 64x64
+sequence round-trips through the library's own inspect/index with
+exact sizes, timestamps, and keyframe flags, and ffprobe/ffmpeg
+8.1.2 probe and decode the file with zero errors.
 
 The legacy `rinwav.h` S16 reader sign-extends 24-bit PCM before its bounded
 8-bit downshift and rejects non-finite IEEE float samples before conversion;
