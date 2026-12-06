@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.16)
+project(librinmedia C)
+
+# Standalone build for the allocation-free C surface of librinmedia.
+# The C++ session/service layer is intentionally not part of this
+# target: it is built by the owning RinOS media targets with their
+# configured runtime and FFmpeg dependencies. This target exists so
+# the portable C codecs and container helpers can be built and
+# tested on any host toolchain.
+add_library(rinmedia STATIC
+    rinmedia_aac.c
+    rinmedia_capabilities.c
+    rinmedia_demux.c
+    rinmedia_flac.c
+    rinmedia_h264_encode.c
+    rinmedia_pcm.c
+)
+target_include_directories(rinmedia PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(rinmedia PUBLIC c_std_11)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(test_h264_encode tests/test_h264_encode.c)
+    target_link_libraries(test_h264_encode PRIVATE rinmedia)
+    add_test(NAME h264_encode COMMAND test_h264_encode)
+endif()

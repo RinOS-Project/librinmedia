@@ -151,8 +151,8 @@ codec authority.
 | errors | Legacy APIs return status constants such as OK, data error, unsupported, and end-of-file. C++ methods return booleans or frame counts and expose last-error/cancellation state where declared. Callers must check results and stop use after failure. |
 | ABI stability | C headers provide source-level C interfaces with packed structures; C++ classes follow compiler and standard-library ABI. No general cross-version binary ABI promise is published. |
 | security | Treat media as untrusted. Use authenticated File Portal descriptors for the modern pipeline, enforce service authorization at the boundary, bound decode output, and do not pass arbitrary paths or shared-memory names as authority. |
-| build | Build through the owning RinOS media targets and their configured FFmpeg dependencies. No standalone build/install command is documented. |
-| test | No standalone test command is documented. Validate through the media, audio, and session targets in the consuming RinOS build. |
+| build | The C++ session/service layer is built through the owning RinOS media targets and their configured FFmpeg dependencies. The allocation-free C surface (container inspect, PCM, FLAC, AAC inspect, capabilities, H.264 encode) also builds standalone with the top-level `CMakeLists.txt` (`cmake -S . -B build && cmake --build build`), producing the `rinmedia` static library with no dependency beyond libc/libm. |
+| test | The standalone C build runs its checks with CTest (`ctest --test-dir build`). The C++ layer is validated through the media, audio, and session targets in the consuming RinOS build. |
 
 `rinmedia_aac.h` provides a public, allocation-free MPEG-4 AudioSpecificConfig
 inspect for AAC owners. It accepts at most 32 bytes, resolves the bounded
@@ -189,6 +189,22 @@ publishes at most `RIN_MEDIA_FLAC_MAX_OUTPUT_SAMPLES` interleaved samples.
 Each extent and decoded frame remains bounded by the limits above, and a
 duration mismatch or output shortage clears the complete destination before
 returning failure.
+
+`rinmedia_h264_encode.h` provides an original, allocation-free H.264
+encoder for the subset RinOS needs where the configured FFmpeg profile
+cannot provide one for license reasons. It emits Baseline-profile
+(level 3.0) Annex B access units — SPS, PPS, and one IDR slice per
+picture — for 8-bit 4:2:0 frames whose dimensions are multiples of 16,
+up to 1920x1088, at a fixed QP. Every picture is an IDR I picture coded
+with Intra_16x16 prediction and CAVLC; inter prediction, CABAC, and
+interlaced content are outside this subset and are not approximated.
+State lives in caller-owned scratch sized by
+`rin_media_h264_encode_scratch_size()`, output spans are
+failure-atomic, and the encoder takes no filesystem, descriptor,
+service, or hardware ownership. Conformance of the emitted streams
+was validated against a reference H.264 decoder on this host
+(2026-12-06): flat, gradient, checkerboard, textured, and mixed
+frames at QP 0–51 decode without error concealment.
 
 The legacy `rinwav.h` S16 reader sign-extends 24-bit PCM before its bounded
 8-bit downshift and rejects non-finite IEEE float samples before conversion;
