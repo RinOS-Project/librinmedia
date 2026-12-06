@@ -26,12 +26,17 @@ extern "C" {
  *    transient (pre-echo) instead of corrupting the signal; callers
  *    needing transient fidelity should treat this as a known limit.
  *  - No TNS, no PNS, no pulse data, no gain control, no LTP.
- *  - Spectral data uses Huffman codebook 11 only (with its escape
- *    sequences, so quantized magnitudes reach 4095), chosen per
- *    scalefactor band; silent bands use codebook 0. The remaining
- *    spectral codebooks are a bitrate optimisation, not a
- *    correctness gap: book 11 codes any coefficient pair, at some
- *    extra bits for small values.
+ *  - Spectral data uses the Huffman codebooks 1..11: each
+ *    scalefactor band selects, per frame, the legal book with the
+ *    lowest actual bit cost for its quantized values (the quad
+ *    books 1..4 for magnitudes up to 1/2, the pair books 5..10 for
+ *    magnitudes up to 4/7/12, book 11 with its escape sequences
+ *    beyond that, to 4095); silent bands use codebook 0. Book
+ *    selection is a bitrate optimisation, not a correctness
+ *    requirement -- book 11 alone codes any coefficient pair, at
+ *    some extra bits for small values -- but the small-value books
+ *    are what let dense spectra fit a useful quantization inside
+ *    the frame budget at all (see the README's measured SNRs).
  *  - Bit allocation is scalefactor-band energy based: each band's
  *    scalefactor targets a common peak quantized magnitude, bands
  *    whose peak is more than 60 dB below the frame peak (or below

@@ -218,12 +218,14 @@ The documented subset is deliberately constrained: long windows
 only (no short-window switching, so transients smear over the
 window instead of being coded sharply), no TNS/PNS/pulse/gain
 control, no mid/side or intensity stereo (the pair is coded as a
-common-window CPE with independent channels), one spectral Huffman
-codebook (book 11, whose table is the standard's normative
-constants, like the other tables in `rinmedia_aac_tables.h`), no
+common-window CPE with independent channels), no
 psychoacoustic model (scalefactor-band peak-based allocation), and
 no bit reservoir (every frame independently fits the configured
-per-channel bitrate). Decoded output lags the input by one frame
+per-channel bitrate). Spectral data uses all eleven spectral
+Huffman codebooks (whose tables are the standard's normative
+constants, like the other tables in `rinmedia_aac_tables.h`):
+each scalefactor band picks the legal book with the lowest actual
+bit cost for its quantized values. Decoded output lags the input by one frame
 (1024 samples), the usual MDCT framing delay; the header states
 the flush rule for non-multiple-of-1024 streams. Validated on this
 host (2026-12-06) against the FFmpeg 8.1.2 reference decoder: nine
@@ -233,13 +235,21 @@ non-multiple-of-1024 stream) all decode with zero errors and exact
 frame counts; per-channel SNR is 51.7 dB (1 kHz sine, 48 kHz
 stereo, 128 kbit/s per channel), 53.2 dB (stereo sine pair),
 44.8 dB (log sweep), 54.3 dB (full-scale), 33.6 dB (-60 dBFS
-sine, relative). Known quality limits of the subset, measured the
-same day: dense spectra are bitrate-starved by the single-codebook
-design — a -30 dBFS 23 Hz sawtooth pattern measures about 0 dB SNR
-at 128 kbit/s per channel (24.5 dB at the 288 kbit/s maximum) and
-white noise about 1.2 dB; a hard mid-signal truncation smears over
-the final frame before the cut. Small-value spectral codebooks are
-the known next quality step. ASan/UBSan runs of the standalone
+sine, relative). Dense spectra improved substantially when the
+small-value codebooks landed (measured 2026-12-06, same method):
+the -30 dBFS 23 Hz sawtooth pattern measures 10.6 dB SNR at
+128 kbit/s per channel (was about 0 dB with book 11 only;
+24.9 dB at the 288 kbit/s maximum; at 64 kbit/s per channel the
+frame budget still starves it to about 0 dB), white noise
+10.3 dB at 128 kbit/s (was 1.2 dB), and the click
+train 9.2 dB (was -0.4 dB; the remaining click error is the
+long-window smear, not bit starvation). The tonal signals above
+decode bit-identically to the book-11-only revision. Remaining
+known limits: no psychoacoustic model and no short windows, so
+dense spectra still sit well below a full encoder's figures
+(FFmpeg's own encoder measures 41.2 dB on the sawtooth pattern);
+a hard mid-signal truncation smears over the final frame before
+the cut. ASan/UBSan runs of the standalone
 test suite are clean.
 
 `rinmedia_mp4_mux.h` provides an original, allocation-free MP4

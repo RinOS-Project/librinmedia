@@ -218,10 +218,123 @@ static void compute_mdct(const RinMediaAacEncoderV1* enc,
 
 typedef struct AacChannelPlan {
     int32_t sf[64];      /* final scalefactor per band, -1 = zero band */
+    int cb[64];          /* chosen spectral codebook per band, 0 = zero */
     int last_nonzero;    /* last band index with coefficients, or -1 */
     size_t sf_bits;
     size_t spectral_bits;
 } AacChannelPlan;
+
+/* Spectral codebook descriptors for books 1..11. dim is the tuple
+ * size (4 for the quad books 1..4, 2 for the pair books), maxval
+ * the largest magnitude the book codes directly, range the index
+ * radix (2 * maxval + 1 for the signed books 1, 2, 5, 6, whose
+ * tuple index offsets each value by maxval; maxval + 1 for the
+ * unsigned books, whose tuple index carries magnitudes and whose
+ * nonzero coefficients carry one separate sign bit each). Book 11
+ * additionally escapes magnitudes >= 16. */
+typedef struct AacBook {
+    const uint32_t* code;
+    const uint8_t* bits;
+    uint8_t dim;
+    uint8_t is_unsigned;
+    uint8_t maxval;
+    uint8_t range;
+} AacBook;
+
+static const AacBook aac_books[12] = {
+    { NULL, NULL, 0, 0, 0, 0 },
+    { rin_aac_cb1_code, rin_aac_cb1_bits, 4, 0, 1, 3 },
+    { rin_aac_cb2_code, rin_aac_cb2_bits, 4, 0, 1, 3 },
+    { rin_aac_cb3_code, rin_aac_cb3_bits, 4, 1, 2, 3 },
+    { rin_aac_cb4_code, rin_aac_cb4_bits, 4, 1, 2, 3 },
+    { rin_aac_cb5_code, rin_aac_cb5_bits, 2, 0, 4, 9 },
+    { rin_aac_cb6_code, rin_aac_cb6_bits, 2, 0, 4, 9 },
+    { rin_aac_cb7_code, rin_aac_cb7_bits, 2, 1, 7, 8 },
+    { rin_aac_cb8_code, rin_aac_cb8_bits, 2, 1, 7, 8 },
+    { rin_aac_cb9_code, rin_aac_cb9_bits, 2, 1, 12, 13 },
+    { rin_aac_cb10_code, rin_aac_cb10_bits, 2, 1, 12, 13 },
+    { rin_aac_cb11_code, rin_aac_cb11_bits, 2, 1, 16, 17 }
+};
+
+/* Bit cost of one tuple under book `cb` (cb in 1..11), including
+ * sign bits (unsigned books) and escape sequences (book 11). The
+ * values are the band's quantized coefficients; legality (every
+ * magnitude within the book's direct range, or book 11) is the
+ * caller's responsibility. */
+static size_t aac_tuple_bits(int cb, const int16_t* q)
+{
+    const AacBook* book = &aac_books[cb];
+    uint32_t index = 0u;
+    size_t bits;
+    int j;
+    for (j = 0; j < book->dim; ++j) {
+        int v = q[j];
+        int m = v < 0 ? -v : v;
+        if (cb == 11) {
+            if (m > 16) m = 16;
+            index = index * book->range + (uint32_t)m;
+        } else if (book->is_unsigned) {
+            index = index * book->range + (uint32_t)m;
+        } else {
+            index = index * book->range + (uint32_t)(v + book->maxval);
+        }
+    }
+    bits = book->bits[index];
+    if (book->is_unsigned) {
+        for (j = 0; j < book->dim; ++j)
+            if (q[j] != 0) bits += 1u;
+    }
+    if (cb == 11) {
+        for (j = 0; j < book->dim; ++j) {
+            int m = q[j] < 0 ? -q[j] : q[j];
+            if (m >= 16) {
+                int e = 0;
+                while ((1 << (e + 1)) <= m) ++e;
+                bits += (size_t)(2 * e - 3);
+            }
+        }
+    }
+    return bits;
+}
+
+/* Cheapest legal spectral codebook for one scalefactor band of
+ * quantized coefficients [start, end), and its bit cost. A book is
+ * legal when the band's largest magnitude fits its direct range
+ * (book 11 always qualifies) and the band width is a multiple of
+ * the book's tuple size, so tuples never straddle a band boundary
+ * (sections are runs of same-book bands and every band offset in
+ * the 1024-line tables is a multiple of 4, so section-continuous
+ * grouping and per-band grouping coincide). The comparison uses
+ * the books' actual codeword lengths over the band's actual
+ * values -- this is a real per-band cost minimisation over all
+ * legal books, not a magnitude-only heuristic. */
+static int aac_choose_book(const int16_t* quant, int start, int end,
+                           size_t* cost_out)
+{
+    int max_magnitude = 0;
+    int best_cb = 11;
+    size_t best_cost = 0u;
+    int cb, k;
+    for (k = start; k < end; ++k) {
+        int m = quant[k] < 0 ? -quant[k] : quant[k];
+        if (m > max_magnitude) max_magnitude = m;
+    }
+    best_cost = (size_t)-1;
+    for (cb = 1; cb <= 11; ++cb) {
+        const AacBook* book = &aac_books[cb];
+        size_t cost = 0u;
+        if (cb != 11 && max_magnitude > book->maxval) continue;
+        if ((end - start) % book->dim != 0) continue;
+        for (k = start; k < end; k += book->dim)
+            cost += aac_tuple_bits(cb, quant + k);
+        if (cost < best_cost) {
+            best_cb = cb;
+            best_cost = cost;
+        }
+    }
+    *cost_out = best_cost;
+    return best_cb;
+}
 
 static int quantize_value(double x, double scale)
 {
@@ -321,7 +434,7 @@ static void analyse_channel(const RinMediaAacEncoderV1* enc,
     plan->sf_bits = 0u;
     plan->spectral_bits = 0u;
     for (b = 0; b < (int)enc->num_swb; ++b) {
-        if (!nonzero[b]) { plan->sf[b] = -1; continue; }
+        if (!nonzero[b]) { plan->sf[b] = -1; plan->cb[b] = 0; continue; }
         plan->sf[b] = raw_sf[b] + delta;
         if (plan->sf[b] < 0) plan->sf[b] = 0;
         if (plan->sf[b] > 255) plan->sf[b] = 255;
@@ -352,6 +465,7 @@ static void analyse_channel(const RinMediaAacEncoderV1* enc,
             }
             if (!any) {
                 plan->sf[b] = -1;
+                plan->cb[b] = 0;
                 continue;
             }
             plan->last_nonzero = b;
@@ -362,26 +476,10 @@ static void analyse_channel(const RinMediaAacEncoderV1* enc,
                 plan->sf_bits += rin_aac_sf_bits[diff + 60];
             }
             prev_sf = plan->sf[b];
-            for (k = start; k < end; k += 2) {
-                int q0 = quant[k];
-                int q1 = quant[k + 1];
-                int m0 = q0 < 0 ? -q0 : q0;
-                int m1 = q1 < 0 ? -q1 : q1;
-                int c0 = m0 > 16 ? 16 : m0;
-                int c1 = m1 > 16 ? 16 : m1;
-                plan->spectral_bits += rin_aac_cb11_bits[c0 * 17 + c1];
-                if (q0 != 0) plan->spectral_bits += 1u;
-                if (q1 != 0) plan->spectral_bits += 1u;
-                if (m0 >= 16) {
-                    int e = 0;
-                    while ((1 << (e + 1)) <= m0) ++e;
-                    plan->spectral_bits += (size_t)(2 * e - 3);
-                }
-                if (m1 >= 16) {
-                    int e = 0;
-                    while ((1 << (e + 1)) <= m1) ++e;
-                    plan->spectral_bits += (size_t)(2 * e - 3);
-                }
+            {
+                size_t cost = 0u;
+                plan->cb[b] = aac_choose_book(quant, start, end, &cost);
+                plan->spectral_bits += cost;
             }
         }
     }
@@ -393,10 +491,9 @@ static size_t section_bits(const AacChannelPlan* plan, int max_sfb)
     size_t bits = 0u;
     int b = 0;
     while (b < max_sfb) {
-        int cb = plan->sf[b] >= 0 ? 11 : 0;
+        int cb = plan->cb[b];
         int run = 1;
-        while (b + run < max_sfb &&
-               (plan->sf[b + run] >= 0 ? 11 : 0) == cb)
+        while (b + run < max_sfb && plan->cb[b + run] == cb)
             ++run;
         bits += 4u + 5u * (size_t)(run / 31 + 1);
         b += run;
@@ -426,11 +523,10 @@ static void write_section(AacBitWriter* bw, const AacChannelPlan* plan,
 {
     int b = 0;
     while (b < max_sfb) {
-        int cb = plan->sf[b] >= 0 ? 11 : 0;
+        int cb = plan->cb[b];
         int run = 1;
         int left;
-        while (b + run < max_sfb &&
-               (plan->sf[b + run] >= 0 ? 11 : 0) == cb)
+        while (b + run < max_sfb && plan->cb[b + run] == cb)
             ++run;
         bw_put(bw, (uint32_t)cb, 4u);
         left = run;
@@ -498,20 +594,39 @@ static void write_channel(const RinMediaAacEncoderV1* enc, uint32_t ch,
     bw_put(bw, 0u, 1u); /* tns_data_present */
     bw_put(bw, 0u, 1u); /* gain_control_data_present */
     for (b = 0; b < (int)enc->num_swb; ++b) {
+        const AacBook* book;
+        int cb;
         if (plan->sf[b] < 0) continue;
-        for (k = swb[b]; k < swb[b + 1]; k += 2) {
-            int q0 = quant[k];
-            int q1 = quant[k + 1];
-            int m0 = q0 < 0 ? -q0 : q0;
-            int m1 = q1 < 0 ? -q1 : q1;
-            int c0 = m0 > 16 ? 16 : m0;
-            int c1 = m1 > 16 ? 16 : m1;
-            bw_put(bw, rin_aac_cb11_code[c0 * 17 + c1],
-                   rin_aac_cb11_bits[c0 * 17 + c1]);
-            if (q0 != 0) bw_put(bw, q0 < 0 ? 1u : 0u, 1u);
-            if (q1 != 0) bw_put(bw, q1 < 0 ? 1u : 0u, 1u);
-            if (m0 >= 16) write_escape(bw, m0);
-            if (m1 >= 16) write_escape(bw, m1);
+        cb = plan->cb[b];
+        book = &aac_books[cb];
+        for (k = swb[b]; k < swb[b + 1]; k += book->dim) {
+            const int16_t* q = quant + k;
+            uint32_t index = 0u;
+            int j;
+            for (j = 0; j < book->dim; ++j) {
+                int v = q[j];
+                int m = v < 0 ? -v : v;
+                if (cb == 11) {
+                    if (m > 16) m = 16;
+                    index = index * book->range + (uint32_t)m;
+                } else if (book->is_unsigned) {
+                    index = index * book->range + (uint32_t)m;
+                } else {
+                    index = index * book->range +
+                            (uint32_t)(v + book->maxval);
+                }
+            }
+            bw_put(bw, book->code[index], book->bits[index]);
+            if (book->is_unsigned) {
+                for (j = 0; j < book->dim; ++j)
+                    if (q[j] != 0) bw_put(bw, q[j] < 0 ? 1u : 0u, 1u);
+            }
+            if (cb == 11) {
+                for (j = 0; j < book->dim; ++j) {
+                    int m = q[j] < 0 ? -q[j] : q[j];
+                    if (m >= 16) write_escape(bw, m);
+                }
+            }
         }
     }
 }
