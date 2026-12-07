@@ -246,6 +246,7 @@ static int mp4_audio_entry_type(uint32_t type)
     case UINT32_C(0x6c70636d): /* lpcm */
     case UINT32_C(0x6970636d): /* ipcm */
     case UINT32_C(0x6d703461): /* mp4a */
+    case UINT32_C(0x664c6143): /* fLaC */
     case UINT32_C(0x72617720): /* raw  */
         return 1;
     default:
@@ -253,22 +254,64 @@ static int mp4_audio_entry_type(uint32_t type)
     }
 }
 
+/* Parse and validate one 34-byte FLAC STREAMINFO block body (the
+ * metadata block header is the caller's concern). Shared by the raw
+ * FLAC reader and the MP4 dfLa reader so both apply exactly the
+ * same acceptance rules: non-zero block-size range, a sample rate
+ * in (0, 384000], 1..8 channels, 4..32 bits per sample. The total
+ * sample count may legitimately be 0 (unknown). */
+static int flac_parse_streaminfo(const uint8_t* streaminfo,
+                                 uint32_t* sample_rate,
+                                 uint32_t* channel_count,
+                                 uint32_t* bits_per_sample,
+                                 uint64_t* total_samples)
+{
+    uint16_t min_block_size;
+    uint16_t max_block_size;
+    uint64_t packed;
+    if (!streaminfo || !sample_rate || !channel_count ||
+        !bits_per_sample || !total_samples)
+        return 0;
+    min_block_size = (uint16_t)(((uint16_t)streaminfo[0] << 8u) |
+                                streaminfo[1]);
+    max_block_size = (uint16_t)(((uint16_t)streaminfo[2] << 8u) |
+                                streaminfo[3]);
+    if (min_block_size == 0u || max_block_size == 0u ||
+        min_block_size > max_block_size)
+        return 0;
+    *sample_rate = ((uint32_t)streaminfo[10] << 12u) |
+                   ((uint32_t)streaminfo[11] << 4u) |
+                   ((uint32_t)streaminfo[12] >> 4u);
+    *channel_count = (((uint32_t)streaminfo[12] & 0x0eu) >> 1u) + 1u;
+    *bits_per_sample = ((((uint32_t)streaminfo[12] & 0x01u) << 4u) |
+                         ((uint32_t)streaminfo[13] >> 4u)) + 1u;
+    packed = read_be64(streaminfo + 10u);
+    *total_samples = packed & UINT64_C(0xfffffffff);
+    if (*sample_rate == 0u || *sample_rate > 384000u ||
+        *channel_count == 0u || *channel_count > 8u ||
+        *bits_per_sample < 4u || *bits_per_sample > 32u)
+        return 0;
+    return 1;
+}
+
 static int mp4_sample_entry(const uint8_t* data, size_t length,
                             uint32_t* codec_id, char* codec_name,
                             uint32_t* sample_rate, uint32_t* channel_count,
                             uint32_t* width, uint32_t* height,
-                            uint32_t* extradata_size, uint8_t* extradata)
+                            uint32_t* extradata_size, uint8_t* extradata,
+                            uint32_t* bits_per_sample)
 {
     uint32_t entry_size;
     if (!data || !codec_id || !codec_name || !sample_rate ||
         !channel_count || !width || !height || !extradata_size ||
-        !extradata || length < 8u)
+        !extradata || !bits_per_sample || length < 8u)
         return 0;
     *sample_rate = 0u;
     *channel_count = 0u;
     *width = 0u;
     *height = 0u;
     *extradata_size = 0u;
+    *bits_per_sample = 0u;
     memset(extradata, 0, RIN_MEDIA_DEMUX_MAX_EXTRADATA_BYTES);
     entry_size = read_be32(data);
     if (entry_size < 8u || entry_size > length ||
@@ -282,9 +325,65 @@ static int mp4_sample_entry(const uint8_t* data, size_t length,
         if (entry_size < 36u) return 1;
         *channel_count = ((uint32_t)data[24] << 8u) | data[25];
         *sample_rate = read_be32(data + 32u) >> 16u;
-        /* An mp4a entry's child boxes follow the 28 bytes of audio
-         * fields; the esds box among them is the codec
-         * configuration record. */
+        /* An audio entry's child boxes follow the 28 bytes of
+         * audio fields; for mp4a the esds box among them is the
+         * codec configuration record. */
+        if (*codec_id == UINT32_C(0x664c6143)) { /* fLaC */
+            /* A FLAC sample entry must carry a dfLa box whose
+             * first metadata block is the stream's STREAMINFO;
+             * the stream parameters come from the STREAMINFO
+             * alone (the entry's own channel/sample-size/rate
+             * fields are cross-checked when non-zero, never
+             * trusted). A missing, truncated or malformed dfLa
+             * fails the entry: the parameters are never guessed. */
+            uint32_t entry_channels = *channel_count;
+            uint32_t entry_rate = *sample_rate;
+            uint32_t entry_bps =
+                ((uint32_t)data[26] << 8u) | data[27];
+            int found_dfla = 0;
+            child = 36u;
+            while (child < entry_size) {
+                BoxView box;
+                if (!iso_box(data, entry_size, child, &box))
+                    return 0;
+                if (box.type == UINT32_C(0x64664c61)) { /* dfLa */
+                    const uint8_t* payload = data + box.payload;
+                    size_t payload_bytes = box.end - box.payload;
+                    uint32_t rate = 0u, channels = 0u, bps = 0u;
+                    uint64_t total = 0u;
+                    uint32_t block_length;
+                    if (found_dfla) return 0;
+                    found_dfla = 1;
+                    /* FullBox version/flags, then metadata block
+                     * headers (1 type/flag byte + 3 length bytes);
+                     * the first block must be STREAMINFO (type 0,
+                     * 34 bytes). */
+                    if (payload_bytes < 8u || payload[0] != 0u ||
+                        (payload[4] & 0x7fu) != 0u)
+                        return 0;
+                    block_length = ((uint32_t)payload[5] << 16u) |
+                                   ((uint32_t)payload[6] << 8u) |
+                                   (uint32_t)payload[7];
+                    if (block_length != 34u ||
+                        payload_bytes - 8u < 34u)
+                        return 0;
+                    if (!flac_parse_streaminfo(payload + 8u, &rate,
+                                               &channels, &bps,
+                                               &total))
+                        return 0;
+                    if ((entry_channels != 0u &&
+                         entry_channels != channels) ||
+                        (entry_rate != 0u && entry_rate != rate) ||
+                        (entry_bps != 0u && entry_bps != bps))
+                        return 0;
+                    *channel_count = channels;
+                    *sample_rate = rate;
+                    *bits_per_sample = bps;
+                }
+                child = box.end;
+            }
+            return found_dfla;
+        }
         if (*codec_id != UINT32_C(0x6d703461)) return 1;
         child = 36u;
         while (child < entry_size) {
@@ -440,7 +539,8 @@ static int mp4_find_track_fields(const uint8_t* data, size_t begin, size_t end,
                                   &track->channel_count,
                                   &track->width, &track->height,
                                   &track->extradata_size,
-                                  track->extradata))
+                                  track->extradata,
+                                  &track->bits_per_sample))
                 return 0;
         } else if (mp4_box_is_container(box.type) &&
                    !mp4_find_track_fields(data, box.payload, box.end, track,
@@ -1248,29 +1348,16 @@ static int flac_inspect(const uint8_t* data, size_t source_bytes,
             return RIN_MEDIA_DEMUX_INVALID;
         if ((block_header & 0x7fu) == 0u) {
             const uint8_t* streaminfo = data + offset;
-            uint64_t packed;
             if (found_streaminfo || block_size != 34u)
+                return RIN_MEDIA_DEMUX_INVALID;
+            if (!flac_parse_streaminfo(streaminfo, &sample_rate,
+                                       &channels, &bits_per_sample,
+                                       &total_samples))
                 return RIN_MEDIA_DEMUX_INVALID;
             min_block_size = (uint16_t)(((uint16_t)streaminfo[0] << 8u) |
                                         streaminfo[1]);
             max_block_size = (uint16_t)(((uint16_t)streaminfo[2] << 8u) |
                                         streaminfo[3]);
-            if (min_block_size == 0u || max_block_size == 0u ||
-                min_block_size > max_block_size)
-                return RIN_MEDIA_DEMUX_INVALID;
-            sample_rate = ((uint32_t)streaminfo[10] << 12u) |
-                          ((uint32_t)streaminfo[11] << 4u) |
-                          ((uint32_t)streaminfo[12] >> 4u);
-            channels = (((uint32_t)streaminfo[12] & 0x0eu) >> 1u) + 1u;
-            bits_per_sample = (((uint32_t)streaminfo[12] & 0x01u) << 4u) |
-                               ((uint32_t)streaminfo[13] >> 4u);
-            bits_per_sample += 1u;
-            packed = read_be64(streaminfo + 10u);
-            total_samples = packed & UINT64_C(0xfffffffff);
-            if (sample_rate == 0u || sample_rate > 384000u ||
-                channels == 0u || channels > 8u || bits_per_sample < 4u ||
-                bits_per_sample > 32u)
-                return RIN_MEDIA_DEMUX_INVALID;
             found_streaminfo = 1;
         }
         offset = block_end;
@@ -1287,6 +1374,9 @@ static int flac_inspect(const uint8_t* data, size_t source_bytes,
     output->tracks[0].codec_id = UINT32_C(0x664c6143); /* fLaC */
     output->tracks[0].time_scale = sample_rate;
     output->tracks[0].duration_ticks = total_samples;
+    output->tracks[0].sample_rate = sample_rate;
+    output->tracks[0].channel_count = channels;
+    output->tracks[0].bits_per_sample = bits_per_sample;
     memcpy(output->tracks[0].codec_name, "FLAC", 5u);
     output->track_count = 1u;
     output->time_scale = sample_rate;
@@ -1401,7 +1491,8 @@ static int flac_frame_header(const uint8_t* data, size_t source_bytes,
     channel_assignment = (uint8_t)(data[start + 3u] >> 4u);
     sample_size_code = (uint8_t)((data[start + 3u] >> 1u) & 0x07u);
     if (block_code == 0u || sample_rate_code == 15u ||
-        channel_assignment > 8u || sample_size_code == 3u)
+        channel_assignment > 10u || sample_size_code == 3u ||
+        sample_size_code == 7u)
         return 0;
     offset = start + 4u;
     if (!flac_utf8_number(data + offset, source_bytes - offset, &number,

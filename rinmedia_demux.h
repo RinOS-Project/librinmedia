@@ -80,6 +80,13 @@ typedef struct RinMediaDemuxTrackV1 {
      * caller can see the requirement without a silent truncation. */
     uint32_t extradata_size;
     uint8_t extradata[RIN_MEDIA_DEMUX_MAX_EXTRADATA_BYTES];
+    /* Appended: bits per sample for an audio track whose stream
+     * parameters the container carries explicitly -- a FLAC
+     * STREAMINFO, either bare (raw FLAC) or inside an MP4 fLaC
+     * sample entry's dfLa box. 0 when the container reader does
+     * not surface it; callers must treat 0 as "not reported",
+     * never as a value to guess from. */
+    uint32_t bits_per_sample;
 } RinMediaDemuxTrackV1;
 
 typedef struct RinMediaDemuxInfoV1 {
