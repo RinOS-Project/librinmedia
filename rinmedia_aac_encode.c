@@ -1304,9 +1304,11 @@ static int plan_max_sfb(const AacChannelPlan* plan)
  * in the harness (their shaped leakage-skirt filters measurably
  * hurt, up to -6 dB on a 1760 Hz tone) and off dense spectra at
  * generous bitrates (the sawtooth pattern at 288 kbit/s per
- * channel measures worse shaped than unshaped), while the same
- * pattern at 64-128 kbit/s per channel is bit-constrained and
- * improves by 4-8 dB.
+ * channel measures worse shaped than unshaped). The pattern at
+ * 64-128 kbit/s per channel is bit-constrained and passes this
+ * gate -- but see the slice-16 addendum below: engagement
+ * there turned out to hurt, which is why the gate no longer
+ * makes the final call on long frames.
  *
  * Window level (in tns_one_window), on the actual quantized
  * filter:
@@ -1322,7 +1324,33 @@ static int plan_max_sfb(const AacChannelPlan* plan)
  *    frame (measured: forcing those on destroyed the click
  *    train, 17.2 -> 2.7 dB). The filters that measurably help
  *    model a spectral envelope, at orders 3-5 and gains up to
- *    about 18 dB. */
+ *    about 18 dB.
+ *
+ * Slice 16 (2026-12-07) addendum: for AUTO long frames the gate
+ * above is now only an admission test. Per-frame diagnosis on
+ * the sawtooth pattern showed the realised gain is genuine
+ * (18.1 dB, order 5) yet engagement still cost about 15 dB end
+ * to end: the allocation's audibility gate is anchored to the
+ * frame peak, which lives in the unshaped low bands, so after
+ * whitening most of the TNS region's bands fall under the gate
+ * and are dropped -- and a dropped band costs its full
+ * original energy after the decoder's synthesis filter, error
+ * no downstream stage can repair (the shaped-domain error
+ * understates the decoded error by about 22 dB on those
+ * frames). Whether the unshaped path's own dominant error is
+ * repaired downstream (M/S budget concentration, allocation
+ * refinement) is not predictable at the gate. So when a filter
+ * engages on an AUTO long frame, encode_raw runs the full
+ * allocation pipeline for BOTH the shaped and the unshaped
+ * candidate and keeps the one with the lower decoded-domain
+ * error (decoded_error_long: dequantise, undo the M/S
+ * rotation, run the decoder's own inverse-TNS synthesis).
+ * Short frames keep the gate's decision unchanged, and the
+ * off / force-on modes are untouched. Measured effect: pattern
+ * AUTO 25.24 -> 43.37 dB at 128 kbit/s per channel and
+ * 22.34 -> 24.93 at 64 (TNS-off scores 43.37 / 25.31), with
+ * the rates where shaping genuinely wins (pattern at 32-48k,
+ * starved mono at 64k) keeping their shaped frames. */
 #define AAC_TNS_GAIN_MIN_DB 2.5
 #define AAC_TNS_GAIN_MAX_DB 20.0
 #define AAC_TNS_ORDER_MIN 3
@@ -2788,6 +2816,109 @@ static double frame_error(const RinMediaAacEncoderV1* enc,
     return err;
 }
 
+/* Decoded-domain spectral error of a finished long-frame
+ * allocation, measured against the frame's original (pre-TNS)
+ * spectra: dequantize the transmitted spectra, undo the M/S
+ * rotation on M/S bands, run the decoder's all-pole TNS
+ * synthesis over its region (zero state at the region start,
+ * the end clamped by max_sfb and the standard's per-rate TNS
+ * band limit, exactly as the decoder clamps it), and sum the
+ * squared error against the original spectra. A PNS band
+ * contributes twice its original band energy (the decoder's
+ * independent realisation), the model frame_error uses.
+ *
+ * Neither candidate's own spectral domain predicts this
+ * number: on the dense sawtooth pattern the shaped allocation's
+ * error measured in the shaped domain understates the decoded
+ * error by about 22 dB, because a band the shaped allocation
+ * drops costs only its small whitened energy in the shaped
+ * domain but its full original energy once the synthesis
+ * filter is applied (a zero residual synthesises to zero).
+ * The automatic TNS choice in encode_raw therefore compares
+ * the shaped and unshaped candidates with this measure after
+ * both have run the full allocation pipeline. */
+static double decoded_error_long(const RinMediaAacEncoderV1* enc,
+                                 const AacChannelPlan plans[2],
+                                 const AacMsPlan* ms,
+                                 const AacTnsPlan tns[2],
+                                 int max_sfb,
+                                 const double orig[2][1024])
+{
+    const uint16_t* swb =
+        rin_aac_swb_offset_1024[rin_aac_swb_table_for_index[
+            enc->sampling_index]];
+    double recon[2][1024];
+    double total = 0.0;
+    uint32_t ch;
+    int b, k, i, j;
+    for (ch = 0u; ch < enc->channels; ++ch) {
+        const AacChannelPlan* plan = &plans[ch];
+        for (b = 0; b < (int)enc->num_swb; ++b)
+            for (k = swb[b]; k < swb[b + 1]; ++k) {
+                double q = (double)enc->quant[ch][k];
+                recon[ch][k] =
+                    (plan->sf[b] < 0 ||
+                     plan->cb[b] == AAC_NOISE_HCB || q == 0.0)
+                        ? 0.0
+                        : (q > 0.0 ? 1.0 : -1.0) *
+                              pow(fabs(q), 4.0 / 3.0) *
+                              pow(2.0, 0.25 * (double)plan->sf[b]) /
+                              AAC_QUANT_REF;
+            }
+    }
+    if (enc->channels == 2u && ms->any) {
+        for (b = 0; b < (int)enc->num_swb; ++b) {
+            if (!ms->used[b]) continue;
+            for (k = swb[b]; k < swb[b + 1]; ++k) {
+                double m = recon[0][k], s = recon[1][k];
+                recon[0][k] = m + s;
+                recon[1][k] = m - s;
+            }
+        }
+    }
+    for (ch = 0u; ch < enc->channels; ++ch) {
+        const AacChannelPlan* plan = &plans[ch];
+        double e = 0.0;
+        if (tns[ch].present && tns[ch].win[0].order > 0) {
+            const AacTnsFilterPlan* f = &tns[ch].win[0];
+            double par[AAC_TNS_ORDER_LONG];
+            double lpc[AAC_TNS_ORDER_LONG];
+            int end_band = (int)enc->num_swb;
+            int top = rin_aac_tns_max_bands_1024[enc->sampling_index];
+            int start, end;
+            for (i = 0; i < f->order; ++i)
+                par[i] = rin_aac_tns_coef_4[f->idx[i]];
+            tns_step_up(par, f->order, lpc);
+            if (max_sfb < end_band) end_band = max_sfb;
+            if (top < end_band) end_band = top;
+            start = swb[(int)enc->num_swb - f->length];
+            end = swb[end_band];
+            for (i = start; i < end; ++i) {
+                double acc = recon[ch][i];
+                int up = i - start < f->order ? i - start : f->order;
+                for (j = 1; j <= up; ++j)
+                    acc -= lpc[j - 1] * recon[ch][i - j];
+                recon[ch][i] = acc;
+            }
+        }
+        for (b = 0; b < (int)enc->num_swb; ++b) {
+            if (plan->cb[b] == AAC_NOISE_HCB) {
+                double be = 0.0;
+                for (k = swb[b]; k < swb[b + 1]; ++k)
+                    be += orig[ch][k] * orig[ch][k];
+                e += 2.0 * be;
+                continue;
+            }
+            for (k = swb[b]; k < swb[b + 1]; ++k) {
+                double d = orig[ch][k] - recon[ch][k];
+                e += d * d;
+            }
+        }
+        total += e;
+    }
+    return total;
+}
+
 /* ---- allocation refinement (local descent) ----
  *
  * The bisection above chooses one global scalefactor offset for
@@ -3365,6 +3496,198 @@ static void run_ms_stage(RinMediaAacEncoderV1* enc,
     }
 }
 
+/* The allocation stages that follow a frame's TNS decision:
+ * PNS substitution, the M/S stage, the PNS underspend fallback
+ * and the allocation refinement, run on the encoder's current
+ * spectra and working allocation (plans, with *delta_io /
+ * *max_sfb_io carrying the allocation in and out). Extracted
+ * from encode_raw so the automatic TNS choice can run them for
+ * both the shaped and the unshaped candidate and keep the
+ * better one; a single run is exactly the behaviour the code
+ * had inline. On entry *ms is zeroed and *pns_active_io is 0. */
+static void run_frame_stages(RinMediaAacEncoderV1* enc,
+                             AacChannelPlan plans[2],
+                             const AacTnsPlan tns[2],
+                             int is_short, size_t budget_bits,
+                             size_t refine_budget_bits,
+                             const AacPnsElig elig[2],
+                             int* delta_io, int* max_sfb_io,
+                             AacMsPlan* ms, AacPnsPlan pns[2],
+                             int* pns_active_io)
+{
+    double saved_spec[2][1024];
+    size_t saved_bits;
+    int delta = *delta_io;
+    int max_sfb = *max_sfb_io;
+    int pns_active = 0;
+    uint32_t ch;
+
+    /* Snapshot of the pre-PNS spectra and frame size for the
+     * underspend fallback below. */
+    {
+        uint32_t c2;
+        for (c2 = 0u; c2 < enc->channels; ++c2)
+            memcpy(saved_spec[c2], enc->spectrum[c2],
+                   sizeof saved_spec[c2]);
+    }
+    saved_bits = (frame_bits(enc, plans, max_sfb, NULL) + 7u) &
+                 ~(size_t)7u;
+
+    /* Perceptual noise substitution: decided per channel on
+     * the working allocation -- the automatic gate measures
+     * each flat band's coded quality there -- and before M/S,
+     * so the two tools partition the frame's bands (they are
+     * mutually exclusive per band). When any band is
+     * substituted the allocation is re-run with the PNS plans
+     * so the noise chain's bits are charged to the same frame
+     * budget and the freed spectral budget is redistributed. */
+    if (enc->pns_mode != RIN_MEDIA_AAC_PNS_OFF) {
+        decide_pns(enc, plans, is_short, elig, budget_bits, pns);
+        pns_active = pns[0].any ||
+                     (enc->channels == 2u && pns[1].any);
+        if (pns_active) {
+            delta = bisect_frame(enc, is_short, tns, NULL, pns,
+                                 budget_bits, 0.0, plans, &max_sfb);
+            /* A substituted band's cost does not depend on the
+             * allocation offset, so at a starved budget the
+             * offset search alone cannot guarantee the fit:
+             * un-substitute from the top until the byte-rounded
+             * frame fits. The loop terminates at the latest
+             * with the pre-PNS frame, which fits by the
+             * search's own guarantee. */
+            while (((frame_bits(enc, plans, max_sfb, NULL) + 7u) &
+                    ~7u) > budget_bits) {
+                int removed = 0;
+                for (ch = 0u; ch < enc->channels; ++ch)
+                    removed |= pns_drop_highest(enc, &pns[ch],
+                                                is_short);
+                if (!removed) break;
+                pns_active = pns[0].any ||
+                             (enc->channels == 2u && pns[1].any);
+                delta = bisect_frame(enc, is_short, tns, NULL,
+                                     pns_active ? pns : NULL,
+                                     budget_bits, 0.0, plans,
+                                     &max_sfb);
+            }
+        }
+    }
+
+    /* Mid/side stereo: decided on the (possibly TNS-shaped)
+     * spectra at the working allocation, because the decoder
+     * reconstructs L/R from M/S before applying its TNS
+     * synthesis filters -- the transmitted TNS data describes
+     * the L/R shaping, and the M/S transform applies to the
+     * shaped spectra. When a band chooses M/S the spectra are
+     * replaced band-wise and the allocation is re-run exactly
+     * on the hybrid spectra, with the mask bits charged to the
+     * same frame budget. When no band chooses M/S (or M/S is
+     * off) the spectra and plans are untouched, so the output
+     * is bit-identical to the pre-MS encoder. */
+    run_ms_stage(enc, plans, tns, is_short, budget_bits,
+                 pns_active ? pns : NULL, &delta, &max_sfb, ms);
+
+    /* PNS underspend fallback (automatic mode only; force
+     * mode means what it says). The offset search assumes the
+     * frame size is non-increasing in the offset, but the
+     * allocation has cliffs (a one-step offset change can drop
+     * a whole set of similar bands at once), so a search can
+     * strand on a high offset whose frame spends little of
+     * the budget while a much lower offset would also fit.
+     * PNS adds a fixed cost (sections plus the noise chain)
+     * that can push the hybrid search over a cliff edge it
+     * would otherwise land inside -- measured on the -30 dBFS
+     * sawtooth pattern at 64 kbit/s per channel, whose first
+     * frame collapsed from 331 to 92 bytes (0.2 dB) with PNS
+     * while the M/S-only path spent 2647 of its 2730-bit
+     * budget at an offset 20 steps lower. When the PNS path
+     * both underspends the budget badly and spends less than
+     * the pre-PNS frame did, re-run the allocation and the
+     * M/S stage without PNS and keep whichever result has
+     * the lower measured distortion (frame_error; bit spend
+     * itself is no quality measure for noise, whose spectral
+     * coding spends more for the same perception, so purely
+     * efficient PNS frames -- whose distortion wins -- are
+     * untouched). */
+    if (pns_active && enc->pns_mode == RIN_MEDIA_AAC_PNS_AUTO) {
+        size_t final_bits = (frame_bits(enc, plans, max_sfb,
+                                        ms) + 7u) & ~(size_t)7u;
+        if (final_bits * 4u < budget_bits * 3u &&
+            final_bits < saved_bits) {
+            double err_pns = frame_error(enc, plans, is_short) *
+                             (ms->any ? 2.0 : 1.0);
+            double hyb_spec[2][1024];
+            AacMsPlan hyb_ms = *ms;
+            int hyb_delta = delta, hyb_msfb = max_sfb;
+            uint32_t c2;
+            for (c2 = 0u; c2 < enc->channels; ++c2)
+                memcpy(hyb_spec[c2], enc->spectrum[c2],
+                       sizeof hyb_spec[c2]);
+            for (c2 = 0u; c2 < enc->channels; ++c2)
+                memcpy(enc->spectrum[c2], saved_spec[c2],
+                       sizeof saved_spec[c2]);
+            memset(ms, 0, sizeof *ms);
+            delta = bisect_frame(enc, is_short, tns, NULL, NULL,
+                                 budget_bits, 0.0, plans, &max_sfb);
+            run_ms_stage(enc, plans, tns, is_short, budget_bits,
+                         NULL, &delta, &max_sfb, ms);
+            if (frame_error(enc, plans, is_short) *
+                    (ms->any ? 2.0 : 1.0) >= err_pns) {
+                /* The PNS path was better after all: restore
+                 * it (spectra, mask plan) and re-derive its
+                 * allocation exactly. */
+                double pair_peak = 0.0, pair_gate = 0.0;
+                int k;
+                for (c2 = 0u; c2 < enc->channels; ++c2)
+                    memcpy(enc->spectrum[c2], hyb_spec[c2],
+                           sizeof hyb_spec[c2]);
+                *ms = hyb_ms;
+                delta = hyb_delta;
+                max_sfb = hyb_msfb;
+                if (ms->any) {
+                    for (c2 = 0u; c2 < enc->channels; ++c2)
+                        for (k = 0; k < 1024; ++k) {
+                            double a = fabs(enc->spectrum[c2][k]);
+                            if (a > pair_peak) pair_peak = a;
+                        }
+                    pair_gate = pair_peak * AAC_GATE_REL;
+                }
+                delta = bisect_frame(enc, is_short, tns,
+                                     ms->any ? ms : NULL, pns,
+                                     budget_bits, pair_gate, plans,
+                                     &max_sfb);
+            } else {
+                pns_active = 0;
+            }
+        }
+    }
+
+    /* Allocation refinement: a local descent over per-band
+     * scalefactor steps on this final allocation (see the
+     * section above refine_allocation). It only ever moves
+     * within the frame budget the searches above guaranteed,
+     * so the reservoir accounting in encode_raw is unaffected.
+     * It is skipped on TNS-shaped frames: the descent's
+     * distortion is measured in the transmitted (shaped)
+     * spectral domain, but the decoder's inverse TNS filter
+     * re-weights each band's error by its own synthesis gain,
+     * so shaped-domain moves are not output-domain
+     * improvements -- measured on the sawtooth pattern at
+     * 128 kbit/s per channel, refining the shaped allocation
+     * cost 1.0 dB of output SNR while refining the same frame
+     * unshaped gained 1.9 dB. (The automatic TNS choice in
+     * encode_raw compares finished candidates in the decoded
+     * domain, so a shaped frame is never kept on the strength
+     * of its shaped-domain numbers.) */
+    if (!tns[0].present &&
+        (enc->channels == 1u || !tns[1].present))
+        refine_allocation(enc, plans, is_short, ms, max_sfb,
+                          refine_budget_bits);
+
+    *delta_io = delta;
+    *max_sfb_io = max_sfb;
+    *pns_active_io = pns_active;
+}
+
 static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
                       uint8_t* output, size_t output_capacity,
                       size_t* bytes_written)
@@ -3375,8 +3698,6 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
     AacPnsPlan pns[2];
     AacPnsElig elig[2];
     int pns_active = 0;
-    double saved_spec[2][1024];
-    size_t saved_bits = 0u;
     size_t budget_bits, hard_bits, avg_bits, reservoir_max;
     int max_sfb = 1;
     int delta;
@@ -3451,177 +3772,207 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
     }
     delta = bisect_frame(enc, is_short, tns, NULL, NULL,
                          budget_bits, 0.0, plans, &max_sfb);
-    if (enc->tns_mode == RIN_MEDIA_AAC_TNS_FORCE_ON ||
-        (enc->tns_mode == RIN_MEDIA_AAC_TNS_AUTO && delta > 0)) {
-        int engaged = 0;
-        for (ch = 0u; ch < enc->channels; ++ch) {
-            tns_plan_channel(enc, ch, is_short,
-                             enc->pns_mode != RIN_MEDIA_AAC_PNS_OFF
-                                 ? &elig[ch] : NULL,
-                             &tns[ch]);
-            if (tns[ch].present) engaged = 1;
-        }
-        if (engaged)
-            delta = bisect_frame(enc, is_short, tns, NULL, NULL,
-                                 budget_bits, 0.0, plans, &max_sfb);
-    }
-
-    /* Snapshot of the pre-PNS spectra and frame size for the
-     * underspend fallback below. */
     {
-        uint32_t c2;
-        for (c2 = 0u; c2 < enc->channels; ++c2)
-            memcpy(saved_spec[c2], enc->spectrum[c2],
-                   sizeof saved_spec[c2]);
-    }
-    saved_bits = (frame_bits(enc, plans, max_sfb, NULL) + 7u) &
-                 ~(size_t)7u;
-
-    /* Perceptual noise substitution: decided per channel on
-     * the working allocation -- the automatic gate measures
-     * each flat band's coded quality there -- and before M/S,
-     * so the two tools partition the frame's bands (they are
-     * mutually exclusive per band). When any band is
-     * substituted the allocation is re-run with the PNS plans
-     * so the noise chain's bits are charged to the same frame
-     * budget and the freed spectral budget is redistributed. */
-    if (enc->pns_mode != RIN_MEDIA_AAC_PNS_OFF) {
-        decide_pns(enc, plans, is_short, elig, budget_bits, pns);
-        pns_active = pns[0].any ||
-                     (enc->channels == 2u && pns[1].any);
-        if (pns_active) {
-            delta = bisect_frame(enc, is_short, tns, NULL, pns,
-                                 budget_bits, 0.0, plans, &max_sfb);
-            /* A substituted band's cost does not depend on the
-             * allocation offset, so at a starved budget the
-             * offset search alone cannot guarantee the fit:
-             * un-substitute from the top until the byte-rounded
-             * frame fits. The loop terminates at the latest
-             * with the pre-PNS frame, which fits by the
-             * search's own guarantee. */
-            while (((frame_bits(enc, plans, max_sfb, NULL) + 7u) &
-                    ~7u) > budget_bits) {
-                int removed = 0;
-                for (ch = 0u; ch < enc->channels; ++ch)
-                    removed |= pns_drop_highest(enc, &pns[ch],
-                                                is_short);
-                if (!removed) break;
-                pns_active = pns[0].any ||
-                             (enc->channels == 2u && pns[1].any);
-                delta = bisect_frame(enc, is_short, tns, NULL,
-                                     pns_active ? pns : NULL,
-                                     budget_bits, 0.0, plans,
-                                     &max_sfb);
-            }
-        }
-    }
-
-    /* Mid/side stereo: decided on the (possibly TNS-shaped)
-     * spectra at the working allocation, because the decoder
-     * reconstructs L/R from M/S before applying its TNS
-     * synthesis filters -- the transmitted TNS data describes
-     * the L/R shaping, and the M/S transform applies to the
-     * shaped spectra. When a band chooses M/S the spectra are
-     * replaced band-wise and the allocation is re-run exactly
-     * on the hybrid spectra, with the mask bits charged to the
-     * same frame budget. When no band chooses M/S (or M/S is
-     * off) the spectra and plans are untouched, so the output
-     * is bit-identical to the pre-MS encoder. */
-    run_ms_stage(enc, plans, tns, is_short, budget_bits,
-                 pns_active ? pns : NULL, &delta, &max_sfb, &ms);
-
-    /* PNS underspend fallback (automatic mode only; force
-     * mode means what it says). The offset search assumes the
-     * frame size is non-increasing in the offset, but the
-     * allocation has cliffs (a one-step offset change can drop
-     * a whole set of similar bands at once), so a search can
-     * strand on a high offset whose frame spends little of
-     * the budget while a much lower offset would also fit.
-     * PNS adds a fixed cost (sections plus the noise chain)
-     * that can push the hybrid search over a cliff edge it
-     * would otherwise land inside -- measured on the -30 dBFS
-     * sawtooth pattern at 64 kbit/s per channel, whose first
-     * frame collapsed from 331 to 92 bytes (0.2 dB) with PNS
-     * while the M/S-only path spent 2647 of its 2730-bit
-     * budget at an offset 20 steps lower. When the PNS path
-     * both underspends the budget badly and spends less than
-     * the pre-PNS frame did, re-run the allocation and the
-     * M/S stage without PNS and keep whichever result has
-     * the lower measured distortion (frame_error; bit spend
-     * itself is no quality measure for noise, whose spectral
-     * coding spends more for the same perception, so purely
-     * efficient PNS frames -- whose distortion wins -- are
-     * untouched). */
-    if (pns_active && enc->pns_mode == RIN_MEDIA_AAC_PNS_AUTO) {
-        size_t final_bits = (frame_bits(enc, plans, max_sfb,
-                                        &ms) + 7u) & ~(size_t)7u;
-        if (final_bits * 4u < budget_bits * 3u &&
-            final_bits < saved_bits) {
-            double err_pns = frame_error(enc, plans, is_short) *
-                             (ms.any ? 2.0 : 1.0);
-            double hyb_spec[2][1024];
-            AacMsPlan hyb_ms = ms;
-            int hyb_delta = delta, hyb_msfb = max_sfb;
-            uint32_t c2;
-            for (c2 = 0u; c2 < enc->channels; ++c2)
-                memcpy(hyb_spec[c2], enc->spectrum[c2],
-                       sizeof hyb_spec[c2]);
-            for (c2 = 0u; c2 < enc->channels; ++c2)
-                memcpy(enc->spectrum[c2], saved_spec[c2],
-                       sizeof saved_spec[c2]);
-            memset(&ms, 0, sizeof ms);
-            delta = bisect_frame(enc, is_short, tns, NULL, NULL,
-                                 budget_bits, 0.0, plans, &max_sfb);
-            run_ms_stage(enc, plans, tns, is_short, budget_bits,
-                         NULL, &delta, &max_sfb, &ms);
-            if (frame_error(enc, plans, is_short) *
-                    (ms.any ? 2.0 : 1.0) >= err_pns) {
-                /* The PNS path was better after all: restore
-                 * it (spectra, mask plan) and re-derive its
-                 * allocation exactly. */
-                double pair_peak = 0.0, pair_gate = 0.0;
-                int k;
-                for (c2 = 0u; c2 < enc->channels; ++c2)
-                    memcpy(enc->spectrum[c2], hyb_spec[c2],
-                           sizeof hyb_spec[c2]);
-                ms = hyb_ms;
-                delta = hyb_delta;
-                max_sfb = hyb_msfb;
-                if (ms.any) {
-                    for (c2 = 0u; c2 < enc->channels; ++c2)
-                        for (k = 0; k < 1024; ++k) {
-                            double a = fabs(enc->spectrum[c2][k]);
-                            if (a > pair_peak) pair_peak = a;
-                        }
-                    pair_gate = pair_peak * AAC_GATE_REL;
+        int engaged = 0;
+        /* The unshaped pass's spectra, plans and quantized
+         * values, snapshotted in automatic mode before any
+         * shaping so the unshaped candidate of the choice
+         * below can be restored exactly. */
+        double orig_spec[2][1024];
+        int16_t quant_u[2][1024];
+        AacChannelPlan plans_u[2];
+        int delta_u = delta, max_sfb_u = max_sfb;
+        int choose = 0;
+        if (enc->tns_mode == RIN_MEDIA_AAC_TNS_FORCE_ON ||
+            (enc->tns_mode == RIN_MEDIA_AAC_TNS_AUTO && delta > 0)) {
+            if (enc->tns_mode == RIN_MEDIA_AAC_TNS_AUTO) {
+                uint32_t c2;
+                for (c2 = 0u; c2 < enc->channels; ++c2) {
+                    memcpy(orig_spec[c2], enc->spectrum[c2],
+                           sizeof orig_spec[c2]);
+                    memcpy(quant_u[c2], enc->quant[c2],
+                           sizeof quant_u[c2]);
                 }
-                delta = bisect_frame(enc, is_short, tns,
-                                     ms.any ? &ms : NULL, pns,
-                                     budget_bits, pair_gate, plans,
+                plans_u[0] = plans[0];
+                plans_u[1] = plans[1];
+            }
+            for (ch = 0u; ch < enc->channels; ++ch) {
+                tns_plan_channel(enc, ch, is_short,
+                                 enc->pns_mode != RIN_MEDIA_AAC_PNS_OFF
+                                     ? &elig[ch] : NULL,
+                                 &tns[ch]);
+                if (tns[ch].present) engaged = 1;
+            }
+            if (engaged) {
+                delta = bisect_frame(enc, is_short, tns, NULL,
+                                     NULL, budget_bits, 0.0, plans,
                                      &max_sfb);
+                choose = enc->tns_mode == RIN_MEDIA_AAC_TNS_AUTO &&
+                         !is_short;
+            }
+        }
+        if (!choose) {
+            run_frame_stages(enc, plans, tns, is_short,
+                             budget_bits, budget_bits, elig,
+                             &delta, &max_sfb, &ms, pns,
+                             &pns_active);
+        } else {
+            /* Automatic TNS choice (long frames): the gate
+             * above is only an admission test -- both the
+             * shaped and the unshaped candidate now run the
+             * full allocation pipeline, and the frame keeps
+             * the candidate whose decoded-domain error
+             * (decoded_error_long, measured through the
+             * decoder's own M/S un-rotation and TNS synthesis)
+             * is lower. The per-window gain gate cannot make
+             * this call: its prediction gain is real on the
+             * dense pattern (about 18 dB of spectral
+             * flattening), yet the shaped allocation drops
+             * most of the TNS region's bands against the
+             * frame-peak gate (their whitened peaks fall under
+             * it), and a dropped band's absence costs its full
+             * original energy after synthesis -- error no
+             * downstream stage can repair, while the unshaped
+             * candidate's dominant error sits in coded bands
+             * the M/S stage and the refinement do repair.
+             * Comparing finished candidates in the decoded
+             * domain prices both effects exactly. Each
+             * candidate is byte-identical to what the encoder
+             * would have emitted on that path alone; the
+             * choice only selects between them. Short frames
+             * keep the gate's decision (their protection is
+             * the window gate's resonator rejection, and the
+             * click train's numbers are pinned to it). */
+            double spec_a[2][1024];
+            int16_t quant_a[2][1024];
+            AacChannelPlan plans_a[2];
+            AacMsPlan ms_a;
+            AacPnsPlan pns_a[2];
+            AacTnsPlan tns_none[2];
+            int delta_a, max_sfb_a, pns_active_a;
+            double err_s, err_u;
+            size_t bits_a = 0u, bits_b = 0u;
+            int take_a;
+            uint32_t c2;
+            run_frame_stages(enc, plans, tns, is_short,
+                             budget_bits, budget_bits, elig,
+                             &delta, &max_sfb, &ms, pns,
+                             &pns_active);
+            err_s = decoded_error_long(
+                enc, plans, &ms, tns, max_sfb,
+                (const double (*)[1024])orig_spec);
+            bits_a = (frame_bits(enc, plans, max_sfb, &ms) + 7u) &
+                     ~(size_t)7u;
+            /* Snapshot the shaped candidate's finished state. */
+            for (c2 = 0u; c2 < enc->channels; ++c2) {
+                memcpy(spec_a[c2], enc->spectrum[c2],
+                       sizeof spec_a[c2]);
+                memcpy(quant_a[c2], enc->quant[c2],
+                       sizeof quant_a[c2]);
+            }
+            plans_a[0] = plans[0];
+            plans_a[1] = plans[1];
+            ms_a = ms;
+            pns_a[0] = pns[0];
+            pns_a[1] = pns[1];
+            delta_a = delta;
+            max_sfb_a = max_sfb;
+            pns_active_a = pns_active;
+            /* Restore the unshaped candidate and run it. The
+             * refinement's incremental accounting can drift
+             * from the exact frame size (see the choice comment
+             * below), so if the finished candidate measures
+             * over budget the run is repeated from the same
+             * snapshot with the budget reduced by the overflow
+             * plus slack; in the diagnosis one retry always
+             * sufficed, and the choice guard below remains as
+             * the exact backstop. */
+            memset(tns_none, 0, sizeof tns_none);
+            tns_none[0].bits = 1u;
+            tns_none[1].bits = 1u;
+            {
+                size_t b_budget = budget_bits;
+                int attempt;
+                for (attempt = 0; attempt < 3; ++attempt) {
+                    for (c2 = 0u; c2 < enc->channels; ++c2) {
+                        memcpy(enc->spectrum[c2], orig_spec[c2],
+                               sizeof orig_spec[c2]);
+                        memcpy(enc->quant[c2], quant_u[c2],
+                               sizeof quant_u[c2]);
+                    }
+                    plans[0] = plans_u[0];
+                    plans[1] = plans_u[1];
+                    delta = delta_u;
+                    max_sfb = max_sfb_u;
+                    memset(&ms, 0, sizeof ms);
+                    pns_active = 0;
+                    run_frame_stages(enc, plans, tns_none,
+                                     is_short, b_budget, b_budget,
+                                     elig, &delta, &max_sfb, &ms,
+                                     pns, &pns_active);
+                    bits_b = (frame_bits(enc, plans, max_sfb,
+                                         &ms) + 7u) & ~(size_t)7u;
+                    if (bits_b <= budget_bits) break;
+                    if (b_budget <= (bits_b - budget_bits) + 64u)
+                        break;
+                    b_budget -= (bits_b - budget_bits) + 64u;
+                }
+            }
+            err_u = decoded_error_long(
+                enc, plans, &ms, tns_none, max_sfb,
+                (const double (*)[1024])orig_spec);
+            /* The choice is by decoded error, with one hard
+             * exception: the frame must fit its budget (the
+             * reservoir invariant). The unshaped candidate is
+             * the only one that runs the allocation refinement,
+             * whose incremental bit accounting does not track
+             * the section-bit changes a scalefactor step can
+             * cause by changing a band's codebook, so on frames
+             * the old gate would have shaped -- where the
+             * refinement never ran -- a winning unshaped
+             * candidate can measure a few tens of bits over
+             * budget in exact accounting (tracked 5392 against
+             * a true 5437 on a 5396 budget, in the diagnosis;
+             * across the diagnosis corpus the drift stayed
+             * within about 190 bits in either direction). The
+             * unshaped run above already retries at a reduced
+             * budget when it measures over, so this guard is
+             * only the exact backstop. The shaped candidate's
+             * stages re-derive their totals exactly and always
+             * fit, so it is the fallback whenever the unshaped
+             * candidate does not. */
+            take_a = err_s < err_u;
+            if (bits_a > budget_bits)
+                take_a = 0;
+            else if (bits_b > budget_bits)
+                take_a = 1;
+            if (take_a) {
+                /* The shaped candidate wins: restore its
+                 * finished state (its TNS plans in tns[] were
+                 * never touched by either run). */
+                for (c2 = 0u; c2 < enc->channels; ++c2) {
+                    memcpy(enc->spectrum[c2], spec_a[c2],
+                           sizeof spec_a[c2]);
+                    memcpy(enc->quant[c2], quant_a[c2],
+                           sizeof quant_a[c2]);
+                }
+                plans[0] = plans_a[0];
+                plans[1] = plans_a[1];
+                ms = ms_a;
+                pns[0] = pns_a[0];
+                pns[1] = pns_a[1];
+                delta = delta_a;
+                max_sfb = max_sfb_a;
+                pns_active = pns_active_a;
             } else {
-                pns_active = 0;
+                /* The unshaped candidate wins: the frame is
+                 * written without TNS. */
+                memset(tns, 0, sizeof(AacTnsPlan) * 2u);
+                tns[0].bits = 1u;
+                tns[1].bits = 1u;
             }
         }
     }
-
-    /* Allocation refinement: a local descent over per-band
-     * scalefactor steps on this final allocation (see the
-     * section above refine_allocation). It only ever moves
-     * within the frame budget the searches above guaranteed,
-     * so the reservoir accounting below is unaffected. It is
-     * skipped on TNS-shaped frames: the descent's distortion
-     * is measured in the transmitted (shaped) spectral domain,
-     * but the decoder's inverse TNS filter re-weights each
-     * band's error by its own synthesis gain, so shaped-domain
-     * moves are not output-domain improvements -- measured on
-     * the sawtooth pattern at 128 kbit/s per channel, refining
-     * the shaped allocation cost 1.0 dB of output SNR while
-     * refining the same frame unshaped gained 1.9 dB. */
-    if (!tns[0].present &&
-        (enc->channels == 1u || !tns[1].present))
-        refine_allocation(enc, plans, is_short, &ms, max_sfb,
-                          budget_bits);
 
     bw.output = output;
     bw.capacity_bits = output_capacity * 8u;

@@ -601,6 +601,86 @@ so it can run on shaped frames) is the identified next
 step for the pattern; the search half of the problem is
 done.
 
+Slice 16 (2026-12-07) revisited the gate, and the diagnosis
+corrected the slice-15 reading. Per-frame instrumentation
+on the pattern (48 kHz stereo, 128k/ch, steady frames): the
+gate engages with a genuine prediction gain of 18.07 dB
+(order 5, region lines 88-672), and at the decision point
+the shaped and unshaped candidates' spectral SNRs are
+nearly tied (21.39 vs 20.57). The damage is downstream and
+allocation-side, not shaping-side: whitening lowers the
+TNS region's band peaks by roughly the prediction gain,
+while the allocation's audibility gate stays anchored to
+the frame peak in the unshaped low bands -- so in the
+shaped allocation bands 17-39 (most of the region) are all
+dropped, and a dropped band costs its full original energy
+after the decoder's synthesis filter (a zero residual
+synthesises to zero), about 95% of the shaped path's
+decoded error. The shaped-domain error understates the
+decoded error by about 22 dB on these frames, which is
+also why the slice-15 descent stays skipped on shaped
+frames. Meanwhile the unshaped path's dominant error sits
+in coded low bands, which the M/S stage and the descent do
+repair (the pattern's headline win is in fact M/S: the
+signal is anti-phase stereo, and TNS-off with M/S off
+scores only 24.96 dB where TNS-off with M/S auto scores
+43.37). No decision-point statistic separates the cases --
+at 64k/ch stereo the shaped path's decision-point margin
+is +9.8 dB yet it loses end to end -- so in automatic mode
+the gate is now only an admission test for long frames:
+both candidates run the full allocation pipeline and the
+frame keeps the one with the lower decoded-domain error,
+measured by dequantising, undoing the M/S rotation and
+running the decoder's own all-pole inverse TNS. Each
+candidate is byte-identical to what the encoder emits on
+that path alone; short frames, TNS off and force-on are
+untouched (off-mode golden hashes unchanged). One
+consequence surfaced by the new path: the descent's
+incremental bit accounting does not track section-bit
+changes when a scalefactor step changes a band's codebook,
+so a refined candidate can measure a few tens of bits over
+its frame budget in exact accounting (tracked 5392 vs true
+5437 on a 5396 budget; drift within about 190 bits either
+way across the diagnosis corpus). The unshaped candidate
+therefore re-runs at a budget reduced by the overflow plus
+slack when it measures over, with the shaped candidate --
+whose stages account exactly -- as the fallback, keeping
+the reservoir invariant exact. Delay-compensated SNR
+against the reference decoder (48 kHz, frames 2+ of 32;
+automatic mode, slice 15 -> slice 16):
+
+  pattern stereo  32k: 18.48 -> 18.48    48k: 21.85 -> 21.85
+                  64k: 22.34 -> 24.93   96k: 22.35 -> 37.94
+                 128k: 25.24 -> 43.37  192k: 44.82 -> 44.82
+                 288k: 44.82 -> 44.82
+  pattern mono    32k: 14.51 -> 14.51    48k: 13.29 -> 15.62
+                  64k: 17.94 -> 17.87    96k: 21.76 -> 21.85
+                 128k: 22.38 -> 24.94 (TNS-off score at
+                  every stereo rate: 16.24 / 17.83 / 25.31 /
+                  38.27 / 43.37)
+
+The rest of the standard table is unchanged (sine 53.77,
+tone pair 54.21, full-scale 55.98, dual mono 54.15, centre
+53.93, sweep 57.56, clicks 29.32 / 52.62, noise -0.59 /
+11.06), the starved-sine configurations adopted from the
+slice-8 harness are bit-identical in automatic mode, and
+the new outputs decode identically through the reference
+decoder and this library's own decoder. Encode time on the
+same 1200-frame mixed corpus at -O0 is unchanged within
+measurement noise (about 1.0-1.05x the slice-15 encoder;
+the choice path runs only on gate-admitted long frames).
+Two honest residuals: at 64k/ch stereo the automatic score
+(24.93) sits 0.38 dB under the TNS-off score (25.31) --
+the price of the budget-reduced re-runs on repaired
+frames -- and the slice-8 starved-sine TNS benefit could
+not be reproduced on the current encoder (the unshaped
+allocation has improved past it: a starved sine at 32k/ch
+now scores 53.2-53.8 dB unshaped, where slice 8 measured
+22.10 dB; force-on TNS measures 1.5-5.5 dB worse than off
+on pure tones today). The protected starved-sine
+configurations are therefore pinned as bit-identical
+automatic-mode outputs rather than as a TNS win.
+
 `rinmedia_mp4_mux.h` provides an original, allocation-free MP4
 (ISO-BMFF) writer for a single H.264 video track, pairing with the
 encoders above. MP4 was chosen over Matroska because this library's
