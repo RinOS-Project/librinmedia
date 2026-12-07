@@ -518,33 +518,37 @@ static void test_tns(void)
               rin_aac_tns_max_bands_128[i] <= 14);
     }
 
-    /* Forced-off output is bit-identical to the pre-TNS encoder:
-     * golden hashes captured from the slice-7 library over the
-     * raw frames of the harness signals. */
+    /* Forced-off golden hashes over the raw frames of the
+     * harness signals. Captured from the slice-7 library and
+     * regenerated in slice 15: the allocation refinement moves
+     * per-band scalefactors on unshaped frames, so every
+     * non-silent TNS-off stream's bytes legitimately change
+     * (the silence hash is unchanged -- it has no coded bands
+     * to refine). */
     CHECK(hash_signal(1, 48000u, 2u, 128000u, 0u,
                       RIN_MEDIA_AAC_TNS_OFF, 16, NULL, NULL) ==
-          0x6bdc23497d4ad3e8ull); /* sine1k */
+          0x5b71fe00c3032372ull); /* sine1k */
     CHECK(hash_signal(4, 48000u, 2u, 96000u, 0u,
                       RIN_MEDIA_AAC_TNS_OFF, 16, NULL, NULL) ==
-          0xb955a18f97ac77d5ull); /* clicks */
+          0x20d6c835c932b360ull); /* clicks */
     CHECK(hash_signal(0, 48000u, 2u, 64000u, 0u,
                       RIN_MEDIA_AAC_TNS_OFF, 8, NULL, NULL) ==
           0x72ba407dcb522da3ull); /* silence */
     CHECK(hash_signal(3, 48000u, 1u, 96000u, 0u,
                       RIN_MEDIA_AAC_TNS_OFF, 16, NULL, NULL) ==
-          0x44458a5922b4d175ull); /* sweep */
+          0xbae604f62109faa5ull); /* sweep */
     CHECK(hash_signal(5, 48000u, 2u, 128000u, 0u,
                       RIN_MEDIA_AAC_TNS_OFF, 16, NULL, NULL) ==
-          0xb6f5fb6eca9c1805ull); /* fullscale */
+          0xb9a838cbe6616836ull); /* fullscale */
     CHECK(hash_signal(2, 48000u, 2u, 128000u, 0u,
                       RIN_MEDIA_AAC_TNS_OFF, 16, NULL, NULL) ==
-          0xfde9b3b407468d03ull); /* stereo */
+          0x5122ea4f4f8010d8ull); /* stereo */
     CHECK(hash_signal(6, 48000u, 2u, 128000u, 0u,
                       RIN_MEDIA_AAC_TNS_OFF, 16, NULL, NULL) ==
-          0xe589b25f551b67e5ull); /* lowlevel */
+          0x1b324f1af05ca731ull); /* lowlevel */
     CHECK(hash_signal(1, 44100u, 1u, 128000u, 0u,
                       RIN_MEDIA_AAC_TNS_OFF, 16, NULL, NULL) ==
-          0x143ae57689b76ed2ull); /* mono44 */
+          0xa4f2c4f3ad0644cbull); /* mono44 */
 
     /* Auto mode leaves a clean tonal signal byte-identical to
      * off (the gate keeps TNS off non-bit-constrained frames),

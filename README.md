@@ -190,6 +190,40 @@ Each extent and decoded frame remains bounded by the limits above, and a
 duration mismatch or output shortage clears the complete destination before
 returning failure.
 
+Slice 15 (2026-12-07) put this decoder under real-encoder test for the
+first time and surfaced the stream parameters its callers need. The
+demux track record now carries `bits_per_sample` (appended after the
+extradata span) and reports sample rate, channel count and bits per
+sample for FLAC tracks from both sources that carry them: the
+STREAMINFO of a raw FLAC stream, and the `dfLa` box of an MP4 `fLaC`
+sample entry. The two paths share one STREAMINFO parser (block-size
+range, sample rate up to 384 kHz, 1-8 channels, 4-32 bits per sample);
+in an MP4 the STREAMINFO is authoritative, the sample entry's own
+channel/sample-size/rate fields are cross-checked whenever non-zero,
+and a missing, duplicated, truncated or disagreeing `dfLa` fails the
+entry -- and with it the inspection -- with a typed error rather than
+a guess. Testing against FFmpeg-produced streams found and fixed
+three real decoder/demux bugs: the LPC subframe reader took the
+coefficients before the shift (the format order is precision, shift,
+coefficients), the wasted-bits count missed the unary terminator bit
+(so the common wasted=1 case desynchronised the frame), the
+side/right channel assignment credited its extra coded bit to the
+wrong channel, and the raw-FLAC frame indexer rejected the mid/side
+channel assignments outright. A new self-contained suite
+(`test_flac_decode`, 2938 checks, ASan/UBSan clean) writes frames
+bit-by-bit with an independent writer -- constant/verbatim/fixed
+orders 0-4/LPC orders 1-32, both Rice parameter forms and escape
+partitions, wasted bits, 8-32 bits per sample, all channel
+assignments -- and a corrupt-input suite (every prefix truncation
+and single-byte flip of a small frame must fail, plus 2000 random
+multi-byte mutations). Against FFmpeg 8.1.2 the decoder is bit-exact
+on the full reference matrix: 7 harness signals x mono/stereo x
+compression levels 0/5/8/12 x raw and MP4 containers at 16 and 24
+bits per sample, 224 of 224 streams sample-for-sample equal to the
+source PCM. FFmpeg's own encoder emits only 16- and 24-bit FLAC, so
+the 8/12/20/32-bit paths are covered by the bit-level writer suite
+instead.
+
 `rinmedia_h264_encode.h` provides an original, allocation-free H.264
 encoder for the subset RinOS needs where the configured FFmpeg profile
 cannot provide one for license reasons. It emits Baseline-profile
@@ -510,6 +544,62 @@ simple masking model above, so the pattern still sits
 below a full encoder's 41.2 dB; the remaining gap is the
 allocation model (a per-band peak rule with a single global
 offset search), not bit starvation.
+
+Slice 15 (2026-12-07) added a local-descent refinement after
+the offset search: on the final allocation it repeatedly
+applies the single-band scalefactor step (one step finer)
+with the best measured spectral-distortion gain per added
+bit until the frame budget is spent (phase A), then pairs
+the best refinement with the cheapest coarsening step and
+keeps the swap only when the pair's measured distortion
+improves (phase B). Moves never add or drop a band, the
+scalefactor chain is revalidated with the writer's own walk
+after every step, and the byte-rounded frame total is
+rechecked against the frame budget, so the reservoir
+invariant is preserved exactly. The descent is skipped on
+TNS-shaped frames: its distortion is measured in the
+transmitted (shaped) domain, but the decoder's inverse TNS
+filter re-weights each band's error by its own synthesis
+gain, and refining the shaped pattern allocation measurably
+cost output SNR (below). Delay-compensated SNR against the
+reference decoder (this host, 48 kHz stereo, frames 2+ of 32;
+the same harness before and after):
+
+  signal        64k/ch before -> after    128k/ch before -> after
+  sine 1k       51.73 -> 53.77            51.73 -> 53.77
+  tone pair     53.04 -> 54.21            53.04 -> 54.21
+  full-scale    54.27 -> 55.98            54.27 -> 55.98
+  dual mono     52.61 -> 54.15            52.61 -> 54.15
+  centre image  52.04 -> 53.93            52.04 -> 53.93
+  sweep         55.97 -> 57.56            55.97 -> 57.56
+  clicks        28.87 -> 29.32            51.06 -> 52.62
+  noise         -0.58 -> -0.59            10.19 -> 11.06
+  pattern       22.35 -> 22.34            25.23 -> 25.24
+  pattern at 288k/ch: 43.82 -> 44.82; sine at 32k/ch: 51.73 -> 53.77
+
+Encode time on a 1200-frame mixed corpus at equal (-O0)
+flags: 38.3 s -> 40.4 s (about 1.05x). The TNS-off golden
+hashes in the encoder suite changed for every non-silent
+signal (the refinement's legitimate footprint; silence has
+no coded bands and is unchanged), and RinStudio's AAC
+import round-trip SNR moved 25.21 -> 25.22 dB.
+
+The pattern result needs an honest reading: in automatic
+mode the refinement does not move it, because the pattern's
+bit-constrained frames are TNS-shaped and therefore gated
+out -- and the measurements say the gate is right. With TNS
+forced off, the pre-refinement encoder scores 40.76 dB on
+the pattern at 128k/ch and the refined one 42.69 dB (at
+64k/ch: 20.32 -> 25.31 dB): the search itself closes the
+gap to the reference encoder's 41.2 dB when it is allowed
+to run. The binding constraint in automatic mode is thus
+the TNS engagement on this signal -- worth about -15 dB at
+128k/ch against its own unshaped allocation -- not the
+allocation search. Revisiting the TNS gate (or weighting
+the descent's distortion by the inverse-filter band gains
+so it can run on shaped frames) is the identified next
+step for the pattern; the search half of the problem is
+done.
 
 `rinmedia_mp4_mux.h` provides an original, allocation-free MP4
 (ISO-BMFF) writer for a single H.264 video track, pairing with the
