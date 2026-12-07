@@ -312,9 +312,13 @@ static int decode_subframe(BitReader* reader, int64_t* samples,
         !read_bits(reader, 6u, &type) || !read_bits(reader, 1u, &wasted_flag))
         return 0;
     if (wasted_flag != 0u) {
-        if (!read_unary(reader, &wasted) || wasted == 0u ||
-            wasted >= bits_per_sample)
-            return 0;
+        /* The wasted count is unary-coded as (count - 1) zero bits
+         * followed by a one bit, so the unary reader's leading-zero
+         * tally is one less than the wasted total. */
+        uint32_t zeros;
+        if (!read_unary(reader, &zeros)) return 0;
+        wasted = zeros + 1u;
+        if (wasted >= bits_per_sample) return 0;
         effective_bits -= wasted;
     }
     if (type == 0u) {
@@ -373,20 +377,22 @@ static int decode_subframe(BitReader* reader, int64_t* samples,
             if (!read_signed_bits(reader, effective_bits, &samples[index]))
                 return 0;
         {
+            /* The LPC header order is precision, shift, then the
+             * coefficients (FLAC format specification, SUBFRAME_LPC):
+             * reading the coefficients before the shift desynchronises
+             * the whole subframe. */
             uint32_t precision;
+            int64_t shift_value;
             if (!read_bits(reader, 4u, &precision) || precision == 15u)
                 return 0;
             precision += 1u;
+            if (!read_signed_bits(reader, 5u, &shift_value)) return 0;
+            shift = (int32_t)shift_value;
             for (index = 0u; index < order; ++index) {
                 int64_t coefficient;
                 if (!read_signed_bits(reader, precision, &coefficient)) return 0;
                 coefficients[index] = (int32_t)coefficient;
             }
-        }
-        {
-            int64_t shift_value;
-            if (!read_signed_bits(reader, 5u, &shift_value)) return 0;
-            shift = (int32_t)shift_value;
         }
         if (!decode_residuals(reader, samples, block_samples, order)) return 0;
         for (index = order; index < block_samples; ++index) {
@@ -533,8 +539,11 @@ int rin_media_flac_decode_frame(
     reader.bit = 0u;
     for (channel = 0u; channel < channels; ++channel) {
         uint32_t channel_bits = request->bits_per_sample;
+        /* The side channel carries one extra bit: it is channel 1
+         * for left/side (8) and mid/side (10), but channel 0 for
+         * side/right (9), where the difference comes first. */
         if ((channel_assignment == 8u && channel == 1u) ||
-            (channel_assignment == 9u && channel == 1u) ||
+            (channel_assignment == 9u && channel == 0u) ||
             (channel_assignment == 10u && channel == 1u))
             channel_bits += 1u;
         if (channel_bits > 33u || !decode_subframe(

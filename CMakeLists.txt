@@ -48,4 +48,7 @@ if(BUILD_TESTING)
     target_link_libraries(test_aac_encode PRIVATE rinmedia)
     add_test(NAME aac_encode COMMAND test_aac_encode
              ${CMAKE_CURRENT_BINARY_DIR})
+    add_executable(test_flac_decode tests/test_flac_decode.c)
+    target_link_libraries(test_flac_decode PRIVATE rinmedia)
+    add_test(NAME flac_decode COMMAND test_flac_decode)
 endif()
