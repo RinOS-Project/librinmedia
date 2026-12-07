@@ -579,8 +579,13 @@ static void h264_pred8_chroma(const uint8_t* recon, int stride, int x0,
                                recon[(y0 + 2 - y) * stride + x0 - 1]);
         a = 16 * (recon[(y0 - 1) * stride + x0 + 7] +
                   recon[(y0 + 7) * stride + x0 - 1]);
-        b = h264_asr(5 * hsum + 32, 6);
-        c = h264_asr(5 * vsum + 32, 6);
+        /* The 8x8 chroma plane slope uses (34*H + 32) >> 6 (the
+         * standard's 8.3.4.4 process), NOT the (5*H + 32) >> 6 of
+         * the 16x16 luma plane in h264_pred16 above: the two plane
+         * processes scale their sums differently. This matches the
+         * decoder's arithmetic in rinmedia_h264_decode.c exactly. */
+        b = h264_asr(34 * hsum + 32, 6);
+        c = h264_asr(34 * vsum + 32, 6);
         for (y = 0; y < 8; ++y)
             for (x = 0; x < 8; ++x)
                 pred[y * 8 + x] = (uint8_t)h264_clip_u8(
