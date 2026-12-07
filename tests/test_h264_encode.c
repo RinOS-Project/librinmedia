@@ -322,6 +322,55 @@ int main(void)
                                      out, sizeof out, &written);
     CHECK(rc == RIN_MEDIA_H264_ENCODE_INVALID);
 
+    /* --- request_keyframe: the next picture is an IDR regardless
+     * of the interval; a failed encode keeps the request pending;
+     * with an interval of 0/1 the request is a no-op success. --- */
+    {
+        RinMediaH264EncodeConfigV1 gcfg = make_config(64, 64, 28);
+        RinMediaH264EncoderV1 genc;
+        uint8_t* gscratch;
+        size_t gneed;
+        int f;
+        gcfg.idr_interval = 100; /* nothing is an IDR by interval */
+        gneed = rin_media_h264_encode_scratch_size(&gcfg);
+        gscratch = (uint8_t*)malloc(gneed);
+        CHECK(gscratch != NULL);
+        rc = rin_media_h264_encode_init(&genc, &gcfg, gscratch, gneed);
+        CHECK(rc == RIN_MEDIA_H264_ENCODE_OK);
+        rc = rin_media_h264_encode_request_keyframe(NULL);
+        CHECK(rc == RIN_MEDIA_H264_ENCODE_INVALID);
+        for (f = 0; f < 6; ++f) {
+            if (f == 3) {
+                /* A failed (too-small) encode must not consume
+                 * the request: the retry is still the IDR. */
+                rc = rin_media_h264_encode_request_keyframe(&genc);
+                CHECK(rc == RIN_MEDIA_H264_ENCODE_OK);
+                CHECK(genc.force_keyframe == 1u);
+                rc = rin_media_h264_encode_frame(
+                    &genc, y, 64, u, 32, v, 32, out, 8u, &written);
+                CHECK(rc == RIN_MEDIA_H264_ENCODE_OUTPUT_TOO_SMALL);
+                CHECK(genc.force_keyframe == 1u);
+            }
+            if (f == 5) {
+                rc = rin_media_h264_encode_request_keyframe(&genc);
+                CHECK(rc == RIN_MEDIA_H264_ENCODE_OK);
+            }
+            rc = rin_media_h264_encode_frame(&genc, y, 64, u, 32, v,
+                                             32, out, sizeof out,
+                                             &written);
+            CHECK(rc == RIN_MEDIA_H264_ENCODE_OK && written > 0);
+            if (f == 0 || f == 3 || f == 5) {
+                CHECK(rin_media_h264_encode_last_frame_keyframe(
+                          &genc) == 1);
+                CHECK(genc.force_keyframe == 0u);
+            } else {
+                CHECK(rin_media_h264_encode_last_frame_keyframe(
+                          &genc) == 0);
+            }
+        }
+        free(gscratch);
+    }
+
     free(scratch);
     printf("checks=%d failures=%d\n", checks, failures);
     return failures == 0 ? 0 : 1;

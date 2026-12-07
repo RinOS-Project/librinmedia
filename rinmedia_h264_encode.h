@@ -126,6 +126,10 @@ typedef struct RinMediaH264EncoderV1 {
     int16_t* mb_mv;    /* per macroblock: motion vector (quarter-pel)
                         * of inter/skip macroblocks, current picture */
     uint8_t* mb_kind;  /* per macroblock: 0 intra, 1 inter, 2 skip */
+    /* Appended: a pending caller-requested keyframe (see
+     * rin_media_h264_encode_request_keyframe). Set by the request,
+     * consumed by the next successfully encoded picture. */
+    uint32_t force_keyframe;
 } RinMediaH264EncoderV1;
 
 int rin_media_h264_encode_config_valid(
@@ -163,6 +167,20 @@ int rin_media_h264_encode_frame(
  * first successful frame. */
 int rin_media_h264_encode_last_frame_keyframe(
     const RinMediaH264EncoderV1* encoder);
+
+/* Request that the next successfully encoded picture be an IDR,
+ * regardless of the configured IDR interval and the scene-cut
+ * rule (e.g. a muxer aligning a fragment or segment boundary).
+ * The request is a flag, not a queue: repeated requests before
+ * the next picture collapse into one, and a failed encode (an
+ * output span too small) leaves the request pending, so the
+ * retried picture is still the IDR. With an IDR interval of 0
+ * or 1 every picture is an IDR anyway and the request is a
+ * no-op success. Returns RIN_MEDIA_H264_ENCODE_OK, or
+ * RIN_MEDIA_H264_ENCODE_INVALID for a NULL / uninitialised
+ * encoder. */
+int rin_media_h264_encode_request_keyframe(
+    RinMediaH264EncoderV1* encoder);
 
 /* Fill *stats (whose struct_size must be set by the caller) with the
  * mode counts of the most recent successfully encoded picture. */

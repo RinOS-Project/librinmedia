@@ -2392,6 +2392,11 @@ int rin_media_h264_encode_frame(
                     keyframe = 1;
             }
         }
+        /* A caller-requested keyframe overrides the interval and
+         * scene-cut decisions; the flag is consumed in the success
+         * commit below, so a failed encode keeps the request
+         * pending for the retry. */
+        if (encoder->force_keyframe) keyframe = 1;
         if (!keyframe)
             frame_num = (encoder->frame_num + 1u) & 15u;
         for (pass = 0; pass < 2; ++pass) {
@@ -2437,6 +2442,7 @@ int rin_media_h264_encode_frame(
         encoder->frame_num = frame_num;
         encoder->pic_count++;
         encoder->last_keyframe = keyframe ? 1u : 0u;
+        encoder->force_keyframe = 0u; /* request consumed */
         /* The picture just reconstructed becomes the reference for
          * the next one. */
         {
@@ -2466,6 +2472,15 @@ int rin_media_h264_encode_last_frame_keyframe(
 {
     if (encoder == NULL || encoder->ready == 0u) return 0;
     return encoder->last_keyframe != 0u ? 1 : 0;
+}
+
+int rin_media_h264_encode_request_keyframe(
+    RinMediaH264EncoderV1* encoder)
+{
+    if (encoder == NULL || encoder->ready == 0u)
+        return RIN_MEDIA_H264_ENCODE_INVALID;
+    encoder->force_keyframe = 1u;
+    return RIN_MEDIA_H264_ENCODE_OK;
 }
 
 int rin_media_h264_encode_stats(const RinMediaH264EncoderV1* encoder,
