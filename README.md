@@ -232,6 +232,38 @@ diagonal-ramp frame Intra_16x16 still wins (plane prediction fits
 ramps), which the automatic policy reflects (43.5 dB, between the
 two forced results).
 
+Three encoder conformance deviations diagnosed during the
+decoder's slice-11 verification were fixed on 2026-12-07, one
+commit each: (1) the Intra_4x4 most-probable-mode derivation
+forced DC outright when a cross-macroblock neighbour was
+inter-coded; the standard (8.3.1.1, with this encoder's
+constrained_intra_pred_flag = 0) has a non-Intra_4x4 neighbour
+contribute DC (2) to the minimum instead, and the derivation now
+matches the decoder's. On a constructed P picture with 66 blocks
+in the diverging configuration the decoded picture previously
+differed from the encoder's reconstruction on 7412 luma samples
+(15.2 dB against the source); it is now bit-identical (36.1 dB).
+(2) The 8x8 chroma plane mode used the 16x16 luma plane slope
+(5*H + 32) >> 6; the chroma process (8.3.4.4) uses
+(34*H + 32) >> 6, which the encoder now matches -- on a smooth
+chroma-ramp picture the decoded chroma previously differed from
+the reconstruction on 8510 samples (15.8 dB U against the
+source); it is now bit-identical (47.4 dB U). (3) The inverse
+4x4 transform ran columns-first; the standard (8.5.12) is
+rows-first, and the encoder's reconstruction now mirrors the
+decoder's transform exactly. The orders diverge only where
+dequantised coefficients are odd -- routinely the case for
+QP <= 5, whose dequant scale carries no factor of 2 -- where the
+reconstruction previously differed from both standard decoders
+by one on hundreds of samples per picture at QP 0 (decoded
+63.6 dB, now 66.7 dB against the source). After the three fixes,
+a 26-case matrix (the slice-11 stream classes plus one
+constructed corner per deviation) shows the encoder
+reconstruction, this decoder, and the FFmpeg 8.1.2 reference
+decoder in bit-for-bit agreement on every frame; the shipped
+QP 28 forced-Intra_16x16 golden hashes are unchanged, as expected
+at a QP whose dequantised values are all even.
+
 `rinmedia_h264_decode.h` provides an original, allocation-free H.264
 decoder for the same subset the encoder emits, widened to the
 Baseline-family streams other encoders produce inside that subset:

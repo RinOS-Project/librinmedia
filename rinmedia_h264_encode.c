@@ -308,24 +308,38 @@ static void h264_inv_transform(int32_t b[16])
 {
     int32_t t[16];
     int x, y;
-    for (x = 0; x < 4; ++x) {
-        int32_t z0 = b[x], z1 = b[4 + x], z2 = b[8 + x], z3 = b[12 + x];
-        int32_t e0 = z0 + z2, e1 = z0 - z2;
-        int32_t e2 = h264_asr(z1, 1) - z3, e3 = z1 + h264_asr(z3, 1);
-        t[x] = e0 + e3;
-        t[4 + x] = e1 + e2;
-        t[8 + x] = e1 - e2;
-        t[12 + x] = e0 - e3;
-    }
+    /* The standard's inverse transform (8.5.12) applies the 1-D
+     * transform to the rows first and to the columns second, with
+     * the final (x + 32) >> 6 scaling in the second pass. The
+     * order matters for bit-exactness: the (z >> 1) terms inside
+     * the butterfly round intermediate values, so a columns-first
+     * order (as this function used to run) leaves the encoder's
+     * reconstruction one off from every standard decoder on blocks
+     * whose dequantised coefficients are odd -- routinely the case
+     * for QP <= 5, where the dequant scale carries no factor of 2.
+     * This now mirrors the decoder's h264_inv_transform in
+     * rinmedia_h264_decode.c exactly. The 4x4 Hadamard DC paths
+     * (h264_hadamard4 and the inline 2x2 chroma DC) are separate
+     * functions and are unaffected: their butterflies have no
+     * rounding shifts, so pass order cannot change their results. */
     for (y = 0; y < 4; ++y) {
-        int32_t* r = &t[y * 4];
+        int32_t* r = &b[y * 4];
         int32_t z0 = r[0], z1 = r[1], z2 = r[2], z3 = r[3];
         int32_t e0 = z0 + z2, e1 = z0 - z2;
         int32_t e2 = h264_asr(z1, 1) - z3, e3 = z1 + h264_asr(z3, 1);
-        b[y * 4 + 0] = h264_asr(e0 + e3 + 32, 6);
-        b[y * 4 + 1] = h264_asr(e1 + e2 + 32, 6);
-        b[y * 4 + 2] = h264_asr(e1 - e2 + 32, 6);
-        b[y * 4 + 3] = h264_asr(e0 - e3 + 32, 6);
+        t[y * 4 + 0] = e0 + e3;
+        t[y * 4 + 1] = e1 + e2;
+        t[y * 4 + 2] = e1 - e2;
+        t[y * 4 + 3] = e0 - e3;
+    }
+    for (x = 0; x < 4; ++x) {
+        int32_t z0 = t[x], z1 = t[4 + x], z2 = t[8 + x], z3 = t[12 + x];
+        int32_t e0 = z0 + z2, e1 = z0 - z2;
+        int32_t e2 = h264_asr(z1, 1) - z3, e3 = z1 + h264_asr(z3, 1);
+        b[x] = h264_asr(e0 + e3 + 32, 6);
+        b[4 + x] = h264_asr(e1 + e2 + 32, 6);
+        b[8 + x] = h264_asr(e1 - e2 + 32, 6);
+        b[12 + x] = h264_asr(e0 - e3 + 32, 6);
     }
 }
 
