@@ -151,7 +151,7 @@ codec authority.
 | errors | Legacy APIs return status constants such as OK, data error, unsupported, and end-of-file. C++ methods return booleans or frame counts and expose last-error/cancellation state where declared. Callers must check results and stop use after failure. |
 | ABI stability | C headers provide source-level C interfaces with packed structures; C++ classes follow compiler and standard-library ABI. No general cross-version binary ABI promise is published. |
 | security | Treat media as untrusted. Use authenticated File Portal descriptors for the modern pipeline, enforce service authorization at the boundary, bound decode output, and do not pass arbitrary paths or shared-memory names as authority. |
-| build | The C++ session/service layer is built through the owning RinOS media targets and their configured FFmpeg dependencies. The allocation-free C surface (container inspect, PCM, FLAC, AAC inspect, capabilities, H.264 encode, AAC encode, MP4 mux) also builds standalone with the top-level `CMakeLists.txt` (`cmake -S . -B build && cmake --build build`), producing the `rinmedia` static library with no dependency beyond libc/libm. |
+| build | The C++ session/service layer is built through the owning RinOS media targets and their configured FFmpeg dependencies. The allocation-free C surface (container inspect, PCM, FLAC, AAC inspect, capabilities, H.264 encode, H.264 decode, AAC encode, MP4 mux) also builds standalone with the top-level `CMakeLists.txt` (`cmake -S . -B build && cmake --build build`), producing the `rinmedia` static library with no dependency beyond libc/libm. |
 | test | The standalone C build runs its checks with CTest (`ctest --test-dir build`). The C++ layer is validated through the media, audio, and session targets in the consuming RinOS build. |
 
 `rinmedia_aac.h` provides a public, allocation-free MPEG-4 AudioSpecificConfig
@@ -231,6 +231,36 @@ Intra_16x16 and 41.6 dB at 1209 bytes for forced Intra_4x4; on a
 diagonal-ramp frame Intra_16x16 still wins (plane prediction fits
 ramps), which the automatic policy reflects (43.5 dB, between the
 two forced results).
+
+`rinmedia_h264_decode.h` provides an original, allocation-free H.264
+decoder for the same subset the encoder emits, widened to the
+Baseline-family streams other encoders produce inside that subset:
+CAVLC entropy coding, 8-bit 4:2:0, frame pictures, one slice per
+picture, macroblocks I_16x16, I_4x4, P_L0_16x16 and P_Skip with a
+single active L0 reference, and the standard's in-loop deblocking
+filter (streams that disable it, as the encoder emits, skip
+filtering; any other stream is filtered). SPS/PPS arrive in-band in
+Annex B access units or ahead of time from an avcC record via
+`rin_media_h264_decode_configure_avcc()`. Output is the visible
+(cropped) picture as packed I420 in a caller-owned span; all state
+lives in caller-owned scratch. CABAC, B/SP/SI slices, I_PCM,
+sub-16x16 inter partitions, multiple active references, reference
+reordering, weighted prediction, 8x8 transform, scaling matrices,
+FMO, redundant pictures, interlaced/field/MBAFF content, non-4:2:0
+chroma and non-8-bit depths are rejected with a typed UNSUPPORTED
+status rather than approximated. Correctness is the goal;
+throughput is not optimised. Conformance was validated on this host
+(2026-12-07) against the FFmpeg 8.1.2 reference decoder: every
+stream class the encoder test matrix produces (all-IDR at QP
+0/12/28/40/51 across five sizes, forced Intra_16x16 and Intra_4x4,
+mixed RD, GOP streams including GOP 30, static/skip and scene-cut)
+decodes byte-identically, frame by frame, as do two externally
+produced libx264 Baseline/CAVLC streams with deblocking enabled
+(one near-static, one high-motion);
+libx264 streams using sub-16x16 inter partitions stop at the
+documented UNSUPPORTED boundary. A fuzz-lite sweep (every prefix
+truncation of a reference stream, 600 single-bit flips, garbage
+buffers) under ASan/UBSan returns typed errors only.
 
 `rinmedia_aac_encode.h` provides an original, allocation-free
 AAC-LC encoder, written from the ISO/IEC 14496-3 structure for the
