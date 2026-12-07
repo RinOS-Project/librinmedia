@@ -147,7 +147,7 @@ codec authority.
 | Unsupported API | The legacy AVI/WAV APIs are not general media compatibility promises. Supported codecs and containers depend on the documented implementation and linked FFmpeg/build profile. This library does not grant access to arbitrary paths or descriptors. |
 | ownership | Legacy parser contexts borrow their source bytes. `RinMedia::AudioDecoder::openDescriptor` takes ownership of its File Portal descriptor; packet/frame buffers and callbacks otherwise follow the declared caller-owned lifetime. Close or destroy objects through their owning API. |
 | thread-safety | Decoder, playback, and session instances hold mutable state and must not be used concurrently unless a declaration explicitly says otherwise. Synchronize shared callbacks, descriptors, and output buffers. |
-| limits | Container inspection and packet indexing are capped at 4 MiB, 32 tracks, and 256 packet extents; ISO-BMFF/EBML nesting and all variable-length fields are bounded by the caller-owned input. Individual packet extents, `rin_media_container_copy_packet()` output, and decoded FLAC frames are capped at 1 MiB; FLAC blocks are capped at 65,536 samples and 8 channels. AVI parsing is capped at 16 streams. The public PCM packet decoder caps input at 1 MiB, frames at 65,536, sample rate at 384 kHz, and channels at 32. The shared framework caps packets at 1 MiB, tracks at 32, and channels at 32; audio output rate is capped at 384 kHz and channels at 32. Other bounds depend on the selected backend and build. |
+| limits | Container inspection and packet indexing are capped at 4 MiB, 32 tracks, and 256 packet extents per call (fragmented MP4 may be paged past the total with `rin_media_container_index_packets_from`); ISO-BMFF/EBML nesting and all variable-length fields are bounded by the caller-owned input. Individual packet extents, `rin_media_container_copy_packet()` output, and decoded FLAC frames are capped at 1 MiB; FLAC blocks are capped at 65,536 samples and 8 channels. AVI parsing is capped at 16 streams. The public PCM packet decoder caps input at 1 MiB, frames at 65,536, sample rate at 384 kHz, and channels at 32. The shared framework caps packets at 1 MiB, tracks at 32, and channels at 32; audio output rate is capped at 384 kHz and channels at 32. Other bounds depend on the selected backend and build. |
 | errors | Legacy APIs return status constants such as OK, data error, unsupported, and end-of-file. C++ methods return booleans or frame counts and expose last-error/cancellation state where declared. Callers must check results and stop use after failure. |
 | ABI stability | C headers provide source-level C interfaces with packed structures; C++ classes follow compiler and standard-library ABI. No general cross-version binary ABI promise is published. |
 | security | Treat media as untrusted. Use authenticated File Portal descriptors for the modern pipeline, enforce service authorization at the boundary, bound decode output, and do not pass arbitrary paths or shared-memory names as authority. |
@@ -853,6 +853,42 @@ offsets landing on the exact payload bytes); ffprobe reports
 h264 1.000000 s / AAC 1.002667 s and ffmpeg decodes all 30 frames
 and the priming-compensated audio (47104 of 48128 samples
 presented) with zero errors.
+
+Fragmented MP4 reading (added 2026-12-07): the demuxer opens
+fragmented files through the same public API — inspect reports
+the moov tracks with durations accumulated from the fragments
+(decode ends, matching mdhd semantics), and packet indexing
+walks moof/trun fragments honouring tfdt bases, per-sample
+trun fields, tfhd defaults and trex defaults, including
+composition offsets. A file truncated mid-fragment — the crash
+case — opens and yields exactly the complete fragments'
+packets; the packet stream simply ends (the API has no separate
+truncation flag). Structurally malformed fragments (sequence
+gaps, zero/unresolved sample sizes or durations, overlapping or
+backwards data ranges, extents inside the moof) fail the call
+with a typed error. The new
+`rin_media_container_index_packets_from` pages the packet index
+in table-sized windows with a reported total: for fragmented
+files the walk is a true streaming walk with no total packet
+limit, while every other container keeps its whole-file bound
+(the window slices its indexed table), and the plain
+`rin_media_container_index_packets` keeps its contract,
+refusing a fragmented stream whose total exceeds the table.
+Validated on this host (2026-12-07): the mux test's fragmented
+file demuxes packet-for-packet identically to the same content
+as a regular MP4; truncation at fragment boundaries and
+mid-fragment yields exactly the complete fragments (26/52 of 77
+packets); a 200-iteration byte-flip sweep over the fragment
+region produces only typed results (ASan/UBSan clean); and
+FFmpeg-produced fragmented files (a `-movflags
+frag_keyframe+empty_moov+default_base_moof` remux of this
+library's own A/V file, a libx264 encode, and a 517-packet 5 s
+libx264 stream paged in windows) demux with payloads identical
+to the regular-MP4 demux of the same content — video timing
+exact, audio timing exact up to the constant start shift
+FFmpeg's fragmented muxer folds into the first audio sample's
+duration for its own encodes (measured +446 ticks at 44.1 kHz),
+which is a property of those files, not of the reader.
 
 An original AAC-LC decoder (`rinmedia_aac_decode.h`, added
 2026-12-07) completes the pair: raw_data_block and ADTS input,

@@ -146,7 +146,11 @@ int rin_media_container_inspect(const uint8_t* data, size_t source_bytes,
  * ReferenceBlock marks BlockGroup packets as non-keyframes and a bounded
  * single-frame BlockDuration is exposed as packet duration.  Laced blocks
  * carrying a duration are rejected because the public table has no per-lace
- * duration field.  Legacy AVI uses its bounded idx1 entries and WAV uses
+ * duration field.  Fragmented MP4 (mvex in the moov) is indexed from
+ * its fragments; because this table is bounded, a fragmented stream
+ * with more packets than the table holds fails here — use
+ * rin_media_container_index_packets_from() to page through it.
+ * Legacy AVI uses its bounded idx1 entries and WAV uses
  * bounded data blocks.  FLAC exposes
  * bounded STREAMINFO metadata and CRC
  * checked frame extents; Ogg exposes bounded Opus/Vorbis identification
@@ -161,6 +165,40 @@ int rin_media_container_index_packets(
     const uint8_t* data, size_t source_bytes,
     const RinMediaDemuxInfoV1* info, size_t info_size,
     RinMediaDemuxPacketTableV1* output, size_t output_size);
+
+/* Windowed form of the packet index: fills the table with the
+ * packets whose index in the full (byte-offset-ordered) packet
+ * sequence starts at first_packet, and reports the total packet
+ * count through total_packets (which may be NULL). Callers page
+ * through a long stream by advancing first_packet by each window's
+ * packet_count until it reaches the total.
+ *
+ * For fragmented MP4 (a moov carrying mvex; samples live in
+ * moof/trun fragments) the walk is a true streaming walk with no
+ * total packet limit: fragments are visited in file order, tfdt
+ * bases and trun/tfhd/trex defaults are honoured, and a file
+ * truncated mid-fragment — the crash case — indexes successfully
+ * with exactly the complete fragments' packets (a partial trailing
+ * fragment contributes nothing; the API has no separate truncation
+ * flag, the packet stream simply ends). Structurally malformed
+ * fragment headers fail the whole call with
+ * RIN_MEDIA_DEMUX_UNSUPPORTED, as do the plain call's other
+ * malformed inputs. On a fragmented file the plain
+ * rin_media_container_index_packets() above keeps its contract: it
+ * fails with RIN_MEDIA_DEMUX_UNSUPPORTED when the total exceeds
+ * the table bound.
+ *
+ * For every other container this runs the existing indexing and
+ * slices the resulting table, so those containers keep their
+ * current whole-file bound (a total above RIN_MEDIA_DEMUX_MAX_PACKETS
+ * fails exactly as before); the window only ever pages within one
+ * successfully indexed table there. */
+int rin_media_container_index_packets_from(
+    const uint8_t* data, size_t source_bytes,
+    const RinMediaDemuxInfoV1* info, size_t info_size,
+    uint32_t first_packet,
+    RinMediaDemuxPacketTableV1* output, size_t output_size,
+    uint32_t* total_packets);
 
 /* Copy one indexed packet into a caller-owned buffer.  This is a memory
  * consumer only: it validates the extent against the same bounded source

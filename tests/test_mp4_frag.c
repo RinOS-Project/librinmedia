@@ -678,12 +678,584 @@ static void phase_pcm(void)
     }
 }
 
+/* --- Demux phases ----------------------------------------------------- */
+
+static RinMediaDemuxInfoV1 g_info;
+static RinMediaDemuxPacketTableV1 g_frag_table;
+static RinMediaDemuxPacketTableV1 g_reg_table;
+
+static int inspect_ok(const uint8_t* data, size_t size,
+                      RinMediaDemuxInfoV1* info)
+{
+    memset(info, 0, sizeof *info);
+    info->struct_size = sizeof *info;
+    info->abi_version = RIN_MEDIA_DEMUX_ABI_V1;
+    return rin_media_container_inspect(data, size, info, sizeof *info) ==
+           RIN_MEDIA_DEMUX_OK;
+}
+
+static const RinMediaDemuxTrackV1* find_track(
+    const RinMediaDemuxInfoV1* info, uint32_t track_id)
+{
+    uint32_t i;
+    for (i = 0; i < info->track_count; ++i)
+        if (info->tracks[i].track_id == track_id) return &info->tracks[i];
+    return NULL;
+}
+
+/* Compare two packet tables track by track (storage order differs
+ * between the regular and fragmented layouts, but each track's own
+ * sequence must agree in size, timestamp, duration, flags and
+ * payload bytes). */
+static void compare_track_sequences(const uint8_t* data_a, size_t size_a,
+                                    const RinMediaDemuxPacketV1* pkts_a,
+                                    uint32_t count_a,
+                                    const uint8_t* data_b, size_t size_b,
+                                    const RinMediaDemuxPacketV1* pkts_b,
+                                    uint32_t count_b)
+{
+    static uint8_t bufa[1 << 20], bufb[1 << 20];
+    uint32_t track_id;
+    for (track_id = 1; track_id <= 2; ++track_id) {
+        uint32_t ia = 0, ib = 0;
+        for (;;) {
+            const RinMediaDemuxPacketV1* pa = NULL;
+            const RinMediaDemuxPacketV1* pb = NULL;
+            size_t ca = 0, cb = 0;
+            int rc;
+            while (ia < count_a && pa == NULL) {
+                if (pkts_a[ia].track_id == track_id)
+                    pa = &pkts_a[ia];
+                ++ia;
+            }
+            while (ib < count_b && pb == NULL) {
+                if (pkts_b[ib].track_id == track_id)
+                    pb = &pkts_b[ib];
+                ++ib;
+            }
+            CHECK((pa == NULL) == (pb == NULL));
+            if (pa == NULL || pb == NULL) break;
+            if (pa->byte_size != pb->byte_size ||
+                pa->timestamp_ticks != pb->timestamp_ticks ||
+                pa->duration_ticks != pb->duration_ticks ||
+                pa->flags != pb->flags) {
+                printf("packet mismatch track %u: size %u vs %u, "
+                       "ts %llu vs %llu, dur %u vs %u, flags %u "
+                       "vs %u\n",
+                       track_id, pa->byte_size, pb->byte_size,
+                       (unsigned long long)pa->timestamp_ticks,
+                       (unsigned long long)pb->timestamp_ticks,
+                       pa->duration_ticks, pb->duration_ticks,
+                       pa->flags, pb->flags);
+            }
+            CHECK(pa->byte_size == pb->byte_size);
+            CHECK(pa->timestamp_ticks == pb->timestamp_ticks);
+            CHECK(pa->duration_ticks == pb->duration_ticks);
+            CHECK(pa->flags == pb->flags);
+            rc = rin_media_container_copy_packet(
+                data_a, size_a, pa, sizeof *pa, bufa, sizeof bufa, &ca);
+            CHECK(rc == RIN_MEDIA_DEMUX_OK && ca == pa->byte_size);
+            rc = rin_media_container_copy_packet(
+                data_b, size_b, pb, sizeof *pb, bufb, sizeof bufb, &cb);
+            CHECK(rc == RIN_MEDIA_DEMUX_OK && cb == pb->byte_size);
+            CHECK(ca == cb && memcmp(bufa, bufb, ca) == 0);
+        }
+    }
+}
+
+static void phase_demux_roundtrip(void)
+{
+    RinMediaDemuxInfoV1 reg_info;
+    const RinMediaDemuxTrackV1* vt;
+    const RinMediaDemuxTrackV1* at;
+    uint32_t total = 0;
+    int rc;
+
+    CHECK(inspect_ok(frag_file, frag_file_size, &g_info));
+    CHECK(g_info.track_count == 2u);
+    vt = find_track(&g_info, 1u);
+    at = find_track(&g_info, 2u);
+    CHECK(vt != NULL && at != NULL);
+    if (vt != NULL) {
+        CHECK(vt->duration_ticks == 30u * FRAME_DURATION);
+        CHECK(vt->time_scale == TIMESCALE);
+    }
+    if (at != NULL) {
+        /* Media duration (47 frames) from the fragments, and the
+         * priming offset from the edit list, exactly as the
+         * regular file reports them. */
+        CHECK(at->duration_ticks == 47u * 1024u);
+        CHECK(at->initial_offset_ticks == 1024u);
+    }
+    CHECK(g_info.duration_ticks == 30u * FRAME_DURATION);
+
+    rc = rin_media_container_index_packets_from(
+        frag_file, frag_file_size, &g_info, sizeof g_info, 0,
+        &g_frag_table, sizeof g_frag_table, &total);
+    CHECK(rc == RIN_MEDIA_DEMUX_OK);
+    CHECK(total == 77u);
+    CHECK(g_frag_table.packet_count == 77u);
+
+    /* The plain bounded call agrees (77 <= 256). */
+    {
+        static RinMediaDemuxPacketTableV1 plain;
+        rc = rin_media_container_index_packets(
+            frag_file, frag_file_size, &g_info, sizeof g_info, &plain,
+            sizeof plain);
+        CHECK(rc == RIN_MEDIA_DEMUX_OK);
+        CHECK(plain.packet_count == 77u);
+        CHECK(memcmp(plain.packets, g_frag_table.packets,
+                     77u * sizeof(RinMediaDemuxPacketV1)) == 0);
+    }
+
+    /* Same content as a regular MP4: per-track sequences identical. */
+    CHECK(inspect_ok(reg_file, reg_file_size, &reg_info));
+    rc = rin_media_container_index_packets(
+        reg_file, reg_file_size, &reg_info, sizeof reg_info,
+        &g_reg_table, sizeof g_reg_table);
+    CHECK(rc == RIN_MEDIA_DEMUX_OK);
+    CHECK(g_reg_table.packet_count == 77u);
+    compare_track_sequences(frag_file, frag_file_size,
+                            g_frag_table.packets,
+                            g_frag_table.packet_count, reg_file,
+                            reg_file_size, g_reg_table.packets,
+                            g_reg_table.packet_count);
+}
+
+static void phase_demux_windows(void)
+{
+    static RinMediaDemuxPacketTableV1 window;
+    static RinMediaDemuxPacketTableV1 joined;
+    uint32_t total = 0;
+    uint32_t first;
+    int rc;
+    /* Windows are table-sized (256 packets): paging advances by
+     * each window's returned count until the total is covered. */
+    joined.packet_count = 0;
+    for (first = 0; first < 77u;) {
+        uint32_t step;
+        rc = rin_media_container_index_packets_from(
+            frag_file, frag_file_size, &g_info, sizeof g_info, first,
+            &window, sizeof window, &total);
+        CHECK(rc == RIN_MEDIA_DEMUX_OK);
+        CHECK(total == 77u);
+        step = window.packet_count;
+        memcpy(&joined.packets[joined.packet_count], window.packets,
+               window.packet_count * sizeof(RinMediaDemuxPacketV1));
+        joined.packet_count += window.packet_count;
+        if (step == 0u) break;
+        first += step;
+    }
+    CHECK(joined.packet_count == 77u);
+    CHECK(memcmp(joined.packets, g_frag_table.packets,
+                 77u * sizeof(RinMediaDemuxPacketV1)) == 0);
+    /* One past the end is a caller error, reported with the total. */
+    rc = rin_media_container_index_packets_from(
+        frag_file, frag_file_size, &g_info, sizeof g_info, 78u,
+        &window, sizeof window, &total);
+    CHECK(rc == RIN_MEDIA_DEMUX_INVALID);
+    CHECK(total == 77u);
+}
+
+static void phase_demux_truncation(void)
+{
+    static RinMediaDemuxPacketTableV1 table;
+    /* Cut points and the packet totals they must yield: exactly
+     * the complete fragments' samples. */
+    static const struct {
+        size_t cut;
+        uint32_t packets;
+    } cases[6] = {{0, 26}, {0, 26}, {0, 26}, {0, 52}, {0, 52}, {0, 0}};
+    size_t cuts[6];
+    size_t header_end = 36u + 1111u; /* ftyp + moov of this file */
+    int i;
+    cuts[0] = frag_ends[0];
+    cuts[1] = frag_ends[0] + 5;        /* inside moof 2's header */
+    cuts[2] = frag_ends[1] - 3;        /* inside mdat 2 */
+    cuts[3] = frag_ends[1];
+    cuts[4] = frag_ends[2] - 1;        /* last byte missing */
+    cuts[5] = header_end;              /* header only, no fragments */
+    for (i = 0; i < 6; ++i) {
+        RinMediaDemuxInfoV1 info;
+        uint32_t total = 0;
+        int rc;
+        CHECK(inspect_ok(frag_file, cuts[i], &info));
+        rc = rin_media_container_index_packets_from(
+            frag_file, cuts[i], &info, sizeof info, 0, &table,
+            sizeof table, &total);
+        CHECK(rc == RIN_MEDIA_DEMUX_OK);
+        CHECK(total == cases[i].packets);
+        CHECK(table.packet_count == cases[i].packets);
+        /* The kept packets are a prefix of the full table. */
+        CHECK(memcmp(table.packets, g_frag_table.packets,
+                     (size_t)cases[i].packets *
+                         sizeof(RinMediaDemuxPacketV1)) == 0);
+        if (i == 3) {
+            const RinMediaDemuxTrackV1* vt = find_track(&info, 1u);
+            const RinMediaDemuxTrackV1* at = find_track(&info, 2u);
+            CHECK(vt != NULL && vt->duration_ticks == 60000u);
+            CHECK(at != NULL && at->duration_ticks == 32768u);
+            CHECK(info.duration_ticks == 60000u);
+        }
+    }
+    /* A cut inside the moov itself leaves nothing recoverable. */
+    {
+        RinMediaDemuxInfoV1 info;
+        CHECK(!inspect_ok(frag_file, 100u, &info));
+    }
+}
+
+static void phase_demux_mutation(void)
+{
+    static uint8_t mutated[1 << 20];
+    static RinMediaDemuxPacketTableV1 table;
+    RinMediaDemuxInfoV1 info;
+    size_t moof2 = frag_ends[0];
+    uint32_t total = 0;
+    int rc;
+
+    /* mfhd sequence gap in fragment 2: structural failure. */
+    memcpy(mutated, frag_file, frag_file_size);
+    {
+        size_t mfhd = moof2 + 8;
+        mutated[mfhd + 15] = 7u; /* sequence 2 -> 7 (low byte) */
+    }
+    CHECK(!inspect_ok(mutated, frag_file_size, &info));
+    CHECK(inspect_ok(frag_file, frag_file_size, &info));
+    rc = rin_media_container_index_packets_from(
+        mutated, frag_file_size, &info, sizeof info, 0, &table,
+        sizeof table, &total);
+    CHECK(rc == RIN_MEDIA_DEMUX_UNSUPPORTED);
+
+    /* Video trun data offset of fragment 1 redirected into the
+     * moof itself: structural failure (containment). */
+    memcpy(mutated, frag_file, frag_file_size);
+    {
+        /* moof 1 at 1147: mfhd 16, traf, tfhd 16, tfdt 16, trun:
+         * data_offset is the trun's 4th word. Locate "trun". */
+        size_t off;
+        int found = 0;
+        for (off = 1147; off + 4 < frag_ends[0]; ++off) {
+            if (memcmp(mutated + off, "trun", 4) == 0) {
+                found = 1;
+                break;
+            }
+        }
+        CHECK(found);
+        /* `off` is at the "trun" type bytes: version/flags at
+         * off+4, sample_count at off+8, data_offset at off+12. */
+        mutated[off + 12] = 0;
+        mutated[off + 13] = 0;
+        mutated[off + 14] = 0;
+        mutated[off + 15] = 16; /* data_offset: 16, inside the moof */
+    }
+    rc = rin_media_container_index_packets_from(
+        mutated, frag_file_size, &info, sizeof info, 0, &table,
+        sizeof table, &total);
+    CHECK(rc == RIN_MEDIA_DEMUX_UNSUPPORTED);
+
+    /* A sample size in fragment 1 inflated past the file end: the
+     * fragment reads as truncated (its samples are dropped, the
+     * walk stops) — never an out-of-bounds read. */
+    memcpy(mutated, frag_file, frag_file_size);
+    {
+        size_t off;
+        int found = 0;
+        for (off = 1147; off + 4 < frag_ends[0]; ++off) {
+            if (memcmp(mutated + off, "trun", 4) == 0) {
+                found = 1;
+                break;
+            }
+        }
+        CHECK(found);
+        /* First entry's size field: entries start at off+16 with
+         * (duration, size, flags) triples, so size is at off+20.
+         * Inflate it to just under the 1 MiB packet cap: a claimed
+         * size beyond the cap would be structural, but this one
+         * merely overruns the file — the truncation case. */
+        mutated[off + 20] = 0x00;
+        mutated[off + 21] = 0x0f;
+        mutated[off + 22] = 0xff;
+        mutated[off + 23] = 0xff;
+    }
+    rc = rin_media_container_index_packets_from(
+        mutated, frag_file_size, &info, sizeof info, 0, &table,
+        sizeof table, &total);
+    CHECK(rc == RIN_MEDIA_DEMUX_OK);
+    CHECK(total == 0u);
+
+    /* Deterministic byte-flip sweep over the fragment region: any
+     * outcome must be a typed result, never a crash (the ASan
+     * build watches the bounds). */
+    {
+        uint32_t rng = 0x12345678u;
+        int iter;
+        for (iter = 0; iter < 200; ++iter) {
+            size_t at;
+            RinMediaDemuxInfoV1 minfo;
+            memcpy(mutated, frag_file, frag_file_size);
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            at = 1147u + (rng % (frag_file_size - 1147u));
+            mutated[at] ^= 0x40u;
+            if (inspect_ok(mutated, frag_file_size, &minfo)) {
+                rc = rin_media_container_index_packets_from(
+                    mutated, frag_file_size, &minfo, sizeof minfo, 0,
+                    &table, sizeof table, &total);
+                CHECK(rc == RIN_MEDIA_DEMUX_OK ||
+                      rc == RIN_MEDIA_DEMUX_UNSUPPORTED ||
+                      rc == RIN_MEDIA_DEMUX_INVALID);
+            }
+        }
+    }
+}
+
+/* Collect a file's full packet sequence by paging the windowed
+ * index (works past the 256-packet table bound). */
+static uint32_t collect_all_packets(const uint8_t* data, size_t size,
+                                    const RinMediaDemuxInfoV1* info,
+                                    RinMediaDemuxPacketV1* out,
+                                    uint32_t capacity)
+{
+    static RinMediaDemuxPacketTableV1 window;
+    uint32_t first = 0, total = 0, seen = 0;
+    for (;;) {
+        int rc = rin_media_container_index_packets_from(
+            data, size, info, sizeof *info, first, &window,
+            sizeof window, &total);
+        CHECK(rc == RIN_MEDIA_DEMUX_OK);
+        if (window.packet_count == 0u) break;
+        CHECK(seen + window.packet_count <= capacity);
+        if (seen + window.packet_count > capacity) break;
+        memcpy(out + seen, window.packets,
+               window.packet_count * sizeof(RinMediaDemuxPacketV1));
+        seen += window.packet_count;
+        first += window.packet_count;
+        if (first >= total) break;
+    }
+    CHECK(seen == total);
+    return seen;
+}
+
+static const RinMediaDemuxPacketV1* nth_of_track(
+    const RinMediaDemuxPacketV1* packets, uint32_t count,
+    uint32_t track_id, uint32_t n)
+{
+    uint32_t i;
+    for (i = 0; i < count; ++i) {
+        if (packets[i].track_id == track_id) {
+            if (n == 0u) return &packets[i];
+            --n;
+        }
+    }
+    return NULL;
+}
+
+static uint32_t count_of_track(const RinMediaDemuxPacketV1* packets,
+                               uint32_t count, uint32_t track_id)
+{
+    uint32_t i, n = 0;
+    for (i = 0; i < count; ++i)
+        if (packets[i].track_id == track_id) ++n;
+    return n;
+}
+
+/* One FFmpeg-produced fragmented file and the regular MP4 of the
+ * same content. Payloads and keyframe flags must agree packet for
+ * packet on every track, and video timing must agree exactly.
+ * Audio timing is compared within FFmpeg's own container timing
+ * model: its fragmented muxer cannot express the source's
+ * negative-start edit the way the regular muxer does, so for
+ * FFmpeg-encoded sources it folds the start offset into the first
+ * audio sample's duration (measured: first duration 1470 instead
+ * of 1024, every later timestamp shifted by the same +446). The
+ * check therefore allows exactly one constant shift, established
+ * by the second packet, applied from the first packet's duration
+ * onward; for sources where FFmpeg does not do this (the remux of
+ * this library's own file) the shift is 0 and the comparison is
+ * exact. Track durations follow the same rule. */
+static void phase_demux_ffmpeg_pair(const char* frag_path,
+                                    const char* ref_path)
+{
+    static uint8_t ff_data[4 << 20];
+    static uint8_t ref_data[4 << 20];
+    static RinMediaDemuxPacketV1 ff_packets[8192];
+    static RinMediaDemuxPacketV1 ref_packets[8192];
+    static uint8_t bufa[1 << 20], bufb[1 << 20];
+    RinMediaDemuxInfoV1 ff_info, ref_info;
+    FILE* f;
+    size_t ff_size, ref_size;
+    uint32_t ff_count, ref_count;
+    uint32_t track_id;
+
+    f = fopen(frag_path, "rb");
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    ff_size = fread(ff_data, 1, sizeof ff_data, f);
+    fclose(f);
+    f = fopen(ref_path, "rb");
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    ref_size = fread(ref_data, 1, sizeof ref_data, f);
+    fclose(f);
+
+    CHECK(inspect_ok(ff_data, ff_size, &ff_info));
+    CHECK(inspect_ok(ref_data, ref_size, &ref_info));
+    CHECK(ff_info.track_count == ref_info.track_count);
+    ff_count = collect_all_packets(ff_data, ff_size, &ff_info,
+                                   ff_packets, 8192u);
+    ref_count = collect_all_packets(ref_data, ref_size, &ref_info,
+                                    ref_packets, 8192u);
+    CHECK(ff_count == ref_count);
+    if (ff_count > RIN_MEDIA_DEMUX_MAX_PACKETS) {
+        /* The plain bounded call keeps its contract on a long
+         * fragmented stream: it refuses rather than truncating. */
+        static RinMediaDemuxPacketTableV1 plain;
+        int rc = rin_media_container_index_packets(
+            ff_data, ff_size, &ff_info, sizeof ff_info, &plain,
+            sizeof plain);
+        CHECK(rc == RIN_MEDIA_DEMUX_UNSUPPORTED);
+    }
+
+    for (track_id = 1; track_id <= 2; ++track_id) {
+        const RinMediaDemuxTrackV1* ft = find_track(&ff_info, track_id);
+        const RinMediaDemuxTrackV1* rt = find_track(&ref_info, track_id);
+        uint32_t n = count_of_track(ff_packets, ff_count, track_id);
+        uint32_t i;
+        int64_t shift = 0;
+        if (ft != NULL && rt != NULL &&
+            (n != count_of_track(ref_packets, ref_count, track_id) ||
+             ft->duration_ticks != rt->duration_ticks)) {
+            printf("pair track %u (%s): packets %u vs %u, duration "
+                   "%llu vs %llu\n",
+                   track_id, frag_path, n,
+                   count_of_track(ref_packets, ref_count, track_id),
+                   (unsigned long long)ft->duration_ticks,
+                   (unsigned long long)rt->duration_ticks);
+        }
+        CHECK(n == count_of_track(ref_packets, ref_count, track_id));
+        if (ft == NULL || rt == NULL || n == 0u) continue;
+        if (ft->kind == RIN_MEDIA_DEMUX_TRACK_AUDIO && n >= 2u) {
+            const RinMediaDemuxPacketV1* f1 =
+                nth_of_track(ff_packets, ff_count, track_id, 1u);
+            const RinMediaDemuxPacketV1* r1 =
+                nth_of_track(ref_packets, ref_count, track_id, 1u);
+            CHECK(f1 != NULL && r1 != NULL);
+            if (f1 != NULL && r1 != NULL)
+                shift = (int64_t)f1->timestamp_ticks -
+                        (int64_t)r1->timestamp_ticks;
+        }
+        for (i = 0; i < n; ++i) {
+            const RinMediaDemuxPacketV1* pa =
+                nth_of_track(ff_packets, ff_count, track_id, i);
+            const RinMediaDemuxPacketV1* pb =
+                nth_of_track(ref_packets, ref_count, track_id, i);
+            size_t ca = 0, cb = 0;
+            int rc;
+            CHECK(pa != NULL && pb != NULL);
+            if (pa == NULL || pb == NULL) break;
+            CHECK(pa->flags == pb->flags);
+            CHECK(pa->byte_size == pb->byte_size);
+            if (ft->kind == RIN_MEDIA_DEMUX_TRACK_AUDIO) {
+                if (i == 0u) {
+                    CHECK(pa->timestamp_ticks == pb->timestamp_ticks);
+                    CHECK((int64_t)pa->duration_ticks ==
+                          (int64_t)pb->duration_ticks + shift);
+                } else {
+                    CHECK((int64_t)pa->timestamp_ticks ==
+                          (int64_t)pb->timestamp_ticks + shift);
+                    CHECK(pa->duration_ticks == pb->duration_ticks);
+                }
+            } else {
+                CHECK(pa->timestamp_ticks == pb->timestamp_ticks);
+                CHECK(pa->duration_ticks == pb->duration_ticks);
+            }
+            rc = rin_media_container_copy_packet(
+                ff_data, ff_size, pa, sizeof *pa, bufa, sizeof bufa,
+                &ca);
+            CHECK(rc == RIN_MEDIA_DEMUX_OK && ca == pa->byte_size);
+            rc = rin_media_container_copy_packet(
+                ref_data, ref_size, pb, sizeof *pb, bufb,
+                sizeof bufb, &cb);
+            CHECK(rc == RIN_MEDIA_DEMUX_OK && cb == pb->byte_size);
+            CHECK(ca == cb && memcmp(bufa, bufb, ca) == 0);
+        }
+        if (ft->kind == RIN_MEDIA_DEMUX_TRACK_AUDIO) {
+            CHECK((int64_t)ft->duration_ticks ==
+                  (int64_t)rt->duration_ticks + shift);
+        } else {
+            CHECK(ft->duration_ticks == rt->duration_ticks);
+        }
+    }
+}
+
+/* The long FFmpeg fragmented file (argv[6]: 5 s of 60 fps libx264
+ * + AAC, 517 packets — past the bounded table). Its regular-MP4
+ * sibling cannot serve as a packet reference through this API
+ * (the sample-table path is whole-file bounded by design), so the
+ * expectations are the externally measured facts about the file
+ * (ffprobe 8.1.2: 300 video + 217 audio packets; video track
+ * 76800 ticks at 15360; audio media 221970 ticks at 44100,
+ * including the extra trailing packet FFmpeg's fragmented muxer
+ * emits for the encoder flush). The phase proves the windowed
+ * walk pages the whole stream with no repeats and that the plain
+ * bounded call refuses it. */
+static void phase_demux_long(const char* frag_path)
+{
+    static uint8_t data[4 << 20];
+    static RinMediaDemuxPacketV1 packets[8192];
+    RinMediaDemuxInfoV1 info;
+    FILE* f;
+    size_t size;
+    uint32_t count, i;
+
+    f = fopen(frag_path, "rb");
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    size = fread(data, 1, sizeof data, f);
+    fclose(f);
+
+    CHECK(inspect_ok(data, size, &info));
+    {
+        const RinMediaDemuxTrackV1* vt = find_track(&info, 1u);
+        const RinMediaDemuxTrackV1* at = find_track(&info, 2u);
+        CHECK(vt != NULL && vt->duration_ticks == 76800u);
+        CHECK(at != NULL && at->duration_ticks == 221970u);
+    }
+    count = collect_all_packets(data, size, &info, packets, 8192u);
+    CHECK(count == 517u);
+    CHECK(count_of_track(packets, count, 1u) == 300u);
+    CHECK(count_of_track(packets, count, 2u) == 217u);
+    /* No repeats across window boundaries: byte offsets strictly
+     * increase over the joined sequence. */
+    for (i = 1; i < count; ++i)
+        CHECK(packets[i].byte_offset > packets[i - 1].byte_offset);
+    {
+        static RinMediaDemuxPacketTableV1 plain;
+        int rc = rin_media_container_index_packets(
+            data, size, &info, sizeof info, &plain, sizeof plain);
+        CHECK(rc == RIN_MEDIA_DEMUX_UNSUPPORTED);
+    }
+}
+
 int main(int argc, char** argv)
 {
     encode_content();
     phase_mux_av();
     phase_rules();
     phase_pcm();
+    phase_demux_roundtrip();
+    phase_demux_windows();
+    phase_demux_truncation();
+    phase_demux_mutation();
+    /* Optional FFmpeg cross-checks: argv[2]/argv[3] and
+     * argv[4]/argv[5] are (fragmented, regular) pairs of the same
+     * content produced by the FFmpeg CLI. Skipped under ctest,
+     * which passes only argv[1]. */
+    if (argc > 3) phase_demux_ffmpeg_pair(argv[2], argv[3]);
+    if (argc > 5) phase_demux_ffmpeg_pair(argv[4], argv[5]);
+    if (argc > 6) phase_demux_long(argv[6]);
     if (argc > 1 && frag_file_size != 0u) {
         FILE* f = fopen(argv[1], "wb");
         if (f != NULL) {

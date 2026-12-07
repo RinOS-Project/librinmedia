@@ -469,6 +469,50 @@ static int mp4_edit_list_offset(const uint8_t* data, size_t length,
     return 1;
 }
 
+/* --- Fragmented MP4 (moof/trun) support -------------------------------
+ * Shared by mp4_inspect (track durations) and the packet indexer.
+ * The walker visits every moof in file order and resolves each
+ * sample's extent, duration, timestamp and sync flag from its trun,
+ * falling back per-field to the tfhd defaults and then the track's
+ * trex defaults. Results stream into a sink: either a packet table
+ * window (packets [first, first + 256) of the walk order, which is
+ * also byte-offset order — non-monotonic sample offsets are
+ * malformed) or, with table == NULL, per-track decode-end maxima
+ * for duration reporting. A fragment is atomic: its samples are
+ * committed only when every extent fits the source span, so a file
+ * truncated mid-fragment yields exactly the complete fragments'
+ * samples. Structural malformation inside a complete moof fails
+ * the walk (and the caller's whole operation). */
+
+typedef struct Mp4TrexDefaults {
+    uint32_t duration;
+    uint32_t size;
+    uint32_t flags;
+    int present;
+} Mp4TrexDefaults;
+
+typedef struct Mp4FragSink {
+    RinMediaDemuxPacketTableV1* table; /* NULL: durations only */
+    uint32_t first;                    /* window start */
+    uint32_t total;                    /* samples seen so far */
+    uint64_t track_end[RIN_MEDIA_DEMUX_MAX_TRACKS];
+} Mp4FragSink;
+
+static int mp4_frag_walk(const uint8_t* data, size_t source_bytes,
+                         const RinMediaDemuxTrackV1* tracks,
+                         uint32_t track_count,
+                         const Mp4TrexDefaults* trex,
+                         Mp4FragSink* sink);
+
+/* Parse the moov's mvex/trex defaults into trex[] (indexed by the
+ * position of the track in tracks[]). Returns 1 when an mvex box
+ * is present, 0 when the moov is not fragmented, -1 when a present
+ * mvex/trex is malformed. */
+static int mp4_parse_trex(const uint8_t* data, size_t moov_payload,
+                          size_t moov_end,
+                          const RinMediaDemuxTrackV1* tracks,
+                          uint32_t track_count, Mp4TrexDefaults* trex);
+
 static int mp4_track_id_exists(const RinMediaDemuxInfoV1* output,
                                uint32_t track_id)
 {
@@ -558,10 +602,21 @@ static int mp4_inspect(const uint8_t* data, size_t source_bytes,
     size_t offset = 0u;
     int found_ftyp = 0;
     int found_moov = 0;
+    int fragmented = 0;
+    size_t moov_payload = 0u;
+    size_t moov_end = 0u;
     while (offset < source_bytes) {
         BoxView box;
-        if (!iso_box(data, source_bytes, offset, &box))
+        if (!iso_box(data, source_bytes, offset, &box)) {
+            /* A fragmented file cut mid-box (a crash during
+             * recording) still inspects: the complete moov was
+             * already parsed and every complete fragment is
+             * recoverable, so the unreadable tail ends the walk
+             * instead of failing it. Non-fragmented files keep the
+             * strict behaviour. */
+            if (found_moov && fragmented) break;
             return RIN_MEDIA_DEMUX_INVALID;
+        }
         if (box.type == UINT32_C(0x66747970)) { /* ftyp */
             if (found_ftyp) return RIN_MEDIA_DEMUX_UNSUPPORTED;
             if (box.end - box.payload < 8u) return RIN_MEDIA_DEMUX_INVALID;
@@ -570,12 +625,17 @@ static int mp4_inspect(const uint8_t* data, size_t source_bytes,
             size_t child = box.payload;
             if (found_moov) return RIN_MEDIA_DEMUX_UNSUPPORTED;
             found_moov = 1;
+            moov_payload = box.payload;
+            moov_end = box.end;
             while (child < box.end) {
                 BoxView trak_box;
                 RinMediaDemuxTrackV1 track;
                 uint32_t seen_fields = 0u;
                 if (!iso_box(data, box.end, child, &trak_box))
                     return RIN_MEDIA_DEMUX_INVALID;
+                if (trak_box.type == UINT32_C(0x6d766578)) { /* mvex */
+                    fragmented = 1;
+                }
                 if (trak_box.type == UINT32_C(0x7472616b)) { /* trak */
                     if (output->track_count >= RIN_MEDIA_DEMUX_MAX_TRACKS)
                         return RIN_MEDIA_DEMUX_UNSUPPORTED;
@@ -601,6 +661,29 @@ static int mp4_inspect(const uint8_t* data, size_t source_bytes,
     }
     if (!found_ftyp || !found_moov || output->track_count == 0u)
         return RIN_MEDIA_DEMUX_UNSUPPORTED;
+    if (fragmented) {
+        /* Track durations live in the fragments (the fragmented
+         * moov's mdhd durations are 0): walk them in durations-only
+         * mode and report each track's decode end. A malformed
+         * fragment structure fails the inspect; a truncated tail
+         * simply ends the walk early (see the top-level loop). */
+        Mp4TrexDefaults trex[RIN_MEDIA_DEMUX_MAX_TRACKS];
+        Mp4FragSink sink;
+        uint32_t i;
+        memset(trex, 0, sizeof(trex));
+        if (mp4_parse_trex(data, moov_payload, moov_end, output->tracks,
+                           output->track_count, trex) < 0)
+            return RIN_MEDIA_DEMUX_UNSUPPORTED;
+        memset(&sink, 0, sizeof(sink));
+        if (!mp4_frag_walk(data, source_bytes, output->tracks,
+                           output->track_count, trex, &sink))
+            return RIN_MEDIA_DEMUX_UNSUPPORTED;
+        for (i = 0u; i < output->track_count; ++i) {
+            if (sink.track_end[i] > output->tracks[i].duration_ticks)
+                output->tracks[i].duration_ticks = sink.track_end[i];
+        }
+        output->duration_ticks = output->tracks[0].duration_ticks;
+    }
     output->container_id = RIN_MEDIA_CONTAINER_MP4;
     return RIN_MEDIA_DEMUX_OK;
 }
@@ -2329,9 +2412,533 @@ static int wav_index_packets(const uint8_t* data, size_t source_bytes,
     return output->packet_count != 0u;
 }
 
-static int mp4_index_packets(const uint8_t* data, size_t source_bytes,
-                             const RinMediaDemuxInfoV1* info,
-                             RinMediaDemuxPacketTableV1* output)
+static int mp4_parse_trex(const uint8_t* data, size_t moov_payload,
+                          size_t moov_end,
+                          const RinMediaDemuxTrackV1* tracks,
+                          uint32_t track_count, Mp4TrexDefaults* trex)
+{
+    size_t child = moov_payload;
+    int found = 0;
+    while (child < moov_end) {
+        BoxView box;
+        if (!iso_box(data, moov_end, child, &box)) return -1;
+        if (box.type == UINT32_C(0x6d766578)) { /* mvex */
+            size_t t = box.payload;
+            found = 1;
+            while (t < box.end) {
+                BoxView trex_box;
+                if (!iso_box(data, box.end, t, &trex_box)) return -1;
+                if (trex_box.type == UINT32_C(0x74726578)) { /* trex */
+                    const uint8_t* p = data + trex_box.payload;
+                    size_t length = trex_box.end - trex_box.payload;
+                    uint32_t track_id;
+                    uint32_t i;
+                    if (length < 24u || p[0] != 0u) return -1;
+                    track_id = read_be32(p + 4u);
+                    for (i = 0u; i < track_count; ++i) {
+                        if (tracks[i].track_id == track_id) {
+                            trex[i].duration = read_be32(p + 12u);
+                            trex[i].size = read_be32(p + 16u);
+                            trex[i].flags = read_be32(p + 20u);
+                            trex[i].present = 1;
+                            break;
+                        }
+                    }
+                }
+                t = trex_box.end;
+            }
+        }
+        child = box.end;
+    }
+    return found;
+}
+
+/* Per-walk fragment state. The next_dts / prev_end arrays and the
+ * sink are snapshotted at each fragment start and restored when a
+ * fragment turns out to be truncated (partial), which is what
+ * makes fragments atomic in the walk. */
+typedef struct Mp4FragWalkState {
+    const uint8_t* data;
+    size_t source_bytes;
+    const RinMediaDemuxTrackV1* tracks;
+    uint32_t track_count;
+    const Mp4TrexDefaults* trex;
+    Mp4FragSink* sink;
+    uint64_t next_dts[RIN_MEDIA_DEMUX_MAX_TRACKS];
+    uint64_t prev_end[RIN_MEDIA_DEMUX_MAX_TRACKS];
+    uint8_t have_dts[RIN_MEDIA_DEMUX_MAX_TRACKS];
+    uint8_t have_prev_end[RIN_MEDIA_DEMUX_MAX_TRACKS];
+    uint64_t expected_seq; /* 0 = no fragment seen yet */
+    uint64_t last_offset;
+    int have_last_offset;
+} Mp4FragWalkState;
+
+#define MP4_FRAG_MAX_TRAFS 32u
+#define MP4_FRAG_MAX_TRUNS 128u
+#define MP4_FRAG_MAX_TRUN_SAMPLES (1u << 20)
+
+/* Emit one resolved sample into the sink. Returns 0 only on a
+ * timestamp overflow (structural). The track end used for
+ * duration reporting is the DECODE end (dts + duration), matching
+ * the mdhd semantics of the sample-table path: with composition
+ * offsets the presentation end can run past it by the initial
+ * presentation offset, which is not media duration. */
+static int mp4_frag_emit(Mp4FragWalkState* st, uint32_t track_index,
+                         uint64_t byte_offset, uint32_t byte_size,
+                         uint64_t timestamp, uint64_t dts,
+                         uint32_t duration, uint32_t flags)
+{
+    Mp4FragSink* sink = st->sink;
+    if (UINT64_MAX - dts < duration) return 0;
+    if (sink->table != NULL && sink->total >= sink->first &&
+        sink->table->packet_count < RIN_MEDIA_DEMUX_MAX_PACKETS) {
+        RinMediaDemuxPacketV1* packet =
+            &sink->table->packets[sink->table->packet_count++];
+        memset(packet, 0, sizeof(*packet));
+        packet->byte_offset = byte_offset;
+        packet->byte_size = byte_size;
+        packet->track_id = st->tracks[track_index].track_id;
+        packet->timestamp_ticks = timestamp;
+        packet->duration_ticks = duration;
+        packet->flags = flags;
+    }
+    sink->total += 1u;
+    if (dts + duration > sink->track_end[track_index])
+        sink->track_end[track_index] = dts + duration;
+    return 1;
+}
+
+/* Process one trun box. Returns 1 on success, 0 on structural
+ * malformation, -1 when a sample extent overruns the source span
+ * (the fragment is truncated: the caller rolls it back). */
+static int mp4_frag_trun(Mp4FragWalkState* st, const uint8_t* p,
+                         size_t length, uint32_t track_index,
+                         const Mp4TrexDefaults* defaults, uint64_t base,
+                         int have_mdat, size_t moof_end,
+                         uint64_t* cursor_io, int* cursor_set_io,
+                         uint64_t* dts_io, uint64_t* range_start,
+                         uint64_t* range_end)
+{
+    uint8_t version;
+    uint32_t flags;
+    uint32_t count;
+    size_t pos = 8u;
+    int has_offset, has_first_flags;
+    uint32_t entry_size = 0u;
+    uint64_t cursor = *cursor_io;
+    uint64_t dts = *dts_io;
+    uint32_t first_flags = 0u;
+    uint32_t i;
+    const Mp4TrexDefaults* trex = defaults;
+
+    if (length < 8u) return 0;
+    version = p[0];
+    if (version > 1u) return 0;
+    flags = ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+    count = read_be32(p + 4u);
+    if (count > MP4_FRAG_MAX_TRUN_SAMPLES) return 0;
+    has_offset = (flags & 0x000001u) != 0u;
+    has_first_flags = (flags & 0x000004u) != 0u;
+    if ((flags & 0x000100u) != 0u) entry_size += 4u;
+    if ((flags & 0x000200u) != 0u) entry_size += 4u;
+    if ((flags & 0x000400u) != 0u) entry_size += 4u;
+    if ((flags & 0x000800u) != 0u) entry_size += 4u;
+    if (has_offset) pos += 4u;
+    if (has_first_flags) pos += 4u;
+    if (length - 8u < (size_t)(pos - 8u) ||
+        (uint64_t)(length - pos) < (uint64_t)count * entry_size)
+        return 0;
+    if (has_offset) {
+        int32_t data_offset = (int32_t)read_be32(p + 8u);
+        if (data_offset >= 0) {
+            if (UINT64_MAX - base < (uint64_t)data_offset) return 0;
+            cursor = base + (uint64_t)data_offset;
+        } else {
+            if (base < (uint64_t)(-(int64_t)data_offset)) return 0;
+            cursor = base - (uint64_t)(-(int64_t)data_offset);
+        }
+        *cursor_set_io = 1;
+    } else if (!*cursor_set_io) {
+        /* No data offset and no preceding trun in this traf: the
+         * samples start right after the moof, which is only
+         * locatable when an mdat actually follows it. */
+        if (!have_mdat) return 0;
+        cursor = (uint64_t)moof_end + 8u;
+        *cursor_set_io = 1;
+    }
+    if (has_first_flags)
+        first_flags = read_be32(p + 8u + (has_offset ? 4u : 0u));
+    *range_start = cursor;
+    for (i = 0u; i < count; ++i) {
+        uint32_t duration = trex->present ? trex->duration : 0u;
+        uint32_t size = trex->present ? trex->size : 0u;
+        uint32_t sample_flags = trex->present ? trex->flags : 0u;
+        uint32_t cto = 0u;
+        uint64_t timestamp;
+        if ((flags & 0x000100u) != 0u) {
+            duration = read_be32(p + pos);
+            pos += 4u;
+        }
+        if ((flags & 0x000200u) != 0u) {
+            size = read_be32(p + pos);
+            pos += 4u;
+        }
+        if ((flags & 0x000400u) != 0u) {
+            sample_flags = read_be32(p + pos);
+            pos += 4u;
+        } else if (i == 0u && has_first_flags) {
+            sample_flags = first_flags;
+        }
+        if ((flags & 0x000800u) != 0u) {
+            cto = read_be32(p + pos);
+            pos += 4u;
+        }
+        /* `defaults` is the caller's resolved record: the track's
+         * trex defaults with this traf's tfhd defaults folded over
+         * them (see mp4_frag_traf). */
+        if (duration == 0u || size == 0u ||
+            size > RIN_MEDIA_DEMUX_MAX_PACKET_BYTES)
+            return 0;
+        if (cursor > (uint64_t)st->source_bytes ||
+            (uint64_t)size > (uint64_t)st->source_bytes - cursor)
+            return -1; /* truncated mid-fragment */
+        if (st->have_last_offset && cursor < st->last_offset)
+            return 0; /* sample offsets must not go backwards */
+        st->last_offset = cursor;
+        st->have_last_offset = 1;
+        if (version == 1u && (cto & 0x80000000u) != 0u) {
+            uint64_t back = (uint64_t)(-(int64_t)(int32_t)cto);
+            if (back > dts) return 0;
+            timestamp = dts - back;
+        } else {
+            if (UINT64_MAX - dts < (uint64_t)cto) return 0;
+            timestamp = dts + (uint64_t)cto;
+        }
+        if (!mp4_frag_emit(st, track_index, cursor, size, timestamp,
+                           dts, duration,
+                           (sample_flags & 0x00010000u) != 0u
+                               ? 0u
+                               : RIN_MEDIA_DEMUX_PACKET_KEYFRAME))
+            return 0;
+        cursor += size;
+        if (UINT64_MAX - dts < duration) return 0;
+        dts += duration;
+    }
+    *range_end = cursor;
+    *cursor_io = cursor;
+    *dts_io = dts;
+    return 1;
+}
+
+/* Process one traf box. Same return contract as mp4_frag_trun. */
+static int mp4_frag_traf(Mp4FragWalkState* st, size_t traf_payload,
+                         size_t traf_end, size_t moof_offset,
+                         size_t moof_end, int have_mdat,
+                         uint64_t* ranges_start, uint64_t* ranges_end,
+                         uint32_t* range_count)
+{
+    size_t child = traf_payload;
+    int have_tfhd = 0;
+    int have_tfdt = 0;
+    uint32_t track_id = 0;
+    int track_index = -1;
+    uint64_t tfhd_base = 0;
+    int tfhd_has_base = 0;
+    int tfhd_default_base_is_moof = 0;
+    uint32_t tfhd_duration = 0, tfhd_size = 0, tfhd_flags = 0;
+    int tfhd_has_duration = 0, tfhd_has_size = 0, tfhd_has_flags = 0;
+    uint64_t tfdt_base = 0;
+    uint64_t cursor = 0;
+    int cursor_set = 0;
+    uint64_t dts = 0;
+    int dts_started = 0;
+    uint32_t trun_count = 0;
+
+    while (child < traf_end) {
+        BoxView box;
+        const uint8_t* p;
+        size_t length;
+        if (!iso_box(st->data, traf_end, child, &box)) return 0;
+        p = st->data + box.payload;
+        length = box.end - box.payload;
+        if (box.type == UINT32_C(0x74666864)) { /* tfhd */
+            uint32_t tflags;
+            size_t pos = 8u;
+            if (have_tfhd || length < 8u || p[0] != 0u) return 0;
+            tflags = ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) |
+                     p[3];
+            track_id = read_be32(p + 4u);
+            if ((tflags & 0x000001u) != 0u) {
+                if (length < pos + 8u) return 0;
+                tfhd_base = read_be64(p + pos);
+                pos += 8u;
+                tfhd_has_base = 1;
+            }
+            if ((tflags & 0x000002u) != 0u) {
+                if (length < pos + 4u) return 0;
+                pos += 4u; /* sample_description_index: not needed */
+            }
+            if ((tflags & 0x000008u) != 0u) {
+                if (length < pos + 4u) return 0;
+                tfhd_duration = read_be32(p + pos);
+                pos += 4u;
+                tfhd_has_duration = 1;
+            }
+            if ((tflags & 0x000010u) != 0u) {
+                if (length < pos + 4u) return 0;
+                tfhd_size = read_be32(p + pos);
+                pos += 4u;
+                tfhd_has_size = 1;
+            }
+            if ((tflags & 0x000020u) != 0u) {
+                if (length < pos + 4u) return 0;
+                tfhd_flags = read_be32(p + pos);
+                pos += 4u;
+                tfhd_has_flags = 1;
+            }
+            tfhd_default_base_is_moof = (tflags & 0x020000u) != 0u;
+            have_tfhd = 1;
+            {
+                uint32_t i;
+                for (i = 0u; i < st->track_count; ++i) {
+                    if (st->tracks[i].track_id == track_id) {
+                        track_index = (int)i;
+                        break;
+                    }
+                }
+            }
+            if (track_index < 0) return 0; /* unknown track */
+        } else if (box.type == UINT32_C(0x74666474)) { /* tfdt */
+            if (!have_tfhd || have_tfdt || trun_count != 0u) return 0;
+            if (p[0] == 0u) {
+                if (length < 8u) return 0;
+                tfdt_base = read_be32(p + 4u);
+            } else if (p[0] == 1u) {
+                if (length < 12u) return 0;
+                tfdt_base = read_be64(p + 4u);
+            } else {
+                return 0;
+            }
+            have_tfdt = 1;
+        } else if (box.type == UINT32_C(0x7472756e)) { /* trun */
+            Mp4TrexDefaults resolved;
+            uint64_t base;
+            uint64_t range_start = 0, range_end = 0;
+            int r;
+            if (!have_tfhd) return 0;
+            if (++trun_count > MP4_FRAG_MAX_TRUNS) return 0;
+            if (!dts_started) {
+                dts = have_tfdt ? tfdt_base
+                                : (st->have_dts[track_index]
+                                       ? st->next_dts[track_index]
+                                       : 0u);
+                dts_started = 1;
+            }
+            /* Fold the tfhd defaults over the trex defaults for
+             * this trun: mp4_frag_trun reads a single defaults
+             * record. */
+            resolved = st->trex[track_index];
+            if (tfhd_has_duration) {
+                resolved.duration = tfhd_duration;
+                resolved.present = 1;
+            }
+            if (tfhd_has_size) {
+                resolved.size = tfhd_size;
+                resolved.present = 1;
+            }
+            if (tfhd_has_flags) {
+                resolved.flags = tfhd_flags;
+                resolved.present = 1;
+            }
+            if (tfhd_has_base)
+                base = tfhd_base;
+            else if (tfhd_default_base_is_moof)
+                base = (uint64_t)moof_offset;
+            else if (st->have_prev_end[track_index])
+                base = st->prev_end[track_index];
+            else
+                base = (uint64_t)moof_offset;
+            r = mp4_frag_trun(st, p, length, (uint32_t)track_index,
+                              &resolved, base, have_mdat, moof_end,
+                              &cursor, &cursor_set, &dts, &range_start,
+                              &range_end);
+            if (r != 1) return r;
+            if (*range_count >= MP4_FRAG_MAX_TRUNS) return 0;
+            ranges_start[*range_count] = range_start;
+            ranges_end[*range_count] = range_end;
+            *range_count += 1u;
+            st->prev_end[track_index] = cursor;
+            st->have_prev_end[track_index] = 1u;
+        }
+        /* Any other traf child (sdtp, uuid, ...) is skipped. */
+        child = box.end;
+    }
+    if (!have_tfhd) return 0;
+    if (dts_started) {
+        st->next_dts[track_index] = dts;
+        st->have_dts[track_index] = 1u;
+    } else if (have_tfdt) {
+        st->next_dts[track_index] = tfdt_base;
+        st->have_dts[track_index] = 1u;
+    }
+    return 1;
+}
+
+/* Process one moof box. Same return contract as mp4_frag_trun. */
+static int mp4_frag_moof(Mp4FragWalkState* st, size_t moof_offset,
+                         size_t moof_payload, size_t moof_end,
+                         int have_mdat, size_t mdat_payload,
+                         size_t mdat_end)
+{
+    /* Snapshot for fragment-atomic rollback. */
+    Mp4FragSink sink_snapshot = *st->sink;
+    uint32_t table_count_snapshot =
+        st->sink->table != NULL ? st->sink->table->packet_count : 0u;
+    uint64_t next_dts_snapshot[RIN_MEDIA_DEMUX_MAX_TRACKS];
+    uint64_t prev_end_snapshot[RIN_MEDIA_DEMUX_MAX_TRACKS];
+    uint8_t have_dts_snapshot[RIN_MEDIA_DEMUX_MAX_TRACKS];
+    uint8_t have_prev_end_snapshot[RIN_MEDIA_DEMUX_MAX_TRACKS];
+    uint64_t last_offset_snapshot = st->last_offset;
+    int have_last_snapshot = st->have_last_offset;
+    uint64_t ranges_start[MP4_FRAG_MAX_TRUNS];
+    uint64_t ranges_end[MP4_FRAG_MAX_TRUNS];
+    uint32_t range_count = 0u;
+    uint32_t traf_count = 0u;
+    size_t child = moof_payload;
+    BoxView box;
+
+    memcpy(next_dts_snapshot, st->next_dts, sizeof(next_dts_snapshot));
+    memcpy(prev_end_snapshot, st->prev_end, sizeof(prev_end_snapshot));
+    memcpy(have_dts_snapshot, st->have_dts, sizeof(have_dts_snapshot));
+    memcpy(have_prev_end_snapshot, st->have_prev_end,
+           sizeof(have_prev_end_snapshot));
+
+    /* mfhd must be the first child. */
+    if (!iso_box(st->data, moof_end, child, &box) ||
+        box.type != UINT32_C(0x6d666864) || /* mfhd */
+        box.end - box.payload < 8u || st->data[box.payload] != 0u)
+        return 0;
+    {
+        uint32_t sequence = read_be32(st->data + box.payload + 4u);
+        if (st->expected_seq != 0u &&
+            (uint64_t)sequence != st->expected_seq)
+            return 0; /* sequence gap or repeat */
+        st->expected_seq = (uint64_t)sequence + 1u;
+    }
+    child = box.end;
+    while (child < moof_end) {
+        if (!iso_box(st->data, moof_end, child, &box)) return 0;
+        if (box.type == UINT32_C(0x74726166)) { /* traf */
+            int r;
+            if (++traf_count > MP4_FRAG_MAX_TRAFS) return 0;
+            r = mp4_frag_traf(st, box.payload, box.end, moof_offset,
+                              moof_end, have_mdat, ranges_start,
+                              ranges_end, &range_count);
+            if (r == 1) {
+                /* continue */
+            } else if (r == -1) {
+                /* Truncated fragment: roll everything back. */
+                *st->sink = sink_snapshot;
+                if (st->sink->table != NULL)
+                    st->sink->table->packet_count = table_count_snapshot;
+                memcpy(st->next_dts, next_dts_snapshot,
+                       sizeof(next_dts_snapshot));
+                memcpy(st->prev_end, prev_end_snapshot,
+                       sizeof(prev_end_snapshot));
+                memcpy(st->have_dts, have_dts_snapshot,
+                       sizeof(have_dts_snapshot));
+                memcpy(st->have_prev_end, have_prev_end_snapshot,
+                       sizeof(have_prev_end_snapshot));
+                st->last_offset = last_offset_snapshot;
+                st->have_last_offset = have_last_snapshot;
+                return -1;
+            } else {
+                return 0;
+            }
+        }
+        /* Other moof children (uuid, ...) are skipped. */
+        child = box.end;
+    }
+    /* Pairwise non-overlap of the fragment's data ranges, and
+     * containment in the following mdat for ranges that begin
+     * inside it. */
+    {
+        uint32_t i, j;
+        for (i = 0u; i < range_count; ++i) {
+            for (j = i + 1u; j < range_count; ++j) {
+                if (ranges_start[i] < ranges_end[j] &&
+                    ranges_start[j] < ranges_end[i])
+                    return 0;
+            }
+            if (have_mdat && ranges_start[i] < (uint64_t)mdat_end &&
+                (ranges_start[i] < (uint64_t)mdat_payload ||
+                 ranges_end[i] > (uint64_t)mdat_end))
+                return 0;
+        }
+    }
+    return 1;
+}
+
+static int mp4_frag_walk(const uint8_t* data, size_t source_bytes,
+                         const RinMediaDemuxTrackV1* tracks,
+                         uint32_t track_count,
+                         const Mp4TrexDefaults* trex,
+                         Mp4FragSink* sink)
+{
+    Mp4FragWalkState st;
+    size_t offset = 0u;
+    memset(&st, 0, sizeof(st));
+    st.data = data;
+    st.source_bytes = source_bytes;
+    st.tracks = tracks;
+    st.track_count = track_count;
+    st.trex = trex;
+    st.sink = sink;
+    while (offset < source_bytes) {
+        BoxView box;
+        if (!iso_box(data, source_bytes, offset, &box))
+            break; /* truncated tail: the walk ends successfully */
+        if (box.type == UINT32_C(0x6d6f6f66)) { /* moof */
+            int have_mdat = 0;
+            size_t mdat_payload = 0u, mdat_end = 0u;
+            BoxView next;
+            int r;
+            if (iso_box(data, source_bytes, box.end, &next) &&
+                next.type == UINT32_C(0x6d646174)) { /* mdat */
+                have_mdat = 1;
+                mdat_payload = next.payload;
+                mdat_end = next.end;
+            }
+            r = mp4_frag_moof(&st, offset, box.payload, box.end,
+                              have_mdat, mdat_payload, mdat_end);
+            if (r == 0) return 0;
+            if (r < 0) break; /* partial fragment rolled back */
+        }
+        offset = box.end;
+    }
+    return 1;
+}
+
+/* Slice a fully indexed table down to the window starting at
+ * first (used by the non-fragmented paths, whose tables are
+ * whole-file by construction). */
+static void mp4_slice_table(RinMediaDemuxPacketTableV1* output,
+                            uint32_t first)
+{
+    if (first == 0u) return;
+    if (first >= output->packet_count) {
+        output->packet_count = 0u;
+        return;
+    }
+    memmove(&output->packets[0], &output->packets[first],
+            (size_t)(output->packet_count - first) *
+                sizeof(output->packets[0]));
+    output->packet_count -= first;
+}
+
+static int mp4_index_packets_stbl(const uint8_t* data, size_t source_bytes,
+                                  const RinMediaDemuxInfoV1* info,
+                                  RinMediaDemuxPacketTableV1* output)
 {
     size_t offset = 0u;
     int found = 0;
@@ -2369,6 +2976,61 @@ static int mp4_index_packets(const uint8_t* data, size_t source_bytes,
         offset = box.end;
     }
     return found && output->packet_count != 0u;
+}
+
+/* Fragment-aware MP4 indexing: locates the moov, and when it
+ * carries an mvex the fragment walker produces the packets (with
+ * the caller's window applied); otherwise the stbl indexer runs
+ * and its whole-file table is sliced to the window. *total_out
+ * always receives the stream's total packet count on success. */
+static int mp4_index_internal(const uint8_t* data, size_t source_bytes,
+                              const RinMediaDemuxInfoV1* info,
+                              uint32_t first,
+                              RinMediaDemuxPacketTableV1* output,
+                              uint32_t* total_out)
+{
+    size_t offset = 0u;
+    int fragmented = 0;
+    size_t moov_payload = 0u, moov_end = 0u;
+    while (offset < source_bytes) {
+        BoxView box;
+        if (!iso_box(data, source_bytes, offset, &box)) break;
+        if (box.type == UINT32_C(0x6d6f6f76)) { /* moov */
+            size_t child = box.payload;
+            moov_payload = box.payload;
+            moov_end = box.end;
+            while (child < box.end) {
+                BoxView child_box;
+                if (!iso_box(data, box.end, child, &child_box)) break;
+                if (child_box.type == UINT32_C(0x6d766578))
+                    fragmented = 1;
+                child = child_box.end;
+            }
+            break;
+        }
+        offset = box.end;
+    }
+    if (fragmented) {
+        Mp4TrexDefaults trex[RIN_MEDIA_DEMUX_MAX_TRACKS];
+        Mp4FragSink sink;
+        memset(trex, 0, sizeof(trex));
+        if (mp4_parse_trex(data, moov_payload, moov_end, info->tracks,
+                           info->track_count, trex) < 0)
+            return 0;
+        memset(&sink, 0, sizeof(sink));
+        sink.table = output;
+        sink.first = first;
+        if (!mp4_frag_walk(data, source_bytes, info->tracks,
+                           info->track_count, trex, &sink))
+            return 0;
+        *total_out = sink.total;
+        return 1;
+    }
+    if (!mp4_index_packets_stbl(data, source_bytes, info, output))
+        return 0;
+    *total_out = output->packet_count;
+    mp4_slice_table(output, first);
+    return 1;
 }
 
 static int webm_track_number(const uint8_t* data, size_t length,
@@ -2686,19 +3348,19 @@ static void sort_packets(RinMediaDemuxPacketTableV1* output)
     }
 }
 
-int rin_media_container_index_packets(
-    const uint8_t* data, size_t source_bytes,
-    const RinMediaDemuxInfoV1* info, size_t info_size,
-    RinMediaDemuxPacketTableV1* output, size_t output_size)
+static int index_validate(const uint8_t* data, size_t source_bytes,
+                            const RinMediaDemuxInfoV1* info,
+                            size_t info_size,
+                            const RinMediaDemuxPacketTableV1* output,
+                            size_t output_size)
 {
-    int result;
-    clear_bounded(output, output_size, sizeof(*output));
     if (!data || source_bytes == 0u ||
         source_bytes > RIN_MEDIA_CONTAINER_PROBE_MAX_BYTES || !info ||
         info_size < sizeof(*info) || info->struct_size != sizeof(*info) ||
         info->abi_version != RIN_MEDIA_DEMUX_ABI_V1 ||
-        info->track_count == 0u || info->track_count > RIN_MEDIA_DEMUX_MAX_TRACKS ||
-        !output || output_size < sizeof(*output))
+        info->track_count == 0u ||
+        info->track_count > RIN_MEDIA_DEMUX_MAX_TRACKS || !output ||
+        output_size < sizeof(*output))
         return RIN_MEDIA_DEMUX_INVALID;
     if (info->container_id != RIN_MEDIA_CONTAINER_MP4 &&
         info->container_id != RIN_MEDIA_CONTAINER_WEBM &&
@@ -2709,11 +3371,24 @@ int rin_media_container_index_packets(
         info->container_id != RIN_MEDIA_CONTAINER_FLAC &&
         info->container_id != RIN_MEDIA_CONTAINER_ADTS)
         return RIN_MEDIA_DEMUX_UNSUPPORTED;
-    output->struct_size = sizeof(*output);
-    output->abi_version = RIN_MEDIA_DEMUX_ABI_V1;
-    result = info->container_id == RIN_MEDIA_CONTAINER_MP4 ?
-        mp4_index_packets(data, source_bytes, info, output) :
-        info->container_id == RIN_MEDIA_CONTAINER_OGG ?
+    return RIN_MEDIA_DEMUX_OK;
+}
+
+/* Run the container's indexer with a window start; *total_out
+ * receives the total packet count on success. MP4 goes through
+ * the fragment-aware indexer; every other container indexes its
+ * whole-file table and slices it. */
+static int index_for_container(const uint8_t* data, size_t source_bytes,
+                               const RinMediaDemuxInfoV1* info,
+                               uint32_t first,
+                               RinMediaDemuxPacketTableV1* output,
+                               uint32_t* total_out)
+{
+    int result;
+    if (info->container_id == RIN_MEDIA_CONTAINER_MP4)
+        return mp4_index_internal(data, source_bytes, info, first,
+                                  output, total_out);
+    result = info->container_id == RIN_MEDIA_CONTAINER_OGG ?
         (info->tracks[0].codec_id == RIN_MEDIA_CODEC_OPUS ?
          ogg_opus_index_packets(data, source_bytes, info, output) :
          ogg_vorbis_index_packets(data, source_bytes, info, output)) :
@@ -2726,9 +3401,63 @@ int rin_media_container_index_packets(
         info->container_id == RIN_MEDIA_CONTAINER_ADTS ?
         adts_index_packets(data, source_bytes, info, output) :
         webm_index_packets(data, source_bytes, info, output);
-    if (!result || output->packet_count == 0u) {
+    if (!result) return 0;
+    *total_out = output->packet_count;
+    mp4_slice_table(output, first);
+    return 1;
+}
+
+int rin_media_container_index_packets(
+    const uint8_t* data, size_t source_bytes,
+    const RinMediaDemuxInfoV1* info, size_t info_size,
+    RinMediaDemuxPacketTableV1* output, size_t output_size)
+{
+    int valid;
+    int result;
+    uint32_t total = 0u;
+    clear_bounded(output, output_size, sizeof(*output));
+    valid = index_validate(data, source_bytes, info, info_size, output,
+                           output_size);
+    if (valid != RIN_MEDIA_DEMUX_OK) return valid;
+    output->struct_size = sizeof(*output);
+    output->abi_version = RIN_MEDIA_DEMUX_ABI_V1;
+    result = index_for_container(data, source_bytes, info, 0u, output,
+                                 &total);
+    if (!result || total == 0u || total > RIN_MEDIA_DEMUX_MAX_PACKETS) {
         clear_bounded(output, output_size, sizeof(*output));
         return RIN_MEDIA_DEMUX_UNSUPPORTED;
+    }
+    sort_packets(output);
+    return RIN_MEDIA_DEMUX_OK;
+}
+
+int rin_media_container_index_packets_from(
+    const uint8_t* data, size_t source_bytes,
+    const RinMediaDemuxInfoV1* info, size_t info_size,
+    uint32_t first_packet,
+    RinMediaDemuxPacketTableV1* output, size_t output_size,
+    uint32_t* total_packets)
+{
+    int valid;
+    int result;
+    uint32_t total = 0u;
+    if (total_packets) *total_packets = 0u;
+    clear_bounded(output, output_size, sizeof(*output));
+    valid = index_validate(data, source_bytes, info, info_size, output,
+                           output_size);
+    if (valid != RIN_MEDIA_DEMUX_OK) return valid;
+    output->struct_size = sizeof(*output);
+    output->abi_version = RIN_MEDIA_DEMUX_ABI_V1;
+    result = index_for_container(data, source_bytes, info, first_packet,
+                                 output, &total);
+    if (!result) {
+        clear_bounded(output, output_size, sizeof(*output));
+        return RIN_MEDIA_DEMUX_UNSUPPORTED;
+    }
+    if (total_packets) *total_packets = total;
+    if (first_packet > total) {
+        clear_bounded(output, output_size, sizeof(*output));
+        return RIN_MEDIA_DEMUX_INVALID;
     }
     sort_packets(output);
     return RIN_MEDIA_DEMUX_OK;
