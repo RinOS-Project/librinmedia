@@ -853,40 +853,33 @@ static void h264_pred4(const RinMediaH264EncoderV1* enc, int X, int Y,
 }
 
 /* Most probable Intra_4x4 mode for the block at 4x4-grid position
- * (gx, gy): the minimum of the left and top neighbours' modes when
- * both neighbours were coded Intra_4x4, else DC (2). A neighbour
- * whose mode byte is 0xff was not coded Intra_4x4. */
+ * (gx, gy), derived exactly as ITU-T H.264 8.3.1.1 prescribes and
+ * as the decoder in rinmedia_h264_decode.c implements it: a
+ * neighbouring block coded Intra_4x4 contributes its own mode; a
+ * neighbouring block that exists but is not Intra_4x4 -- an
+ * Intra_16x16 block, an inter block or a skip block, all marked
+ * 0xff in the mode grid -- contributes DC (2) to the minimum; only
+ * a neighbour outside the picture leaves its side unset, which
+ * also yields DC overall. This encoder's PPS declares
+ * constrained_intra_pred_flag = 0, so an inter neighbour is NOT
+ * treated as unavailable for this derivation (that treatment
+ * applies only when the flag is set). An earlier version of this
+ * function forced DC outright whenever a cross-macroblock
+ * neighbour was inter-coded, which desynchronised the
+ * prev/rem_intra4x4_pred_mode bits from every standard decoder at
+ * mixed intra/inter macroblock boundaries whenever the other
+ * neighbour contributed mode 0 or 1. */
 static int h264_i4_mpm(const RinMediaH264EncoderV1* enc, int gx, int gy)
 {
-    /* Most probable mode: each neighbour contributes its own mode,
-     * with a neighbour that is not Intra_4x4 (an Intra_16x16 block,
-     * marked 0xff in the grid) contributing DC (2) to the minimum;
-     * a neighbour outside the picture forces DC outright. This
-     * per-neighbour substitution is what the reference decoder's
-     * mode cache implements -- returning DC whenever either
-     * neighbour is Intra_16x16 would desynchronise the mode bits at
-     * every mixed-mode macroblock boundary. */
     const int gw = (int)(enc->mb_width * 4u);
     int ma = -1, mb = -1;
     if (gx > 0) {
         int m = enc->i4_modes[gy * gw + gx - 1];
         ma = m == 0xff ? 2 : m;
-        /* A neighbour in an inter macroblock is not an intra
-         * neighbour at all: it forces DC, like an unavailable one.
-         * (Only across a macroblock boundary; blocks of the
-         * macroblock being coded are intra by construction.) */
-        if ((gx & 3) == 0 &&
-            enc->mb_kind[(gy / 4) * (int)enc->mb_width + (gx - 1) / 4] !=
-                0u)
-            ma = -1;
     }
     if (gy > 0) {
         int m = enc->i4_modes[(gy - 1) * gw + gx];
         mb = m == 0xff ? 2 : m;
-        if ((gy & 3) == 0 &&
-            enc->mb_kind[((gy - 1) / 4) * (int)enc->mb_width + gx / 4] !=
-                0u)
-            mb = -1;
     }
     if (ma < 0 || mb < 0) return 2;
     return ma < mb ? ma : mb;
