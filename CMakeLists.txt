@@ -9,6 +9,7 @@ project(librinmedia C)
 # tested on any host toolchain.
 add_library(rinmedia STATIC
     rinmedia_aac.c
+    rinmedia_aac_decode.c
     rinmedia_aac_encode.c
     rinmedia_capabilities.c
     rinmedia_demux.c
@@ -39,6 +40,10 @@ if(BUILD_TESTING)
              ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_mux.mp4
              ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_mux_av.mp4
              ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_mux_aac.mp4)
+    add_executable(test_aac_decode tests/test_aac_decode.c)
+    target_link_libraries(test_aac_decode PRIVATE rinmedia)
+    add_test(NAME aac_decode COMMAND test_aac_decode
+             ${CMAKE_CURRENT_BINARY_DIR})
     add_executable(test_aac_encode tests/test_aac_encode.c)
     target_link_libraries(test_aac_encode PRIVATE rinmedia)
     add_test(NAME aac_encode COMMAND test_aac_encode

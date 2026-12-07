@@ -549,6 +549,56 @@ ffprobe reports the audio stream as AAC 48 kHz stereo and ffmpeg
 decodes it with zero errors (48.6 dB SNR on the mux test's stepped
 tone, one-frame delay accounted).
 
+An original AAC-LC decoder (`rinmedia_aac_decode.h`, added
+2026-12-07) completes the pair: raw_data_block and ADTS input,
+SCE/CPE/LFE elements, PCE-defined channel layouts, section and
+scalefactor data, spectral data for Huffman books 1-11 (sign bits
+and the book-11 escape), pulse data, TNS all-pole synthesis
+(region clamped by max_sfb and by the per-rate TNS band limit),
+MS and intensity stereo, PNS (deterministic per-access-unit
+seeded realisation; the standard leaves the noise sequence
+implementation-defined), and sine/KBD IMDCT synthesis with
+overlap-add across every window-sequence transition -- the
+transmitted window shape governs the frame's right half and the
+next frame's left half. CCE, gain control, predictor data,
+non-LC object types and explicit sample rates are refused with a
+typed UNSUPPORTED; the header documents the subset and the
+error-recovery rule (a failed frame poisons exactly one frame of
+overlap history). Measured on this host (2026-12-07) against the
+FFmpeg 8.1.2 reference decoder, sample SNR of this decoder vs
+the reference on this library's own encoder output: silence,
+clicks and the -60 dBFS stream bit-identical; sine 1 kHz
+110.1 dB, stereo pair 110.7 dB, sweep 110.4 dB, full-scale
+111.8 dB, 44.1 kHz mono 112.0 dB; the dense anti-phase pattern
+92.5 dB at 128 kbit/s per channel and bit-identical with the
+tools forced individually. Self-consistency (this decoder vs the
+encoder's source, one-frame delay accounted) reproduces the
+encoder's reference-decoder fidelity table exactly: sine
+51.5 dB, stereo pair 52.3 dB, sweep 55.3 dB, full-scale 54.2 dB,
+44.1 kHz mono 50.8 dB, clicks 28.0 dB, -60 dBFS 31.3 dB
+relative. External reference-encoder streams: a 5.1 stream
+decodes on all six channels (silent channels bit-identical; the
+content channels carry the source's PNS/intensity load); stereo
+streams at 40-128 kbit/s land at 52-71 dB overall, bounded by
+their PNS frames (per-frame ceilings match the noise-band energy
+fraction; one PNS-heavy frame measured 71.7 dB against a 71.9 dB
+ceiling) and by a steady-state KBD plateau of 86-88 dB on dense
+spectra (a sparse reference-encoded tone reaches 96.7 dB; the
+plateau is attributed to the reference's float32 IMDCT rounding
+-- the recovered effective window matches this decoder's to
+~1e-5). Known limitation: intensity stereo as the reference
+encoder applies it to uncorrelated noise bands at low bitrate
+does not follow the implemented phase rule (nor any
+sign/MS-participation variant tried); the affected stream class
+measures ~5 dB sample SNR in the right channel while correlated
+content (dual-mono, anti-phase and scaled pairs, tonal
+intensity) matches at 96+ dB. The decoder's test suite covers
+encode->decode round-trips over the harness signal classes,
+bit-level PCE and 5.1 layout assembly, ADTS equivalence,
+determinism and flush/recovery behaviour, and a truncation /
+bit-flip / garbage robustness sweep; the whole suite is clean
+under ASan/UBSan.
+
 The legacy `rinwav.h` S16 reader sign-extends 24-bit PCM before its bounded
 8-bit downshift and rejects non-finite IEEE float samples before conversion;
 the latter clears the requested output span and leaves the read position
