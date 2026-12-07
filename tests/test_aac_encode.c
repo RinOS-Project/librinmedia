@@ -524,13 +524,18 @@ static void test_tns(void)
      * per-band scalefactors on unshaped frames, so every
      * non-silent TNS-off stream's bytes legitimately change
      * (the silence hash is unchanged -- it has no coded bands
-     * to refine). */
+     * to refine). Slice 17 regenerated ONLY the clicks hash:
+     * its stream is the one golden configuration whose refined
+     * frames drifted under the pre-fix accounting (4 of 16
+     * frames, up to 63 bits, measured with the instrumented
+     * pre-fix encoder); every other configuration measured zero
+     * drift and its hash is unchanged, as the fix requires. */
     CHECK(hash_signal(1, 48000u, 2u, 128000u, 0u,
                       RIN_MEDIA_AAC_TNS_OFF, 16, NULL, NULL) ==
           0x5b71fe00c3032372ull); /* sine1k */
     CHECK(hash_signal(4, 48000u, 2u, 96000u, 0u,
                       RIN_MEDIA_AAC_TNS_OFF, 16, NULL, NULL) ==
-          0x20d6c835c932b360ull); /* clicks */
+          0xdd67e2dd3cf909f0ull); /* clicks */
     CHECK(hash_signal(0, 48000u, 2u, 64000u, 0u,
                       RIN_MEDIA_AAC_TNS_OFF, 8, NULL, NULL) ==
           0x72ba407dcb522da3ull); /* silence */
@@ -1010,6 +1015,153 @@ static void test_pns(void)
     }
 }
 
+/* ---- exact bit accounting (slice 17) ----
+ *
+ * The allocation refinement's running frame total must be
+ * EXACT: after every accepted move it has to equal the size the
+ * writer will emit for the resulting plans, bit for bit. Slice
+ * 15's descent tracked only the scalefactor-chain and spectral
+ * deltas of a move and omitted the section-data delta of a
+ * codebook change, so its tracked total drifted from the true
+ * size (a few hundred bits either way on dense content) and a
+ * refined frame could be emitted over the budget the encoder
+ * had granted it -- the reservoir invariant was then only
+ * empirical. These runs replay the encoder's own budget
+ * arithmetic (per-frame average plus banked reservoir, clamped
+ * exactly as encode_raw clamps it) from the emitted sizes and
+ * assert, for every frame, that the emitted byte-rounded size
+ * fits the budget of that frame, and cumulatively that the
+ * spend never exceeds frames * average. Any accounting drift
+ * that lets a move overshoot shows up here as an over-budget
+ * frame. The matrix covers the configurations the earlier
+ * suites did not pin down, including the all-tools-off
+ * configuration (TNS/M/S/PNS off) where the drift was first
+ * isolated. kind -1 is the slice-7 adversarial alternation
+ * (silence / full-scale noise). */
+static void budget_run(uint32_t rate, uint32_t channels,
+                       uint32_t br, uint32_t wm, uint32_t tns,
+                       uint32_t ms, uint32_t pns, int kind,
+                       int frames)
+{
+    TestEncoder te;
+    size_t avg, hard, rmax, reservoir = 0u, cumulative = 0u;
+    int f;
+    CHECK(test_encoder_init_full(&te, rate, channels, br, wm,
+                                 tns, ms, pns) == 0);
+    avg = (size_t)br * channels * 1024u / rate;
+    hard = 6144u * channels;
+    if (avg > hard) avg = hard;
+    rmax = hard - avg;
+    for (f = 0; f < frames; ++f) {
+        int16_t frame[2048];
+        uint8_t out[8192];
+        size_t w = 0u, budget;
+        long next;
+        if (kind >= 0) {
+            fill_pcm(frame, kind, channels, rate, (long)f * 1024,
+                     1024);
+        } else if (f % 2 == 0) {
+            memset(frame, 0, sizeof frame);
+        } else {
+            fill_noise(frame, channels, 0x12345678u + (uint32_t)f);
+        }
+        CHECK(rin_media_aac_encode_frame(&te.enc, frame, out,
+                                         sizeof out, &w) ==
+              RIN_MEDIA_AAC_ENCODE_OK);
+        budget = avg + reservoir;
+        if (budget > hard) budget = hard;
+        CHECK(w * 8u <= budget);
+        cumulative += w * 8u;
+        CHECK(cumulative <= (size_t)(f + 1) * avg);
+        next = (long)reservoir + (long)avg - (long)(w * 8u);
+        if (next < 0) next = 0;
+        if ((size_t)next > rmax) next = (long)rmax;
+        reservoir = (size_t)next;
+    }
+    free(te.scratch);
+}
+
+static void test_bit_exactness(void)
+{
+    static const int kinds_a[] = { 1, 4, 7, 8, 10, 11 };
+    static const uint32_t rates_a[] = { 32000u, 64000u, 128000u,
+                                        288000u };
+    static const int kinds_b[] = { 1, 4, 7, 10 };
+    static const uint32_t rates_b[] = { 64000u, 128000u };
+    static const uint32_t tns_modes[] = {
+        RIN_MEDIA_AAC_TNS_AUTO, RIN_MEDIA_AAC_TNS_OFF,
+        RIN_MEDIA_AAC_TNS_FORCE_ON
+    };
+    static const uint32_t win_modes[] = {
+        RIN_MEDIA_AAC_WINDOW_AUTO, RIN_MEDIA_AAC_WINDOW_FORCE_SHORT
+    };
+    static const int kinds_m[] = { 1, 3, 7, 10 };
+    static const uint32_t adv_combos[5][3] = {
+        { RIN_MEDIA_AAC_TNS_AUTO, RIN_MEDIA_AAC_MS_AUTO,
+          RIN_MEDIA_AAC_PNS_AUTO },
+        { RIN_MEDIA_AAC_TNS_OFF, RIN_MEDIA_AAC_MS_OFF,
+          RIN_MEDIA_AAC_PNS_OFF },
+        { RIN_MEDIA_AAC_TNS_FORCE_ON, RIN_MEDIA_AAC_MS_AUTO,
+          RIN_MEDIA_AAC_PNS_AUTO },
+        { RIN_MEDIA_AAC_TNS_AUTO, RIN_MEDIA_AAC_MS_FORCE,
+          RIN_MEDIA_AAC_PNS_FORCE },
+        { RIN_MEDIA_AAC_TNS_OFF, RIN_MEDIA_AAC_MS_AUTO,
+          RIN_MEDIA_AAC_PNS_OFF }
+    };
+    size_t a, b, c, d;
+
+    /* All tools off -- the configuration no earlier suite
+     * exercised end to end, across signals and rates. */
+    for (a = 0u; a < sizeof kinds_a / sizeof kinds_a[0]; ++a)
+        for (b = 0u; b < sizeof rates_a / sizeof rates_a[0]; ++b)
+            budget_run(48000u, 2u, rates_a[b],
+                       RIN_MEDIA_AAC_WINDOW_AUTO,
+                       RIN_MEDIA_AAC_TNS_OFF, RIN_MEDIA_AAC_MS_OFF,
+                       RIN_MEDIA_AAC_PNS_OFF, kinds_a[a], 24);
+
+    /* TNS x window cross with M/S and PNS automatic. */
+    for (a = 0u; a < sizeof kinds_b / sizeof kinds_b[0]; ++a)
+        for (b = 0u; b < sizeof rates_b / sizeof rates_b[0]; ++b)
+            for (c = 0u; c < 3u; ++c)
+                for (d = 0u; d < 2u; ++d)
+                    budget_run(48000u, 2u, rates_b[b], win_modes[d],
+                               tns_modes[c], RIN_MEDIA_AAC_MS_AUTO,
+                               RIN_MEDIA_AAC_PNS_AUTO, kinds_b[a],
+                               16);
+
+    /* All tools forced on. */
+    for (a = 0u; a < 2u; ++a)
+        for (b = 0u; b < sizeof rates_b / sizeof rates_b[0]; ++b)
+            budget_run(48000u, 2u, rates_b[b],
+                       RIN_MEDIA_AAC_WINDOW_AUTO,
+                       RIN_MEDIA_AAC_TNS_FORCE_ON,
+                       RIN_MEDIA_AAC_MS_FORCE,
+                       RIN_MEDIA_AAC_PNS_FORCE, kinds_b[a + 2], 16);
+
+    /* Mono across the TNS modes. */
+    for (a = 0u; a < sizeof kinds_m / sizeof kinds_m[0]; ++a)
+        for (b = 0u; b < sizeof rates_b / sizeof rates_b[0]; ++b)
+            for (c = 0u; c < 3u; ++c)
+                budget_run(48000u, 1u, rates_b[b],
+                           RIN_MEDIA_AAC_WINDOW_AUTO, tns_modes[c],
+                           RIN_MEDIA_AAC_MS_AUTO,
+                           RIN_MEDIA_AAC_PNS_AUTO, kinds_m[a], 16);
+
+    /* One off-48k rate so the budget arithmetic itself is
+     * exercised at a non-round average. */
+    budget_run(44100u, 1u, 128000u, RIN_MEDIA_AAC_WINDOW_AUTO,
+               RIN_MEDIA_AAC_TNS_OFF, RIN_MEDIA_AAC_MS_OFF,
+               RIN_MEDIA_AAC_PNS_OFF, 1, 16);
+
+    /* Adversarial alternation under five tool combinations:
+     * the reservoir invariant in its strict form. */
+    for (a = 0u; a < 5u; ++a)
+        for (b = 0u; b < sizeof rates_b / sizeof rates_b[0]; ++b)
+            budget_run(48000u, 2u, rates_b[b],
+                       RIN_MEDIA_AAC_WINDOW_AUTO, adv_combos[a][0],
+                       adv_combos[a][1], adv_combos[a][2], -1, 100);
+}
+
 int main(int argc, char** argv)
 {
     const char* dir = argc > 1 ? argv[1] : ".";
@@ -1253,6 +1405,7 @@ int main(int argc, char** argv)
     test_tns();
     test_ms();
     test_pns();
+    test_bit_exactness();
 
     printf("test_aac_encode: checks=%d failures=%d\n", checks, failures);
     return failures == 0 ? 0 : 1;

@@ -681,6 +681,77 @@ on pure tones today). The protected starved-sine
 configurations are therefore pinned as bit-identical
 automatic-mode outputs rather than as a TNS win.
 
+Slice 17 (2026-12-07) fixed the accounting at the root and
+removed the slice-16 workaround. `refine_try` now folds the
+exact section-data delta of a codebook change into the
+descent's running total -- recomputed from the affected
+channel's whole codebook array at the frame's max_sfb, and
+only when the move actually changes the band's book -- so the
+tracked total equals `frame_bits()` of the resulting plans
+bit for bit, in every configuration (the M/S mask, TNS data
+and max_sfb are the only other frame-size inputs, and all
+three are fixed while the descent runs). An instrumented
+build confirms it directly: pre-fix, the tracked total
+drifted on most refined frames of dense content (noise at
+128 kbit/s per channel: 24 of 25 frames, up to 207 bits;
+the silence/noise adversarial alternation at 128 kbit/s:
+163 of 170 frames, up to 234 bits; the all-off configuration
+up to 260 bits), and a parallel total carrying only the
+section term matched the exact size on every frame; post-fix
+the tracked total matches on every refined frame of the same
+corpus (0 drifted, max drift 0). The encoder suite gained a
+budget-exactness matrix (test_bit_exactness: the harness
+signals across rates 32-288 kbit/s per channel, TNS modes,
+window modes, mono and stereo, the all-off and all-force
+configurations, and the adversarial alternation under five
+tool combinations) asserting per frame that the emitted
+byte-rounded size fits the exact budget the encoder granted
+itself, replayed through the reservoir arithmetic, and
+cumulatively that the spend never exceeds frames * average.
+Against the pre-fix encoder that matrix fails 995 checks
+(all in the new assertions; every pre-existing check still
+passes); post-fix it passes in full, as does a 7,912-frame
+external budget probe that found 876 over-budget frames
+pre-fix and none post-fix. With exact accounting the
+automatic-TNS choice is again a clean decoded-error
+comparison: the slice-16 reduced-budget re-run of the
+unshaped candidate and its shaped-fallback guard are gone.
+Quality (reference decoder, delay-compensated, the slice-15
+harness at 48 kHz): the standard table is unchanged within
+0.16 dB everywhere -- sine 53.77, tone pair 54.21,
+full-scale 55.98, dual mono 54.15, centre 53.93, sweep
+57.56, clicks 29.20 / 52.62, noise -0.62 / 11.14, pattern
+stereo 18.48 / 21.74 / 24.92 / 37.94 / 43.37 at
+32 / 48 / 64 / 96 / 128 kbit/s per channel, pattern at
+288 kbit/s 44.82, pattern mono 14.51 / 15.62 / 17.87 /
+21.69 / 24.94. The own decoder reproduces the same numbers
+on the new streams. Two honest notes: the pattern at
+64 kbit/s stereo did NOT recover toward its TNS-off score
+(24.92 against off's 25.31) -- with the re-runs gone the gap
+that remains is the greedy per-frame choice and reservoir
+coupling slice 16 already named at 32 kbit/s mono, not
+accounting; and through RinStudio's export path, whose
+round-trip test encodes this same pattern family, the
+removal of the re-runs was worth much more (its aligned
+round-trip SNR moved 25.22 -> 42.09 dB, out of the top of
+the bracket that test pins -- a RinStudio-side expectation
+update, not a librinmedia change). The starved-sine (lb)
+configurations adopted as protected in slice 16 are
+byte-identical in automatic mode at 48 kHz (53.33 / 53.33 /
+53.20 / 46.61 dB stand); a wider lb scan (44.1-96 kHz,
+24-32 kbit/s per channel) shows mixed second-order movements
+on the most starved mono configurations (+2.28 dB at
+88.2 kHz auto, -1.11 dB at 96 kHz), where a few hundred bits
+per frame is the whole budget. One golden hash changed: the
+TNS-off clicks stream, the only golden configuration whose
+frames drifted pre-fix (4 of 16 frames, up to 63 bits); the
+other seven measured zero drift and are unchanged, as the
+fix requires. Encode time on the 1200-frame mixed corpus at
+-O0 is unchanged to slightly better (about 0.96x the pre-fix
+encoder): the section recomputation runs only on
+book-changing moves, and the removed choice-path re-runs
+more than pay for it.
+
 `rinmedia_mp4_mux.h` provides an original, allocation-free MP4
 (ISO-BMFF) writer for a single H.264 video track, pairing with the
 encoders above. MP4 was chosen over Matroska because this library's

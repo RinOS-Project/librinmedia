@@ -2948,13 +2948,19 @@ static double decoded_error_long(const RinMediaAacEncoderV1* enc,
  * Distortion is the spectral dequantization error energy of
  * frame_error, evaluated per band against the encoder's current
  * spectra. A move never drops or adds a band (a step that would
- * zero a coded band out is rejected), so section data and
- * max_sfb are unchanged; the scalefactor chain is revalidated
- * with the writer's own walk (sf_chain_valid mirrors
- * write_channel's two chains, including the noise preamble
- * reach) and the frame total is rechecked against the frame
- * budget after every accepted move, so the reservoir invariant
- * the bisection guarantees is preserved exactly. PNS bands are
+ * zero a coded band out is rejected), so max_sfb is unchanged;
+ * a move CAN change its band's codebook and with it the section
+ * data, whose exact delta refine_try recomputes from the plan's
+ * codebook array on every such move (slice 17: the descent
+ * originally omitted that term, its tracked total drifted from
+ * the emitted size by up to a few hundred bits on dense
+ * content, and a refined frame could be emitted over its
+ * budget). The scalefactor chain is revalidated with the
+ * writer's own walk (sf_chain_valid mirrors write_channel's two
+ * chains, including the noise preamble reach) and the frame
+ * total is rechecked against the frame budget after every
+ * accepted move, so the reservoir invariant the bisection
+ * guarantees is preserved exactly. PNS bands are
  * not moved (their value is a noise energy, not a quantizer
  * step). Iteration caps bound the added runtime. */
 
@@ -3144,13 +3150,18 @@ static int refine_chain_ok(const RinMediaAacEncoderV1* enc,
  * left applied, otherwise every touched field is restored
  * exactly. Returns 0 for an illegal move, leaving the frame
  * untouched either way. The frame total is tracked
- * incrementally: with the M/S mask, TNS data and section layout
- * fixed, the only bit counts a scalefactor step can change are
- * the channel's own sf_bits and spectral_bits, so the exact
- * total is the running count plus those two deltas. */
+ * incrementally: with the M/S mask, TNS data and max_sfb fixed,
+ * the bit counts a scalefactor step can change are the
+ * channel's own sf_bits and spectral_bits and -- when the step
+ * changes the band's codebook, merging or splitting section
+ * runs -- its section_bits. All three deltas are recomputed
+ * exactly (the section size from the plan's whole codebook
+ * array at the frame's max_sfb), so the tracked total equals
+ * frame_bits() of the resulting plans bit for bit. */
 static int refine_try(RinMediaAacEncoderV1* enc,
                       AacChannelPlan plans[2], int is_short,
-                      size_t budget_bits, size_t cur_unrounded,
+                      int max_sfb, size_t budget_bits,
+                      size_t cur_unrounded,
                       uint32_t ch, int t, int dir, int commit,
                       double* gain_out, long* delta_out,
                       size_t* new_unrounded_out)
@@ -3166,6 +3177,7 @@ static int refine_try(RinMediaAacEncoderV1* enc,
     double old_err, new_err;
     size_t old_cost, new_cost;
     size_t old_sf_bits, old_spectral_bits;
+    size_t old_section_bits = 0u;
     int new_cb = 0, trial_cb = 0;
     size_t total;
 
@@ -3202,7 +3214,11 @@ static int refine_try(RinMediaAacEncoderV1* enc,
     new_cost = refine_band_cost(enc, ch, is_short, t, &new_cb);
     new_err = refine_band_error(enc, ch, is_short, t, new_sf);
 
-    /* Tentative plan update for the chain and total checks. */
+    /* Tentative plan update for the chain and total checks.
+     * A codebook change rewrites the channel's section data, so
+     * its exact size under the old array is taken first. */
+    if (new_cb != old_cb)
+        old_section_bits = section_bits(plan, max_sfb);
     refine_set_sf(plan, is_short, nswb128, t, new_sf);
     refine_set_cb(plan, is_short, nswb128, t, new_cb);
     if (!refine_chain_ok(enc, plan, is_short)) {
@@ -3219,6 +3235,9 @@ static int refine_try(RinMediaAacEncoderV1* enc,
     *new_unrounded_out = cur_unrounded +
         (plan->sf_bits - old_sf_bits) +
         (plan->spectral_bits - old_spectral_bits);
+    if (new_cb != old_cb)
+        *new_unrounded_out += section_bits(plan, max_sfb) -
+                              old_section_bits;
     total = (*new_unrounded_out + 7u) & ~(size_t)7u;
     if (total > budget_bits) {
         refine_set_sf(plan, is_short, nswb128, t, old_sf);
@@ -3276,7 +3295,7 @@ static void refine_allocation(RinMediaAacEncoderV1* enc,
             for (t = 0; t < nb; ++t) {
                 size_t new_unrounded;
                 ok_tab[ch][t] = refine_try(
-                    enc, plans, is_short, budget_bits, cur_unrounded,
+                    enc, plans, is_short, max_sfb, budget_bits, cur_unrounded,
                     ch, t, -1, 0, &gain_tab[ch][t], &delta_tab[ch][t],
                     &new_unrounded);
             }
@@ -3303,7 +3322,7 @@ static void refine_allocation(RinMediaAacEncoderV1* enc,
                 double gain;
                 long delta;
                 size_t new_unrounded;
-                if (!refine_try(enc, plans, is_short, budget_bits,
+                if (!refine_try(enc, plans, is_short, max_sfb, budget_bits,
                                 cur_unrounded, (uint32_t)best_ch,
                                 best_t, -1, 1, &gain, &delta,
                                 &new_unrounded)) {
@@ -3314,7 +3333,7 @@ static void refine_allocation(RinMediaAacEncoderV1* enc,
                 cur_total = (size_t)((long)cur_total + delta);
                 /* Refresh the moved band's next step. */
                 ok_tab[best_ch][best_t] = refine_try(
-                    enc, plans, is_short, budget_bits, cur_unrounded,
+                    enc, plans, is_short, max_sfb, budget_bits, cur_unrounded,
                     (uint32_t)best_ch, best_t, -1, 0,
                     &gain_tab[best_ch][best_t],
                     &delta_tab[best_ch][best_t], &new_unrounded);
@@ -3341,12 +3360,12 @@ static void refine_allocation(RinMediaAacEncoderV1* enc,
                 long delta;
                 size_t new_unrounded;
                 ok_ref[ch][t] = refine_try(
-                    enc, plans, is_short, budget_bits, cur_unrounded,
+                    enc, plans, is_short, max_sfb, budget_bits, cur_unrounded,
                     ch, t, -1, 0, &gain, &delta, &new_unrounded);
                 gain_tab[ch][t] = gain;
                 dref_tab[ch][t] = delta;
                 ok_coarse[ch][t] = refine_try(
-                    enc, plans, is_short, budget_bits, cur_unrounded,
+                    enc, plans, is_short, max_sfb, budget_bits, cur_unrounded,
                     ch, t, 1, 0, &gain, &delta, &new_unrounded);
                 loss_tab[ch][t] = -gain;
                 dcoarse_tab[ch][t] = delta;
@@ -3384,13 +3403,13 @@ static void refine_allocation(RinMediaAacEncoderV1* enc,
             long delta_c = 0, delta_r = 0, di;
             size_t new_unrounded;
             int applied_r;
-            if (!refine_try(enc, plans, is_short, budget_bits,
+            if (!refine_try(enc, plans, is_short, max_sfb, budget_bits,
                             cur_unrounded, (uint32_t)bc_ch, bc_t, 1,
                             1, &gain_c, &delta_c, &new_unrounded))
                 break;
             cur_unrounded = new_unrounded;
             cur_total = (size_t)((long)cur_total + delta_c);
-            applied_r = refine_try(enc, plans, is_short,
+            applied_r = refine_try(enc, plans, is_short, max_sfb,
                                    budget_bits, cur_unrounded,
                                    (uint32_t)br_ch, br_t, -1, 1,
                                    &gain_r, &delta_r, &new_unrounded);
@@ -3406,22 +3425,22 @@ static void refine_allocation(RinMediaAacEncoderV1* enc,
                 long delta;
                 size_t nu;
                 ok_ref[bc_ch][bc_t] = refine_try(
-                    enc, plans, is_short, budget_bits, cur_unrounded,
+                    enc, plans, is_short, max_sfb, budget_bits, cur_unrounded,
                     (uint32_t)bc_ch, bc_t, -1, 0, &gain, &delta, &nu);
                 gain_tab[bc_ch][bc_t] = gain;
                 dref_tab[bc_ch][bc_t] = delta;
                 ok_coarse[bc_ch][bc_t] = refine_try(
-                    enc, plans, is_short, budget_bits, cur_unrounded,
+                    enc, plans, is_short, max_sfb, budget_bits, cur_unrounded,
                     (uint32_t)bc_ch, bc_t, 1, 0, &gain, &delta, &nu);
                 loss_tab[bc_ch][bc_t] = -gain;
                 dcoarse_tab[bc_ch][bc_t] = delta;
                 ok_ref[br_ch][br_t] = refine_try(
-                    enc, plans, is_short, budget_bits, cur_unrounded,
+                    enc, plans, is_short, max_sfb, budget_bits, cur_unrounded,
                     (uint32_t)br_ch, br_t, -1, 0, &gain, &delta, &nu);
                 gain_tab[br_ch][br_t] = gain;
                 dref_tab[br_ch][br_t] = delta;
                 ok_coarse[br_ch][br_t] = refine_try(
-                    enc, plans, is_short, budget_bits, cur_unrounded,
+                    enc, plans, is_short, max_sfb, budget_bits, cur_unrounded,
                     (uint32_t)br_ch, br_t, 1, 0, &gain, &delta, &nu);
                 loss_tab[br_ch][br_t] = -gain;
                 dcoarse_tab[br_ch][br_t] = delta;
@@ -3432,13 +3451,13 @@ static void refine_allocation(RinMediaAacEncoderV1* enc,
              * stop: the table's best pair did not survive contact
              * with the post-coarsen state. */
             if (applied_r &&
-                refine_try(enc, plans, is_short, budget_bits,
+                refine_try(enc, plans, is_short, max_sfb, budget_bits,
                            cur_unrounded, (uint32_t)br_ch, br_t, 1,
                            1, &gi, &di, &new_unrounded)) {
                 cur_unrounded = new_unrounded;
                 cur_total = (size_t)((long)cur_total + di);
             }
-            if (refine_try(enc, plans, is_short, budget_bits,
+            if (refine_try(enc, plans, is_short, max_sfb, budget_bits,
                            cur_unrounded, (uint32_t)bc_ch, bc_t, -1,
                            1, &gi, &di, &new_unrounded)) {
                 cur_unrounded = new_unrounded;
@@ -3851,7 +3870,6 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
             AacTnsPlan tns_none[2];
             int delta_a, max_sfb_a, pns_active_a;
             double err_s, err_u;
-            size_t bits_a = 0u, bits_b = 0u;
             int take_a;
             uint32_t c2;
             run_frame_stages(enc, plans, tns, is_short,
@@ -3861,8 +3879,6 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
             err_s = decoded_error_long(
                 enc, plans, &ms, tns, max_sfb,
                 (const double (*)[1024])orig_spec);
-            bits_a = (frame_bits(enc, plans, max_sfb, &ms) + 7u) &
-                     ~(size_t)7u;
             /* Snapshot the shaped candidate's finished state. */
             for (c2 = 0u; c2 < enc->channels; ++c2) {
                 memcpy(spec_a[c2], enc->spectrum[c2],
@@ -3878,74 +3894,39 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
             delta_a = delta;
             max_sfb_a = max_sfb;
             pns_active_a = pns_active;
-            /* Restore the unshaped candidate and run it. The
-             * refinement's incremental accounting can drift
-             * from the exact frame size (see the choice comment
-             * below), so if the finished candidate measures
-             * over budget the run is repeated from the same
-             * snapshot with the budget reduced by the overflow
-             * plus slack; in the diagnosis one retry always
-             * sufficed, and the choice guard below remains as
-             * the exact backstop. */
+            /* Restore the unshaped candidate and run it. */
             memset(tns_none, 0, sizeof tns_none);
             tns_none[0].bits = 1u;
             tns_none[1].bits = 1u;
-            {
-                size_t b_budget = budget_bits;
-                int attempt;
-                for (attempt = 0; attempt < 3; ++attempt) {
-                    for (c2 = 0u; c2 < enc->channels; ++c2) {
-                        memcpy(enc->spectrum[c2], orig_spec[c2],
-                               sizeof orig_spec[c2]);
-                        memcpy(enc->quant[c2], quant_u[c2],
-                               sizeof quant_u[c2]);
-                    }
-                    plans[0] = plans_u[0];
-                    plans[1] = plans_u[1];
-                    delta = delta_u;
-                    max_sfb = max_sfb_u;
-                    memset(&ms, 0, sizeof ms);
-                    pns_active = 0;
-                    run_frame_stages(enc, plans, tns_none,
-                                     is_short, b_budget, b_budget,
-                                     elig, &delta, &max_sfb, &ms,
-                                     pns, &pns_active);
-                    bits_b = (frame_bits(enc, plans, max_sfb,
-                                         &ms) + 7u) & ~(size_t)7u;
-                    if (bits_b <= budget_bits) break;
-                    if (b_budget <= (bits_b - budget_bits) + 64u)
-                        break;
-                    b_budget -= (bits_b - budget_bits) + 64u;
-                }
+            for (c2 = 0u; c2 < enc->channels; ++c2) {
+                memcpy(enc->spectrum[c2], orig_spec[c2],
+                       sizeof orig_spec[c2]);
+                memcpy(enc->quant[c2], quant_u[c2],
+                       sizeof quant_u[c2]);
             }
+            plans[0] = plans_u[0];
+            plans[1] = plans_u[1];
+            delta = delta_u;
+            max_sfb = max_sfb_u;
+            memset(&ms, 0, sizeof ms);
+            pns_active = 0;
+            run_frame_stages(enc, plans, tns_none, is_short,
+                             budget_bits, budget_bits, elig,
+                             &delta, &max_sfb, &ms, pns,
+                             &pns_active);
             err_u = decoded_error_long(
                 enc, plans, &ms, tns_none, max_sfb,
                 (const double (*)[1024])orig_spec);
-            /* The choice is by decoded error, with one hard
-             * exception: the frame must fit its budget (the
-             * reservoir invariant). The unshaped candidate is
-             * the only one that runs the allocation refinement,
-             * whose incremental bit accounting does not track
-             * the section-bit changes a scalefactor step can
-             * cause by changing a band's codebook, so on frames
-             * the old gate would have shaped -- where the
-             * refinement never ran -- a winning unshaped
-             * candidate can measure a few tens of bits over
-             * budget in exact accounting (tracked 5392 against
-             * a true 5437 on a 5396 budget, in the diagnosis;
-             * across the diagnosis corpus the drift stayed
-             * within about 190 bits in either direction). The
-             * unshaped run above already retries at a reduced
-             * budget when it measures over, so this guard is
-             * only the exact backstop. The shaped candidate's
-             * stages re-derive their totals exactly and always
-             * fit, so it is the fallback whenever the unshaped
-             * candidate does not. */
+            /* The choice is purely by decoded error: both
+             * candidates are exactly accounted (the refinement
+             * tracks the section-bit delta of a codebook change
+             * since slice 17) and each fits the frame budget by
+             * the pipeline's construction, so no budget guard
+             * belongs here. (Slice 16 carried a reduced-budget
+             * re-run of the unshaped candidate plus a shaped
+             * fallback against the refinement's accounting
+             * drift; the root fix made both unnecessary.) */
             take_a = err_s < err_u;
-            if (bits_a > budget_bits)
-                take_a = 0;
-            else if (bits_b > budget_bits)
-                take_a = 1;
             if (take_a) {
                 /* The shaped candidate wins: restore its
                  * finished state (its TNS plans in tns[] were
