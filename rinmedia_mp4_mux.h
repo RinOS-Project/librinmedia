@@ -28,8 +28,9 @@ extern "C" {
  * Scope: one video track, samples in DTS order with PTS == DTS (the
  * paired H.264 encoder emits only IDR I pictures, so every sample is
  * a keyframe), caller-supplied per-sample durations. B pictures /
- * composition offsets and fragmented MP4 are explicit unsupported
- * boundaries, not silently approximated.
+ * composition offsets are explicit unsupported boundaries, not
+ * silently approximated. Fragmented MP4 output is supported through
+ * the separate fragmented-mode API at the bottom of this header.
  *
  * Audio (added in the A/V slice): the muxer may additionally carry
  * ONE audio track of interleaved signed 16-bit little-endian PCM,
@@ -96,6 +97,7 @@ enum {
     RIN_MEDIA_MP4_MUX_INVALID = -1,
     RIN_MEDIA_MP4_MUX_UNSUPPORTED = -2,
     RIN_MEDIA_MP4_MUX_OUTPUT_TOO_SMALL = -3,
+    RIN_MEDIA_MP4_MUX_WRITE_FAILED = -4,
     RIN_MEDIA_MP4_MUX_LIMIT = -5
 };
 
@@ -152,6 +154,24 @@ typedef struct RinMediaMp4MuxV1 {
     uint8_t audio_asc[8];       /* AudioSpecificConfig bytes */
     uint32_t audio_priming_samples; /* elst media_time, 0 = no elst */
     uint32_t reserved2[1];
+    /* Fragmented-mode state (appended; all zero unless one of the
+     * rin_media_mp4_mux_init_frag* functions created the muxer).
+     * In fragmented mode the sample tables above describe only the
+     * samples buffered for the NEXT fragment: a successful
+     * rin_media_mp4_mux_frag_write_fragment() folds their durations
+     * into the frag_*_total_ticks accumulators and resets the
+     * per-fragment counters (sample_count, total_duration_ticks and
+     * their audio twins) to zero. */
+    uint32_t fragmented;        /* 1 in fragmented mode */
+    uint32_t frag_header_written; /* ftyp + moov emitted */
+    uint32_t frag_sequence;     /* mfhd sequence number of the next
+                                 * fragment (the first fragment is 1) */
+    uint32_t frag_count;        /* fragments written so far */
+    uint64_t frag_video_total_ticks; /* durations of all written
+                                 * video fragments combined; also the
+                                 * tfdt base of the next video traf */
+    uint64_t frag_audio_total_ticks; /* same for the audio track */
+    uint32_t frag_reserved[4];
 } RinMediaMp4MuxV1;
 
 enum {
@@ -291,6 +311,146 @@ int rin_media_mp4_mux_finish_av(RinMediaMp4MuxV1* mux,
                                 size_t audio_blob_size, uint8_t* output,
                                 size_t output_capacity,
                                 size_t* bytes_written);
+
+/* --- Fragmented MP4 (crash-resilient streaming output) -----------------
+ *
+ * A muxer created by one of the init_frag functions below writes a
+ * fragmented MP4 (ISO 14496-12 movie fragments) incrementally
+ * through caller-supplied callbacks instead of assembling the whole
+ * file at finish:
+ *
+ *   ftyp, moov (empty sample tables + mvex/trex defaults), then a
+ *   sequence of (moof, mdat) fragment pairs, one per
+ *   rin_media_mp4_mux_frag_write_fragment() call.
+ *
+ * The point of the mode is crash resilience: at any moment, the
+ * bytes emitted so far form a valid fragmented MP4 that ends at the
+ * last COMPLETE fragment. A reader (including this library's own
+ * demuxer) recovers exactly the samples of the complete fragments
+ * from a stream cut at an arbitrary byte. The regular finish()
+ * functions reject a fragmented muxer and vice versa
+ * (rin_media_mp4_mux_file_size() is 0 in fragmented mode: a stream
+ * has no final size).
+ *
+ * Sample flow is unchanged: the caller adds samples with the same
+ * add_* functions (the per-fragment sample cap is the existing
+ * RIN_MEDIA_MP4_MUX_MAX_SAMPLES per track — the tables now describe
+ * one fragment, not the whole stream) and appends the converted
+ * samples to its per-fragment blobs in call order. The header must
+ * be written after the first access unit (it carries the avcC) and
+ * before the first fragment.
+ *
+ * Fragment rules:
+ * - A fragment carries the samples buffered since the last fragment
+ *   (or since init) for each track that has any; a track with no
+ *   buffered samples simply has no traf in the fragment.
+ * - A fragment that carries video samples must START with a
+ *   keyframe. The muxer's standing first-sample rule applies per
+ *   fragment in this mode: rin_media_mp4_mux_add_access_unit()
+ *   refuses a non-keyframe as the first video sample buffered for
+ *   a fragment (RIN_MEDIA_MP4_MUX_INVALID), and
+ *   rin_media_mp4_mux_frag_write_fragment() re-checks the first
+ *   buffered sample and fails with RIN_MEDIA_MP4_MUX_UNSUPPORTED
+ *   — writing nothing and leaving the muxer unchanged — should
+ *   one ever be buffered. Boundaries are the caller's policy (it
+ *   can force IDRs from its encoder); the muxer never splits a
+ *   fragment silently at a later keyframe.
+ * - tfdt bases are continuous: each track's traf carries the sum
+ *   of that track's durations over all previously written
+ *   fragments, so decode times continue across fragments and the
+ *   two tracks stay aligned on their own timescales.
+ * - trun entries carry explicit per-sample durations, sizes and
+ *   sync flags; tfhd carries default-base-is-moof and each trun's
+ *   data offset is relative to its moof, so a fragment is
+ *   self-locating wherever it lands in the file.
+ *
+ * AAC priming: the fragmented moov carries the same edts/elst as
+ * the regular mode when priming_samples > 0, with one documented
+ * difference — the elst segment_duration is written as 0xFFFFFFFF
+ * because the presented duration is not known when the header is
+ * written (the recording is still open). Readers that honour the
+ * edit's media_time — including this library's demuxer, which
+ * reports it as the track's initial_offset_ticks — recover the
+ * priming exactly as in the regular mode; the media itself starts
+ * at tfdt 0 on both tracks. PCM needs no compensation and is
+ * sample-exact as in the regular mode.
+ *
+ * Write/sync contract: the write callback appends bytes to the
+ * caller's sink and returns RIN_MEDIA_MP4_MUX_OK (0) on success;
+ * any other value aborts the call with
+ * RIN_MEDIA_MP4_MUX_WRITE_FAILED. The optional sync callback is
+ * invoked once at the end of each fragment write (never for the
+ * header); it is the caller's durability hook (flush a stdio
+ * stream, fsync a descriptor, ...). This library performs no I/O
+ * and no fsync itself: the durability of a fragment is exactly
+ * what the caller's callbacks provide, and nothing stronger is
+ * claimed. If a write or sync call fails mid-fragment the output
+ * may hold a partial fragment; the muxer state is left unchanged
+ * (the call may be retried), but the honest recovery is to treat
+ * the session as failed — the output remains a valid fragmented
+ * MP4 up to the previous complete fragment. */
+
+/* Append bytes to the fragmented output; 0 (RIN_MEDIA_MP4_MUX_OK)
+ * on success, any other value aborts with WRITE_FAILED. */
+typedef int (*RinMediaMp4MuxWriteFn)(void* context, const uint8_t* data,
+                                     size_t size);
+/* Durability hook invoked once per completed fragment; same
+ * return contract as the write callback. May be NULL. */
+typedef int (*RinMediaMp4MuxSyncFn)(void* context);
+
+/* Fragmented counterparts of the three init functions: same
+ * configs, same scratch. The muxer is in fragmented mode for its
+ * whole life; the regular finish functions reject it. */
+int rin_media_mp4_mux_init_frag(RinMediaMp4MuxV1* mux,
+                                const RinMediaMp4MuxConfigV1* config,
+                                uint8_t* scratch, size_t scratch_bytes);
+int rin_media_mp4_mux_init_frag_audio(
+    RinMediaMp4MuxV1* mux, const RinMediaMp4MuxConfigV1* config,
+    const RinMediaMp4MuxAudioConfigV1* audio, uint8_t* scratch,
+    size_t scratch_bytes);
+int rin_media_mp4_mux_init_frag_aac(
+    RinMediaMp4MuxV1* mux, const RinMediaMp4MuxConfigV1* config,
+    const RinMediaMp4MuxAacConfigV1* aac, uint8_t* scratch,
+    size_t scratch_bytes);
+
+/* Emit ftyp + the fragmented moov (empty sample tables, mvex/trex,
+ * and the AAC edit list when priming was configured) through the
+ * write callback. Requires fragmented mode and at least one access
+ * unit already added (the avcC needs its parameter sets); call it
+ * once, before the first fragment. The sync callback is not used
+ * for the header. On WRITE_FAILED the muxer is unchanged and the
+ * call may be retried. */
+int rin_media_mp4_mux_frag_write_header(RinMediaMp4MuxV1* mux,
+                                        RinMediaMp4MuxWriteFn write_fn,
+                                        void* context);
+
+/* Emit one (moof, mdat) fragment holding every sample buffered
+ * since the last fragment: video_blob / audio_blob are the
+ * concatenations of the converted samples of each track in add
+ * order (sizes must equal the buffered totals exactly, as in
+ * finish_av; audio_blob is ignored — and must be empty — for a
+ * video-only muxer). After the fragment bytes, sync_fn (when
+ * non-NULL) is called once. On success the per-fragment counters
+ * reset and the fragment accumulators advance; on any error the
+ * muxer is unchanged. Fails with UNSUPPORTED when the first
+ * buffered video sample is not a keyframe, and with INVALID when
+ * nothing is buffered or the header was not written. */
+int rin_media_mp4_mux_frag_write_fragment(RinMediaMp4MuxV1* mux,
+                                          const uint8_t* video_blob,
+                                          size_t video_blob_size,
+                                          const uint8_t* audio_blob,
+                                          size_t audio_blob_size,
+                                          RinMediaMp4MuxWriteFn write_fn,
+                                          void* write_context,
+                                          RinMediaMp4MuxSyncFn sync_fn,
+                                          void* sync_context);
+
+/* End a fragmented session. Requires the header written and no
+ * samples buffered (write the final fragment first); no mfra index
+ * is emitted — readers walk the fragments sequentially. After a
+ * successful finish the muxer rejects further calls, as in the
+ * regular mode. */
+int rin_media_mp4_mux_frag_finish(RinMediaMp4MuxV1* mux);
 
 #ifdef __cplusplus
 }

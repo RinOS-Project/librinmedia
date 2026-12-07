@@ -765,7 +765,9 @@ blob, and `rin_media_mp4_mux_finish()` assembles ftyp + mdat + moov
 failure-atomically into a caller-owned span. Scope: one video track,
 DTS-order samples with PTS == DTS and caller-supplied durations, at
 most 256 samples (the reader's packet bound). Composition offsets
-and fragmented MP4 are explicit unsupported boundaries. Validated on
+are an explicit unsupported boundary. Fragmented MP4 output is
+supported through the separate fragmented mode described below.
+Validated on
 this host (2026-12-06): a 30-frame 64x64 sequence round-trips
 through the library's own inspect/index with exact sizes,
 timestamps, and keyframe flags, and ffprobe/ffmpeg 8.1.2 probe and
@@ -821,6 +823,36 @@ exact per-packet sizes, timestamps, durations, and payloads;
 ffprobe reports the audio stream as AAC 48 kHz stereo and ffmpeg
 decodes it with zero errors (48.6 dB SNR on the mux test's stepped
 tone, one-frame delay accounted).
+
+Fragmented MP4 output (added 2026-12-07): the `init_frag` family
+creates a muxer that streams a fragmented MP4 (ISO 14496-12 movie
+fragments) through caller write/sync callbacks instead of
+assembling the file at finish — `frag_write_header` emits ftyp +
+a moov with empty sample tables and `mvex`/`trex` defaults, and
+each `frag_write_fragment` call emits one (moof, mdat) pair
+carrying the samples buffered since the previous fragment, then
+invokes the caller's sync hook once. The mode exists for crash
+resilience: at any moment the emitted bytes form a valid
+fragmented MP4 ending at the last complete fragment. Fragments
+that carry video must start with a keyframe (enforced at add time
+by the muxer's standing first-sample rule, applied per fragment,
+and re-checked at fragment write); `tfdt` bases are the running
+per-track duration sums, so decode times are continuous across
+fragments; `trun` entries carry explicit durations, sizes and
+sync flags with moof-relative data offsets. AAC priming uses the
+same `elst` mechanism as the regular mode, with the segment
+duration written as 0xFFFFFFFF (the presented duration is unknown
+while the recording is open); the demuxer reports the same
+`initial_offset_ticks`. The muxer itself performs no I/O and no
+fsync: durability is exactly what the caller's callbacks provide.
+The regular API and its outputs are unchanged (the existing mux
+test suite passes byte-identically). Validated on this host
+(2026-12-07): a 30-frame video + 47-frame AAC file in 3 fragments
+is parsed box-by-box in the test (mfhd sequence, tfdt bases, trun
+offsets landing on the exact payload bytes); ffprobe reports
+h264 1.000000 s / AAC 1.002667 s and ffmpeg decodes all 30 frames
+and the priming-compensated audio (47104 of 48128 samples
+presented) with zero errors.
 
 An original AAC-LC decoder (`rinmedia_aac_decode.h`, added
 2026-12-07) completes the pair: raw_data_block and ADTS input,

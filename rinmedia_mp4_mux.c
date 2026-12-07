@@ -81,7 +81,8 @@ static int mux_init_impl(RinMediaMp4MuxV1* mux,
                          const RinMediaMp4MuxConfigV1* config,
                          const RinMediaMp4MuxAudioConfigV1* audio,
                          const RinMediaMp4MuxAacConfigV1* aac,
-                         uint8_t* scratch, size_t scratch_bytes)
+                         uint8_t* scratch, size_t scratch_bytes,
+                         int fragmented)
 {
     if (!mux || !rin_media_mp4_mux_config_valid(config) || !scratch ||
         scratch_bytes < MUX_SCRATCH_BYTES)
@@ -124,6 +125,10 @@ static int mux_init_impl(RinMediaMp4MuxV1* mux,
         mux->audio_priming_samples = aac->priming_samples;
         memcpy(mux->audio_asc, aac->asc, aac->asc_size);
     }
+    if (fragmented) {
+        mux->fragmented = 1u;
+        mux->frag_sequence = 1u;
+    }
     mux->ready = 1u;
     return RIN_MEDIA_MP4_MUX_OK;
 }
@@ -132,7 +137,8 @@ int rin_media_mp4_mux_init(RinMediaMp4MuxV1* mux,
                            const RinMediaMp4MuxConfigV1* config,
                            uint8_t* scratch, size_t scratch_bytes)
 {
-    return mux_init_impl(mux, config, NULL, NULL, scratch, scratch_bytes);
+    return mux_init_impl(mux, config, NULL, NULL, scratch, scratch_bytes,
+                         0);
 }
 
 int rin_media_mp4_mux_init_audio(RinMediaMp4MuxV1* mux,
@@ -141,7 +147,8 @@ int rin_media_mp4_mux_init_audio(RinMediaMp4MuxV1* mux,
                                  uint8_t* scratch, size_t scratch_bytes)
 {
     if (!audio) return RIN_MEDIA_MP4_MUX_INVALID;
-    return mux_init_impl(mux, config, audio, NULL, scratch, scratch_bytes);
+    return mux_init_impl(mux, config, audio, NULL, scratch, scratch_bytes,
+                         0);
 }
 
 int rin_media_mp4_mux_init_aac(RinMediaMp4MuxV1* mux,
@@ -150,7 +157,36 @@ int rin_media_mp4_mux_init_aac(RinMediaMp4MuxV1* mux,
                                uint8_t* scratch, size_t scratch_bytes)
 {
     if (!aac) return RIN_MEDIA_MP4_MUX_INVALID;
-    return mux_init_impl(mux, config, NULL, aac, scratch, scratch_bytes);
+    return mux_init_impl(mux, config, NULL, aac, scratch, scratch_bytes,
+                         0);
+}
+
+int rin_media_mp4_mux_init_frag(RinMediaMp4MuxV1* mux,
+                                const RinMediaMp4MuxConfigV1* config,
+                                uint8_t* scratch, size_t scratch_bytes)
+{
+    return mux_init_impl(mux, config, NULL, NULL, scratch, scratch_bytes,
+                         1);
+}
+
+int rin_media_mp4_mux_init_frag_audio(
+    RinMediaMp4MuxV1* mux, const RinMediaMp4MuxConfigV1* config,
+    const RinMediaMp4MuxAudioConfigV1* audio, uint8_t* scratch,
+    size_t scratch_bytes)
+{
+    if (!audio) return RIN_MEDIA_MP4_MUX_INVALID;
+    return mux_init_impl(mux, config, audio, NULL, scratch, scratch_bytes,
+                         1);
+}
+
+int rin_media_mp4_mux_init_frag_aac(
+    RinMediaMp4MuxV1* mux, const RinMediaMp4MuxConfigV1* config,
+    const RinMediaMp4MuxAacConfigV1* aac, uint8_t* scratch,
+    size_t scratch_bytes)
+{
+    if (!aac) return RIN_MEDIA_MP4_MUX_INVALID;
+    return mux_init_impl(mux, config, NULL, aac, scratch, scratch_bytes,
+                         1);
 }
 
 int rin_media_mp4_mux_add_audio_sample(RinMediaMp4MuxV1* mux,
@@ -373,7 +409,12 @@ int rin_media_mp4_mux_add_access_unit(RinMediaMp4MuxV1* mux,
     scan.mux = mux;
     if (!annexb_visit(annexb, size, scan_visit, &scan) || !scan.have_slice)
         return RIN_MEDIA_MP4_MUX_INVALID;
-    if (mux->sample_count == 0u && (!scan.have_sps || !scan.have_pps))
+    /* The parameter sets are required exactly once per stream:
+     * while none has been captured yet. (In regular mode that is
+     * the first access unit, as before; in fragmented mode later
+     * fragments' units neither need nor re-supply them — a changed
+     * set is still caught by sps_differs / pps_differs below.) */
+    if (mux->sps_size == 0u && (!scan.have_sps || !scan.have_pps))
         return RIN_MEDIA_MP4_MUX_INVALID; /* avcC needs the parameter sets */
     if (scan.sps_differs || scan.pps_differs)
         return RIN_MEDIA_MP4_MUX_UNSUPPORTED; /* stream config change */
@@ -609,7 +650,9 @@ static uint32_t mux_movie_duration(const RinMediaMp4MuxV1* mux)
 
 size_t rin_media_mp4_mux_file_size(const RinMediaMp4MuxV1* mux)
 {
-    if (!mux || !mux->ready || mux->sample_count == 0u ||
+    /* A fragmented stream has no final size: 0 in fragmented mode. */
+    if (!mux || !mux->ready || mux->fragmented ||
+        mux->sample_count == 0u ||
         mux->total_sample_bytes > (uint64_t)UINT32_MAX ||
         mux->audio_total_sample_bytes > (uint64_t)UINT32_MAX)
         return 0u;
@@ -634,18 +677,12 @@ static void mux_write_avcc(BoxWriter* w, const RinMediaMp4MuxV1* mux)
     bw_end_box(w, box);
 }
 
-static void mux_write_stbl(BoxWriter* w, const RinMediaMp4MuxV1* mux,
-                           int is_audio, uint32_t chunk_offset)
+/* The stsd box only (sample entries); shared by the regular sample
+ * table writer and the fragmented writer, whose tables are empty. */
+static void mux_write_stsd(BoxWriter* w, const RinMediaMp4MuxV1* mux,
+                           int is_audio)
 {
-    const uint32_t count =
-        is_audio ? mux->audio_sample_count : mux->sample_count;
-    const uint32_t* sizes =
-        is_audio ? mux->audio_sample_sizes : mux->sample_sizes;
-    const uint32_t* durations =
-        is_audio ? mux->audio_sample_durations : mux->sample_durations;
-    size_t stbl = bw_begin_box(w, "stbl");
     size_t box;
-    uint32_t i;
 
     box = bw_begin_box(w, "stsd");
     bw_full_header(w, 0u, 0u);
@@ -738,6 +775,22 @@ static void mux_write_stbl(BoxWriter* w, const RinMediaMp4MuxV1* mux,
         bw_end_box(w, entry);
     }
     bw_end_box(w, box);
+}
+
+static void mux_write_stbl(BoxWriter* w, const RinMediaMp4MuxV1* mux,
+                           int is_audio, uint32_t chunk_offset)
+{
+    const uint32_t count =
+        is_audio ? mux->audio_sample_count : mux->sample_count;
+    const uint32_t* sizes =
+        is_audio ? mux->audio_sample_sizes : mux->sample_sizes;
+    const uint32_t* durations =
+        is_audio ? mux->audio_sample_durations : mux->sample_durations;
+    size_t stbl = bw_begin_box(w, "stbl");
+    size_t box;
+    uint32_t i;
+
+    mux_write_stsd(w, mux, is_audio);
 
     box = bw_begin_box(w, "stts");
     bw_full_header(w, 0u, 0u);
@@ -785,17 +838,59 @@ static void mux_write_stbl(BoxWriter* w, const RinMediaMp4MuxV1* mux,
     bw_end_box(w, stbl);
 }
 
+/* The fragmented form of the sample table: the same stsd, then
+ * empty timing/chunk/size tables — every sample lives in a movie
+ * fragment and is described by its trun, so the moov tables carry
+ * no entries. */
+static void mux_write_stbl_frag(BoxWriter* w, const RinMediaMp4MuxV1* mux,
+                                int is_audio)
+{
+    size_t stbl = bw_begin_box(w, "stbl");
+    size_t box;
+
+    mux_write_stsd(w, mux, is_audio);
+
+    box = bw_begin_box(w, "stts");
+    bw_full_header(w, 0u, 0u);
+    bw_u32(w, 0u); /* entry_count */
+    bw_end_box(w, box);
+
+    box = bw_begin_box(w, "stsc");
+    bw_full_header(w, 0u, 0u);
+    bw_u32(w, 0u);
+    bw_end_box(w, box);
+
+    box = bw_begin_box(w, "stsz");
+    bw_full_header(w, 0u, 0u);
+    bw_u32(w, 0u); /* sample_size */
+    bw_u32(w, 0u); /* sample_count */
+    bw_end_box(w, box);
+
+    box = bw_begin_box(w, "stco");
+    bw_full_header(w, 0u, 0u);
+    bw_u32(w, 0u);
+    bw_end_box(w, box);
+
+    bw_end_box(w, stbl);
+}
+
 static void mux_write_trak(BoxWriter* w, const RinMediaMp4MuxV1* mux,
-                           int is_audio, uint32_t chunk_offset)
+                           int is_audio, uint32_t chunk_offset,
+                           int fragmented)
 {
     const uint32_t track_timescale =
         is_audio ? mux->audio_sample_rate : mux->time_scale;
     const uint64_t track_ticks = is_audio
                                      ? mux->audio_total_duration_ticks
                                      : mux->total_duration_ticks;
-    const uint32_t media_duration = track_ticks > UINT32_MAX
-                                        ? UINT32_MAX
-                                        : (uint32_t)track_ticks;
+    /* In fragmented mode the stream is still open when the moov is
+     * written, so the header durations are 0 (unknown); the true
+     * durations live in the fragments' tfdt bases and trun entries. */
+    const uint32_t media_duration = fragmented
+                                        ? 0u
+                                        : track_ticks > UINT32_MAX
+                                              ? UINT32_MAX
+                                              : (uint32_t)track_ticks;
     /* tkhd durations are expressed in the movie timescale. For an
      * AAC track with priming, the presented duration excludes the
      * priming samples (the edit list below maps the media onto it). */
@@ -805,9 +900,11 @@ static void mux_write_trak(BoxWriter* w, const RinMediaMp4MuxV1* mux,
     const uint64_t presented_ticks =
         has_elst ? track_ticks - mux->audio_priming_samples : track_ticks;
     const uint32_t header_duration =
-        is_audio ? mux_rescale_u32(presented_ticks, mux->audio_sample_rate,
-                                   mux->time_scale)
-                 : media_duration;
+        fragmented ? 0u
+                   : is_audio ? mux_rescale_u32(presented_ticks,
+                                                mux->audio_sample_rate,
+                                                mux->time_scale)
+                              : media_duration;
     size_t trak = bw_begin_box(w, "trak");
     size_t box;
 
@@ -836,7 +933,11 @@ static void mux_write_trak(BoxWriter* w, const RinMediaMp4MuxV1* mux,
         box = bw_begin_box(w, "elst");
         bw_full_header(w, 0u, 0u);
         bw_u32(w, 1u); /* entry_count */
-        bw_u32(w, header_duration); /* segment_duration, movie ts */
+        /* segment_duration, movie ts. Fragmented mode: the
+         * presented duration is unknown at header time, so the
+         * edit spans the whole (open) movie: 0xFFFFFFFF. The
+         * media_time below still carries the priming exactly. */
+        bw_u32(w, fragmented ? 0xFFFFFFFFu : header_duration);
         bw_u32(w, mux->audio_priming_samples); /* media_time, track ts */
         bw_u16(w, 1u); /* media_rate_integer: 1.0 */
         bw_u16(w, 0u); /* media_rate_fraction */
@@ -897,7 +998,10 @@ static void mux_write_trak(BoxWriter* w, const RinMediaMp4MuxV1* mux,
             }
             bw_end_box(w, box);
 
-            mux_write_stbl(w, mux, is_audio, chunk_offset);
+            if (fragmented)
+                mux_write_stbl_frag(w, mux, is_audio);
+            else
+                mux_write_stbl(w, mux, is_audio, chunk_offset);
             bw_end_box(w, minf);
         }
         bw_end_box(w, mdia);
@@ -905,13 +1009,35 @@ static void mux_write_trak(BoxWriter* w, const RinMediaMp4MuxV1* mux,
     bw_end_box(w, trak);
 }
 
+/* mvex/trex for the fragmented moov: one trex per track with all
+ * defaults zero — every trun in this muxer's fragments carries
+ * explicit durations, sizes and flags, so the defaults are never
+ * consulted (they exist because the format requires the box). */
+static void mux_write_mvex(BoxWriter* w, const RinMediaMp4MuxV1* mux)
+{
+    size_t mvex = bw_begin_box(w, "mvex");
+    size_t box;
+    int track;
+    for (track = 0; track < (mux->has_audio ? 2 : 1); ++track) {
+        box = bw_begin_box(w, "trex");
+        bw_full_header(w, 0u, 0u);
+        bw_u32(w, track == 0 ? 1u : 2u); /* track_ID */
+        bw_u32(w, 1u); /* default_sample_description_index */
+        bw_u32(w, 0u); /* default_sample_duration */
+        bw_u32(w, 0u); /* default_sample_size */
+        bw_u32(w, 0u); /* default_sample_flags */
+        bw_end_box(w, box);
+    }
+    bw_end_box(w, mvex);
+}
+
 static void mux_write_moov(BoxWriter* w, const RinMediaMp4MuxV1* mux,
                            uint32_t video_chunk_offset,
-                           uint32_t audio_chunk_offset)
+                           uint32_t audio_chunk_offset, int fragmented)
 {
     size_t moov = bw_begin_box(w, "moov");
     size_t box;
-    uint32_t duration = mux_movie_duration(mux);
+    uint32_t duration = fragmented ? 0u : mux_movie_duration(mux);
 
     box = bw_begin_box(w, "mvhd");
     bw_full_header(w, 0u, 0u);
@@ -928,8 +1054,10 @@ static void mux_write_moov(BoxWriter* w, const RinMediaMp4MuxV1* mux,
     bw_u32(w, mux->has_audio ? 3u : 2u); /* next_track_ID */
     bw_end_box(w, box);
 
-    mux_write_trak(w, mux, 0, video_chunk_offset);
-    if (mux->has_audio) mux_write_trak(w, mux, 1, audio_chunk_offset);
+    mux_write_trak(w, mux, 0, video_chunk_offset, fragmented);
+    if (mux->has_audio)
+        mux_write_trak(w, mux, 1, audio_chunk_offset, fragmented);
+    if (fragmented) mux_write_mvex(w, mux);
     bw_end_box(w, moov);
 }
 
@@ -943,7 +1071,8 @@ static int mux_finish_impl(RinMediaMp4MuxV1* mux,
     size_t total;
     if (!bytes_written) return RIN_MEDIA_MP4_MUX_INVALID;
     *bytes_written = 0u;
-    if (!mux || !mux->ready || mux->finished || mux->sample_count == 0u ||
+    if (!mux || !mux->ready || mux->finished || mux->fragmented ||
+        mux->sample_count == 0u ||
         !video_blob || video_blob_size != mux->total_sample_bytes ||
         mux->total_duration_ticks > UINT32_MAX ||
         mux->sps_size < 4u || mux->pps_size == 0u)
@@ -989,7 +1118,7 @@ static int mux_finish_impl(RinMediaMp4MuxV1* mux,
     /* One chunk per track: video samples start right after the mdat
      * header (ftyp 32 + 8), the audio chunk follows the video blob. */
     mux_write_moov(&w, mux, 40u,
-                   (uint32_t)(40u + video_blob_size));
+                   (uint32_t)(40u + video_blob_size), 0);
     if (!w.ok || w.pos != total) return RIN_MEDIA_MP4_MUX_INVALID;
 
     mux->finished = 1u;
@@ -1021,4 +1150,309 @@ int rin_media_mp4_mux_finish_av(RinMediaMp4MuxV1* mux,
     return mux_finish_impl(mux, video_blob, video_blob_size, audio_blob,
                            audio_blob_size, output, output_capacity,
                            bytes_written);
+}
+
+/* --- Fragmented mode ---------------------------------------------------
+ *
+ * The fragmented writers below stream through the caller's write
+ * callback; nothing is staged except the header, which is assembled
+ * in a fixed stack buffer (bounded by the format maxima: SPS <= 512
+ * and PPS <= 256 bytes, ASC <= 255 bytes, so the ftyp + moov header
+ * is at most ~2.2 KB — the buffer is 3 KB and the BoxWriter capacity
+ * checks fail safe if that bound is ever exceeded). */
+
+#define MUX_FRAG_HEADER_CAPACITY 3072u
+
+/* Exact byte size of a fragmented sample table (the same stsd as
+ * the regular table, then empty stts/stsc/stsz/stco boxes). */
+static size_t mux_stbl_frag_size(const RinMediaMp4MuxV1* mux,
+                                 int is_audio)
+{
+    size_t entry_size;
+    if (!is_audio) {
+        /* avc1 entry (86) + avcC box + colr box (18), as in
+         * mux_moov_size. */
+        entry_size = 86u + (8u + mux_avcc_size(mux)) + 18u;
+    } else {
+        entry_size = 36u; /* AudioSampleEntry ('sowt') */
+        if (mux->audio_codec == RIN_MEDIA_MP4_MUX_AUDIO_CODEC_AAC_MP4A)
+            entry_size += mux_esds_size(mux);
+    }
+    return 8u /* stbl */ + (8u + 8u + entry_size) /* stsd */ +
+           16u /* stts: no entries */ + 16u /* stsc: no entries */ +
+           20u /* stsz: no entries */ + 16u /* stco: no entries */;
+}
+
+static size_t mux_trak_frag_size(const RinMediaMp4MuxV1* mux,
+                                 int is_audio)
+{
+    const int has_elst =
+        is_audio && mux->audio_codec == RIN_MEDIA_MP4_MUX_AUDIO_CODEC_AAC_MP4A &&
+        mux->audio_priming_samples != 0u;
+    const size_t minf = 8u + (is_audio ? 16u : 20u) + 36u +
+                        mux_stbl_frag_size(mux, is_audio);
+    const size_t mdia = 8u + 32u + 45u + minf;
+    return 8u + 92u + (has_elst ? 36u : 0u) + mdia;
+}
+
+static size_t mux_frag_header_size(const RinMediaMp4MuxV1* mux)
+{
+    size_t moov = 8u + 108u + mux_trak_frag_size(mux, 0);
+    if (mux->has_audio) moov += mux_trak_frag_size(mux, 1);
+    moov += 8u + (mux->has_audio ? 64u : 32u); /* mvex + trex boxes */
+    return 36u /* ftyp */ + moov;
+}
+
+int rin_media_mp4_mux_frag_write_header(RinMediaMp4MuxV1* mux,
+                                        RinMediaMp4MuxWriteFn write_fn,
+                                        void* context)
+{
+    uint8_t header[MUX_FRAG_HEADER_CAPACITY];
+    BoxWriter w;
+    size_t expected;
+    if (!mux || !mux->ready || mux->finished || !mux->fragmented ||
+        mux->frag_header_written || !write_fn ||
+        mux->sample_count == 0u || mux->sps_size < 4u ||
+        mux->pps_size == 0u)
+        return RIN_MEDIA_MP4_MUX_INVALID;
+    expected = mux_frag_header_size(mux);
+    if (expected > sizeof(header)) return RIN_MEDIA_MP4_MUX_INVALID;
+
+    w.out = header;
+    w.capacity = sizeof(header);
+    w.pos = 0u;
+    w.ok = 1;
+    {
+        size_t ftyp = bw_begin_box(&w, "ftyp");
+        bw_tag(&w, "isom"); /* major_brand */
+        bw_u32(&w, 0x00000200u); /* minor_version */
+        bw_tag(&w, "isom");
+        bw_tag(&w, "iso2");
+        bw_tag(&w, "iso6"); /* movie fragments */
+        bw_tag(&w, "avc1");
+        bw_tag(&w, "mp41");
+        bw_end_box(&w, ftyp);
+    }
+    mux_write_moov(&w, mux, 0u, 0u, 1);
+    if (!w.ok || w.pos != expected) return RIN_MEDIA_MP4_MUX_INVALID;
+    if (write_fn(context, header, w.pos) != RIN_MEDIA_MP4_MUX_OK)
+        return RIN_MEDIA_MP4_MUX_WRITE_FAILED;
+    mux->frag_header_written = 1u;
+    return RIN_MEDIA_MP4_MUX_OK;
+}
+
+/* Callback byte writer for the fragment serialiser. Sizes are
+ * computed in closed form before anything is emitted, so boxes are
+ * written with their final sizes directly — no patching. */
+typedef struct FragWriter {
+    RinMediaMp4MuxWriteFn write_fn;
+    void* context;
+    int ok;
+} FragWriter;
+
+static void fw_bytes(FragWriter* w, const uint8_t* data, size_t size)
+{
+    if (!w->ok || size == 0u) return;
+    if (w->write_fn(w->context, data, size) != RIN_MEDIA_MP4_MUX_OK)
+        w->ok = 0;
+}
+
+static void fw_u8(FragWriter* w, uint8_t value) { fw_bytes(w, &value, 1u); }
+
+static void fw_u16(FragWriter* w, uint16_t value)
+{
+    uint8_t b[2];
+    b[0] = (uint8_t)(value >> 8);
+    b[1] = (uint8_t)value;
+    fw_bytes(w, b, sizeof(b));
+}
+
+static void fw_u32(FragWriter* w, uint32_t value)
+{
+    uint8_t b[4];
+    b[0] = (uint8_t)(value >> 24);
+    b[1] = (uint8_t)(value >> 16);
+    b[2] = (uint8_t)(value >> 8);
+    b[3] = (uint8_t)value;
+    fw_bytes(w, b, sizeof(b));
+}
+
+static void fw_u64(FragWriter* w, uint64_t value)
+{
+    fw_u32(w, (uint32_t)(value >> 32));
+    fw_u32(w, (uint32_t)value);
+}
+
+static void fw_tag(FragWriter* w, const char* tag)
+{
+    fw_bytes(w, (const uint8_t*)tag, 4u);
+}
+
+static void fw_full_header(FragWriter* w, uint8_t version,
+                           uint32_t flags)
+{
+    fw_u8(w, version);
+    fw_u8(w, (uint8_t)(flags >> 16));
+    fw_u8(w, (uint8_t)(flags >> 8));
+    fw_u8(w, (uint8_t)flags);
+}
+
+/* Size of one traf: header + tfhd + tfdt + trun (header, count,
+ * data offset, and one duration/size/flags triple per sample). */
+static uint32_t mux_traf_size(uint32_t sample_count, int tfdt_v1)
+{
+    return 8u + 16u + (tfdt_v1 ? 20u : 16u) + 20u + 12u * sample_count;
+}
+
+static void mux_write_traf(FragWriter* w, const RinMediaMp4MuxV1* mux,
+                           int is_audio, uint32_t data_offset)
+{
+    const uint32_t count =
+        is_audio ? mux->audio_sample_count : mux->sample_count;
+    const uint32_t* sizes =
+        is_audio ? mux->audio_sample_sizes : mux->sample_sizes;
+    const uint32_t* durations =
+        is_audio ? mux->audio_sample_durations : mux->sample_durations;
+    const uint64_t base = is_audio ? mux->frag_audio_total_ticks
+                                   : mux->frag_video_total_ticks;
+    const int tfdt_v1 = base > UINT32_MAX;
+    uint32_t i;
+
+    fw_u32(w, mux_traf_size(count, tfdt_v1));
+    fw_tag(w, "traf");
+    /* tfhd: default-base-is-moof, no optional fields — every
+     * per-sample value is explicit in the trun below. */
+    fw_u32(w, 16u);
+    fw_tag(w, "tfhd");
+    fw_full_header(w, 0u, 0x020000u);
+    fw_u32(w, is_audio ? 2u : 1u);
+    /* tfdt: the track's decode time at this fragment's first
+     * sample — the sum of the track's durations over all previous
+     * fragments, continuous across the whole stream. */
+    fw_u32(w, tfdt_v1 ? 20u : 16u);
+    fw_tag(w, "tfdt");
+    fw_full_header(w, tfdt_v1 ? 1u : 0u, 0u);
+    if (tfdt_v1)
+        fw_u64(w, base);
+    else
+        fw_u32(w, (uint32_t)base);
+    /* trun v0: data-offset (0x001) + per-sample duration (0x100),
+     * size (0x200) and flags (0x400) = 0x701. (0x800 would declare
+     * composition offsets instead of sample flags — the entries
+     * are the same 12 bytes, so the mistake is invisible to a
+     * self-consistent parser and only a real reader catches it.) */
+    fw_u32(w, 20u + 12u * count);
+    fw_tag(w, "trun");
+    fw_full_header(w, 0u, 0x000701u);
+    fw_u32(w, count);
+    fw_u32(w, data_offset);
+    for (i = 0u; i < count; ++i) {
+        fw_u32(w, durations[i]);
+        fw_u32(w, sizes[i]);
+        if (is_audio)
+            fw_u32(w, 0x02000000u); /* sample_depends_on = 2: sync */
+        else if (mux->sample_keyframes[i])
+            fw_u32(w, 0x02000000u); /* keyframe */
+        else
+            fw_u32(w, 0x01010000u); /* depends_on = 1, non-sync set */
+    }
+}
+
+int rin_media_mp4_mux_frag_write_fragment(RinMediaMp4MuxV1* mux,
+                                          const uint8_t* video_blob,
+                                          size_t video_blob_size,
+                                          const uint8_t* audio_blob,
+                                          size_t audio_blob_size,
+                                          RinMediaMp4MuxWriteFn write_fn,
+                                          void* write_context,
+                                          RinMediaMp4MuxSyncFn sync_fn,
+                                          void* sync_context)
+{
+    FragWriter w;
+    const int has_video = mux && mux->sample_count != 0u;
+    const int has_audio_samples =
+        mux && mux->has_audio && mux->audio_sample_count != 0u;
+    uint32_t moof_size;
+    uint64_t mdat_size;
+    if (!mux || !mux->ready || mux->finished || !mux->fragmented ||
+        !mux->frag_header_written || !write_fn)
+        return RIN_MEDIA_MP4_MUX_INVALID;
+    if (video_blob_size != mux->total_sample_bytes ||
+        (has_video && !video_blob))
+        return RIN_MEDIA_MP4_MUX_INVALID;
+    if (mux->has_audio) {
+        if (audio_blob_size != mux->audio_total_sample_bytes ||
+            (has_audio_samples && !audio_blob))
+            return RIN_MEDIA_MP4_MUX_INVALID;
+    } else if (audio_blob_size != 0u) {
+        return RIN_MEDIA_MP4_MUX_INVALID;
+    }
+    if (!has_video && !has_audio_samples)
+        return RIN_MEDIA_MP4_MUX_INVALID; /* nothing to flush */
+    /* A fragment that carries video must start with a keyframe;
+     * enforced, never silently produced (see the header contract). */
+    if (has_video && !mux->sample_keyframes[0])
+        return RIN_MEDIA_MP4_MUX_UNSUPPORTED;
+    mdat_size = 8ull + (uint64_t)video_blob_size +
+                (uint64_t)audio_blob_size;
+    if (mdat_size > UINT32_MAX) return RIN_MEDIA_MP4_MUX_INVALID;
+
+    moof_size = 8u + 16u /* mfhd */;
+    if (has_video)
+        moof_size += mux_traf_size(
+            mux->sample_count,
+            mux->frag_video_total_ticks > UINT32_MAX);
+    if (has_audio_samples)
+        moof_size += mux_traf_size(
+            mux->audio_sample_count,
+            mux->frag_audio_total_ticks > UINT32_MAX);
+
+    w.write_fn = write_fn;
+    w.context = write_context;
+    w.ok = 1;
+    fw_u32(&w, moof_size);
+    fw_tag(&w, "moof");
+    fw_u32(&w, 16u);
+    fw_tag(&w, "mfhd");
+    fw_full_header(&w, 0u, 0u);
+    fw_u32(&w, mux->frag_sequence);
+    if (has_video)
+        mux_write_traf(&w, mux, 0, moof_size + 8u);
+    if (has_audio_samples)
+        mux_write_traf(&w, mux, 1,
+                       (uint32_t)(moof_size + 8ull +
+                                  (uint64_t)video_blob_size));
+    fw_u32(&w, (uint32_t)mdat_size);
+    fw_tag(&w, "mdat");
+    if (has_video) fw_bytes(&w, video_blob, video_blob_size);
+    if (has_audio_samples) fw_bytes(&w, audio_blob, audio_blob_size);
+    if (!w.ok) return RIN_MEDIA_MP4_MUX_WRITE_FAILED;
+    if (sync_fn &&
+        sync_fn(sync_context) != RIN_MEDIA_MP4_MUX_OK)
+        return RIN_MEDIA_MP4_MUX_WRITE_FAILED;
+
+    /* Commit only on full success: fold this fragment's durations
+     * into the stream totals and reset the per-fragment tables. */
+    mux->frag_video_total_ticks += mux->total_duration_ticks;
+    mux->frag_audio_total_ticks += mux->audio_total_duration_ticks;
+    mux->total_duration_ticks = 0u;
+    mux->audio_total_duration_ticks = 0u;
+    mux->sample_count = 0u;
+    mux->audio_sample_count = 0u;
+    mux->total_sample_bytes = 0u;
+    mux->audio_total_sample_bytes = 0u;
+    mux->keyframe_count = 0u;
+    mux->frag_sequence += 1u;
+    mux->frag_count += 1u;
+    return RIN_MEDIA_MP4_MUX_OK;
+}
+
+int rin_media_mp4_mux_frag_finish(RinMediaMp4MuxV1* mux)
+{
+    if (!mux || !mux->ready || mux->finished || !mux->fragmented ||
+        !mux->frag_header_written || mux->sample_count != 0u ||
+        mux->audio_sample_count != 0u)
+        return RIN_MEDIA_MP4_MUX_INVALID;
+    mux->finished = 1u;
+    return RIN_MEDIA_MP4_MUX_OK;
 }

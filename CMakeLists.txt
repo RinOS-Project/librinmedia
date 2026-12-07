@@ -40,6 +40,10 @@ if(BUILD_TESTING)
              ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_mux.mp4
              ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_mux_av.mp4
              ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_mux_aac.mp4)
+    add_executable(test_mp4_frag tests/test_mp4_frag.c)
+    target_link_libraries(test_mp4_frag PRIVATE rinmedia)
+    add_test(NAME mp4_frag COMMAND test_mp4_frag
+             ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_frag.mp4)
     add_executable(test_aac_decode tests/test_aac_decode.c)
     target_link_libraries(test_aac_decode PRIVATE rinmedia)
     add_test(NAME aac_decode COMMAND test_aac_decode
