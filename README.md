@@ -251,6 +251,12 @@ a 128x96 smooth fractional-pan sequence: a 6-picture GOP totals
 picture 42.3 dB, last 42.1 dB; the encoder reconstruction is
 bit-identical to the reference decoder's output), and a static
 sequence collapses to 9-byte all-skip P pictures.
+`rin_media_h264_encode_request_keyframe()` asks for the next
+picture to be an IDR regardless of the interval and scene-cut
+rules (e.g. a muxer aligning a fragment boundary): the request
+is a flag consumed by the next SUCCESSFUL encode, so a failed
+encode (output too small) leaves it pending for the retry, and
+output is bit-identical when the request is never made.
 State lives in caller-owned scratch sized by
 `rin_media_h264_encode_scratch_size()`, output spans are
 failure-atomic, and the encoder takes no filesystem, descriptor,
