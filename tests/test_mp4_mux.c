@@ -12,6 +12,7 @@
  * argv[3] AAC A/V MP4 plus its source PCM likewise). */
 #include "rinmedia_aac_encode.h"
 #include "rinmedia_demux.h"
+#include "rinmedia_h264_decode.h"
 #include "rinmedia_h264_encode.h"
 #include "rinmedia_mp4_mux.h"
 
@@ -296,6 +297,44 @@ int main(int argc, char** argv)
             CHECK(info.tracks[0].time_scale == TIMESCALE);
             CHECK(info.tracks[0].duration_ticks ==
                   FRAMES * FRAME_DURATION);
+            /* The visual sample entry surfaces its dimensions and
+             * the avcC configuration record. */
+            CHECK(info.tracks[0].width == WIDTH);
+            CHECK(info.tracks[0].height == HEIGHT);
+            CHECK(info.tracks[0].extradata_size > 8u);
+            CHECK(info.tracks[0].extradata_size <=
+                  RIN_MEDIA_DEMUX_MAX_EXTRADATA_BYTES);
+            if (info.tracks[0].extradata_size > 8u) {
+                const uint8_t* avcc = info.tracks[0].extradata;
+                uint32_t sps_len;
+                CHECK(avcc[0] == 1u); /* configurationVersion */
+                CHECK((avcc[4] & 3u) == 3u); /* 4-byte NAL lengths */
+                CHECK((avcc[5] & 31u) == 1u); /* one SPS */
+                sps_len = ((uint32_t)avcc[6] << 8u) | avcc[7];
+                CHECK(8u + sps_len < info.tracks[0].extradata_size);
+                /* The surfaced record must configure the H.264
+                 * decoder. */
+                {
+                    RinMediaH264DecodeConfigV1 dcfg;
+                    RinMediaH264DecoderV1 dec;
+                    static uint8_t dscratch[64 << 20];
+                    int nal_size = 0;
+                    memset(&dcfg, 0, sizeof dcfg);
+                    dcfg.struct_size = sizeof dcfg;
+                    dcfg.abi_version = RIN_MEDIA_H264_DECODE_ABI_V1;
+                    CHECK(rin_media_h264_decode_init(&dec, &dcfg,
+                            dscratch,
+                            rin_media_h264_decode_scratch_size(
+                                &dcfg)) ==
+                          RIN_MEDIA_H264_DECODE_OK);
+                    CHECK(rin_media_h264_decode_configure_avcc(
+                            &dec, avcc,
+                            info.tracks[0].extradata_size,
+                            &nal_size) ==
+                          RIN_MEDIA_H264_DECODE_OK);
+                    CHECK(nal_size == 4);
+                }
+            }
         }
         memset(&table, 0, sizeof table);
         table.struct_size = sizeof table;
@@ -528,6 +567,13 @@ int main(int argc, char** argv)
                 CHECK(info.tracks[1].channel_count == 2u);
                 /* PCM tracks never carry an edit list. */
                 CHECK(info.tracks[1].initial_offset_ticks == 0u);
+                /* The video track surfaces dimensions + avcC; a
+                 * sowt audio entry carries no configuration box. */
+                CHECK(info.tracks[0].width == WIDTH);
+                CHECK(info.tracks[0].height == HEIGHT);
+                CHECK(info.tracks[0].extradata_size > 8u);
+                CHECK(info.tracks[1].width == 0u);
+                CHECK(info.tracks[1].extradata_size == 0u);
             }
             memset(&table, 0, sizeof table);
             table.struct_size = sizeof table;
@@ -793,6 +839,10 @@ int main(int argc, char** argv)
                 CHECK(info.tracks[1].channel_count == 2u);
                 /* No priming configured: no edit list. */
                 CHECK(info.tracks[1].initial_offset_ticks == 0u);
+                /* The mp4a entry surfaces its esds record. */
+                CHECK(info.tracks[1].extradata_size > 0u);
+                CHECK(info.tracks[1].extradata_size <=
+                      RIN_MEDIA_DEMUX_MAX_EXTRADATA_BYTES);
             }
             memset(&table, 0, sizeof table);
             table.struct_size = sizeof table;

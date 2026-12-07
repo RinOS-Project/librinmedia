@@ -260,7 +260,11 @@ produced libx264 Baseline/CAVLC streams with deblocking enabled
 libx264 streams using sub-16x16 inter partitions stop at the
 documented UNSUPPORTED boundary. A fuzz-lite sweep (every prefix
 truncation of a reference stream, 600 single-bit flips, garbage
-buffers) under ASan/UBSan returns typed errors only.
+buffers) under ASan/UBSan returns typed errors only. The same
+release extends `rinmedia_demux.h` MP4 track info with the visual
+sample entry's width/height and a bounded copy of the codec
+configuration record (avcC for avc1, esds for mp4a; larger records
+are reported by size only).
 
 `rinmedia_aac_encode.h` provides an original, allocation-free
 AAC-LC encoder, written from the ISO/IEC 14496-3 structure for the

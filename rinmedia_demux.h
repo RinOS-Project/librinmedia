@@ -14,6 +14,10 @@ extern "C" {
 #define RIN_MEDIA_DEMUX_MAX_PACKET_BYTES (1024u * 1024u)
 #define RIN_MEDIA_DEMUX_PACKET_READ_CHUNK_BYTES (64u * 1024u)
 #define RIN_MEDIA_DEMUX_CODEC_NAME_MAX 32u
+/* Cap on the codec configuration bytes copied into a track record
+ * (an avcC or esds payload). Records larger than the cap are
+ * reported by size only; see RinMediaDemuxTrackV1.extradata_size. */
+#define RIN_MEDIA_DEMUX_MAX_EXTRADATA_BYTES 512u
 
 enum {
     RIN_MEDIA_DEMUX_OK = 0,
@@ -61,6 +65,21 @@ typedef struct RinMediaDemuxTrackV1 {
      * timestamps are NOT shifted by this value; it is reported so
      * callers can align decoded output themselves. */
     uint32_t initial_offset_ticks;
+    /* Appended: for an MP4 video track, the visual sample entry's
+     * width and height in pixels. Both stay 0 for audio tracks and
+     * for tracks whose container reader does not surface them. */
+    uint32_t width;
+    uint32_t height;
+    /* Appended: the codec configuration record carried by the
+     * sample entry -- the avcC payload for an avc1 video track,
+     * the esds payload for an mp4a audio track. extradata_size is
+     * the record's true size in bytes (0 when the entry carries no
+     * such box); the bytes are copied into extradata only when the
+     * size fits RIN_MEDIA_DEMUX_MAX_EXTRADATA_BYTES, otherwise
+     * extradata stays zeroed and the size alone is reported, so a
+     * caller can see the requirement without a silent truncation. */
+    uint32_t extradata_size;
+    uint8_t extradata[RIN_MEDIA_DEMUX_MAX_EXTRADATA_BYTES];
 } RinMediaDemuxTrackV1;
 
 typedef struct RinMediaDemuxInfoV1 {

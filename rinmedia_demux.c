@@ -255,14 +255,21 @@ static int mp4_audio_entry_type(uint32_t type)
 
 static int mp4_sample_entry(const uint8_t* data, size_t length,
                             uint32_t* codec_id, char* codec_name,
-                            uint32_t* sample_rate, uint32_t* channel_count)
+                            uint32_t* sample_rate, uint32_t* channel_count,
+                            uint32_t* width, uint32_t* height,
+                            uint32_t* extradata_size, uint8_t* extradata)
 {
     uint32_t entry_size;
     if (!data || !codec_id || !codec_name || !sample_rate ||
-        !channel_count || length < 8u)
+        !channel_count || !width || !height || !extradata_size ||
+        !extradata || length < 8u)
         return 0;
     *sample_rate = 0u;
     *channel_count = 0u;
+    *width = 0u;
+    *height = 0u;
+    *extradata_size = 0u;
+    memset(extradata, 0, RIN_MEDIA_DEMUX_MAX_EXTRADATA_BYTES);
     entry_size = read_be32(data);
     if (entry_size < 8u || entry_size > length ||
         !bounded_text(data + 4u, 4u, RIN_MEDIA_DEMUX_CODEC_NAME_MAX))
@@ -270,9 +277,54 @@ static int mp4_sample_entry(const uint8_t* data, size_t length,
     *codec_id = fourcc_value(data + 4u);
     memcpy(codec_name, data + 4u, 4u);
     codec_name[4] = '\0';
-    if (mp4_audio_entry_type(*codec_id) && entry_size >= 36u) {
+    if (mp4_audio_entry_type(*codec_id)) {
+        size_t child;
+        if (entry_size < 36u) return 1;
         *channel_count = ((uint32_t)data[24] << 8u) | data[25];
         *sample_rate = read_be32(data + 32u) >> 16u;
+        /* An mp4a entry's child boxes follow the 28 bytes of audio
+         * fields; the esds box among them is the codec
+         * configuration record. */
+        if (*codec_id != UINT32_C(0x6d703461)) return 1;
+        child = 36u;
+        while (child < entry_size) {
+            BoxView box;
+            /* The configuration box is surfaced when present and
+             * well-formed; a malformed child area simply leaves
+             * the track without extradata. */
+            if (!iso_box(data, entry_size, child, &box)) break;
+            if (box.type == UINT32_C(0x65736473)) { /* esds */
+                size_t payload = box.end - box.payload;
+                *extradata_size = (uint32_t)payload;
+                if (payload <= RIN_MEDIA_DEMUX_MAX_EXTRADATA_BYTES)
+                    memcpy(extradata, data + box.payload, payload);
+                return 1;
+            }
+            child = box.end;
+        }
+        return 1;
+    }
+    /* Visual sample entry layout: width and height follow the
+     * version/vendor/quality fields at entry+32/+34, and the child
+     * boxes (avcC for avc1) start at entry+86. */
+    if (entry_size >= 36u) {
+        *width = ((uint32_t)data[32] << 8u) | data[33];
+        *height = ((uint32_t)data[34] << 8u) | data[35];
+    }
+    if (*codec_id == UINT32_C(0x61766331) && entry_size > 86u) {
+        size_t child = 86u;
+        while (child < entry_size) {
+            BoxView box;
+            if (!iso_box(data, entry_size, child, &box)) break;
+            if (box.type == UINT32_C(0x61766343)) { /* avcC */
+                size_t payload = box.end - box.payload;
+                *extradata_size = (uint32_t)payload;
+                if (payload <= RIN_MEDIA_DEMUX_MAX_EXTRADATA_BYTES)
+                    memcpy(extradata, data + box.payload, payload);
+                return 1;
+            }
+            child = box.end;
+        }
     }
     return 1;
 }
@@ -385,7 +437,10 @@ static int mp4_find_track_fields(const uint8_t* data, size_t begin, size_t end,
                 !mp4_sample_entry(payload + 8u, length - 8u,
                                   &track->codec_id, track->codec_name,
                                   &track->sample_rate,
-                                  &track->channel_count))
+                                  &track->channel_count,
+                                  &track->width, &track->height,
+                                  &track->extradata_size,
+                                  track->extradata))
                 return 0;
         } else if (mp4_box_is_container(box.type) &&
                    !mp4_find_track_fields(data, box.payload, box.end, track,
