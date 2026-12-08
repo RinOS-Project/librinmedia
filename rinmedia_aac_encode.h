@@ -18,9 +18,9 @@ extern "C" {
  *
  *  - AAC-LC (audio object type 2), mono (one single_channel_element)
  *    or stereo (one channel_pair_element with a common window;
- *    mid/side stereo per scalefactor band, no intensity stereo),
- *    sample rates from the MPEG-4 sampling-frequency table
- *    (96000 .. 7350 Hz).
+ *    mid/side stereo per scalefactor band, and intensity stereo
+ *    in high-frequency bands as documented below), sample rates
+ *    from the MPEG-4 sampling-frequency table (96000 .. 7350 Hz).
  *  - Window switching with the sine window shapes: the full
  *    window-sequence machinery (ONLY_LONG_SEQUENCE,
  *    LONG_START_SEQUENCE, EIGHT_SHORT_SEQUENCE, LONG_STOP_SEQUENCE)
@@ -190,6 +190,50 @@ extern "C" {
  *    pre-PNS behaviour, bit-identical) or substitute every
  *    flatness-passing band regardless of its coded quality
  *    (tests and diagnostics).
+ *  - Intensity stereo (channel pairs only): in a band coded
+ *    with INTENSITY_HCB (14) or INTENSITY_HCB2 (15) the right
+ *    channel transmits no spectral data; the decoder rebuilds
+ *    it from the left channel's dequantised spectrum as
+ *    R = -/+ L * 2^(-pos/4) (book 14 negates, book 15 does
+ *    not), where pos is the band's intensity position, carried
+ *    on the right channel's own differential scalefactor chain
+ *    (the is chain: anchored at 0, independent of the regular
+ *    and noise chains, one Huffman-coded difference per
+ *    intensity band in transmission order). The transmitted
+ *    reference is the plain left spectrum -- the position is
+ *    fitted to the pair, the reference is not rescaled. A band
+ *    is eligible only above 6 kHz (its lower edge), when it is
+ *    not M/S and not PNS in either channel, and when the left
+ *    band is coded spectrally. In automatic mode the channels'
+ *    band spectra must also be shape-correlated (|rho| >= 0.75
+ *    between the two channels' spectra over the band: intensity
+ *    discards the right band's shape, and the residual after
+ *    the best scalar fit is E_R * (1 - rho^2)), and the
+ *    position is the quantised scalar (0.25-exponent steps,
+ *    clamped to +-60 and to +-60 steps from the previous
+ *    intensity position, as the chain's Huffman code requires)
+ *    minimising the band's decoded-domain reconstruction error
+ *    against the working allocation's dequantised left spectrum.
+ *    Candidate bands are then re-allocated exactly (the freed
+ *    right-channel bits are respent by the frame's offset
+ *    search) and the finished frame is kept only when its
+ *    measured decoded-domain error -- the decoder's own
+ *    reconstruction, intensity bands included -- is lower than
+ *    the same frame without intensity; force mode skips that
+ *    comparison. The stage runs after the allocation
+ *    refinement, so the comparison is against the refined
+ *    allocation the frame would otherwise ship, and a kept
+ *    intensity frame is the re-allocated candidate itself (the
+ *    refinement's per-band pricing does not carry an intensity
+ *    band's effect on the partner channel, so it never runs on
+ *    one). Intensity never combines with TNS on the same
+ *    frame (the decoder applies the right channel's TNS
+ *    synthesis to the intensity-rebuilt spectrum, a composition
+ *    the per-channel shaping model does not price). The
+ *    config's intensity_mode can instead
+ *    disable it entirely (the pre-intensity behaviour,
+ *    bit-identical) or force it on every eligible band (tests
+ *    and diagnostics).
  *  - No pulse data, no gain control, no LTP.
  *  - Spectral data uses the Huffman codebooks 1..11: each
  *    scalefactor band selects, per frame, the legal book with the
@@ -281,6 +325,15 @@ enum {
     RIN_MEDIA_AAC_PNS_FORCE = 2     /* every flatness-passing band */
 };
 
+/* Intensity stereo policy for
+ * RinMediaAacEncodeConfigV1.intensity_mode. */
+enum {
+    RIN_MEDIA_AAC_INTENSITY_AUTO = 0,  /* correlation gate +
+                                          decoded-error choice */
+    RIN_MEDIA_AAC_INTENSITY_OFF = 1,   /* never (pre-intensity) */
+    RIN_MEDIA_AAC_INTENSITY_FORCE = 2  /* every eligible band */
+};
+
 typedef struct RinMediaAacEncodeConfigV1 {
     uint32_t struct_size;
     uint16_t abi_version;
@@ -292,6 +345,8 @@ typedef struct RinMediaAacEncodeConfigV1 {
     uint32_t tns_mode;            /* RIN_MEDIA_AAC_TNS_*; 0 = auto */
     uint32_t ms_mode;             /* RIN_MEDIA_AAC_MS_*; 0 = auto */
     uint32_t pns_mode;            /* RIN_MEDIA_AAC_PNS_*; 0 = auto */
+    uint32_t intensity_mode;      /* RIN_MEDIA_AAC_INTENSITY_*;
+                                     0 = auto */
 } RinMediaAacEncodeConfigV1;
 
 typedef struct RinMediaAacEncoderV1 {
@@ -316,6 +371,7 @@ typedef struct RinMediaAacEncoderV1 {
     uint32_t tns_mode;        /* copied from the config at init */
     uint32_t ms_mode;         /* copied from the config at init */
     uint32_t pns_mode;        /* copied from the config at init */
+    uint32_t intensity_mode;  /* copied from the config at init */
 } RinMediaAacEncoderV1;
 
 int rin_media_aac_encode_config_valid(

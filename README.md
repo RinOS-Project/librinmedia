@@ -758,6 +758,98 @@ encoder): the section recomputation runs only on
 book-changing moves, and the removed choice-path re-runs
 more than pay for it.
 
+Slice 20 (2026-12-08) added intensity stereo, the last
+AAC-LC tool the encoder did not emit (the decoder has
+implemented it since slice 12). In an intensity band the
+right channel transmits no spectrum; the decoder rebuilds
+it from the left channel's dequantised spectrum as
+R = -/+ L * 2^(-pos/4) -- INTENSITY_HCB (14) negates,
+INTENSITY_HCB2 (15) does not, the convention the decoder
+pinned against the reference decoder in slice 12. The
+position rides the right channel's third differential
+chain (the is chain, anchored at 0), now part of the same
+shared chain accounting as the regular and noise chains,
+so the slice-17 exactness (tracked == emitted, bit for
+bit) covers intensity frames too; the budget-exactness
+matrix asserts it on the new signals in auto and force
+modes, long and forced-short windows. The transmitted
+reference is the plain left spectrum (no compromise
+rescaling: the decoder derives both channels from it, and
+the position is fitted to the pair). Eligibility: band
+lower edge at or above 6 kHz, not M/S, not PNS in either
+channel, left band coded spectrally, and in automatic
+mode a shape correlation |rho| >= 0.75 between the
+channels' band spectra (the shape intensity discards
+costs E_R * (1 - rho^2) before quantisation). The
+position is the quantised scalar minimising the band's
+decoded-domain reconstruction error against the working
+allocation's dequantised left spectrum, clamped to the
+chain code's reach (+-60, and +-60 from the previous
+position). The stage runs after PNS, M/S and the
+allocation refinement, re-runs the offset search with the
+intensity plan (the freed right-channel bits are respent
+across the frame), and keeps the result only when the
+finished frame's measured decoded error -- the decoder's
+own reconstruction, intensity bands included -- beats the
+refined allocation it replaces; restoring that allocation
+exactly otherwise. (An earlier placement before the
+refinement measured a candidate that had silently
+forfeited the refinement against one that had not, and
+cost the music-like signal below about 1.5 dB at
+32 kbit/s per channel; the stage now runs last.) Intensity
+never combines with TNS on a frame (the decoder applies
+the right channel's TNS synthesis to the rebuilt
+spectrum, a composition the per-channel shaping model
+does not price). The encoder gained four harness signals
+designed for the tool -- correlated HF noise bursts
+panned -6 dB, a panned HF tonal sweep, a music-like mix
+(centred low end, panned HF detail), and out-of-phase HF
+bursts for the inverted book. Results (reference decoder,
+delay-compensated, per-channel SNR, 48 kHz, automatic
+mode, pre-slice -> slice 20):
+
+  signal            rate    L before -> after   R before -> after
+  HF bursts         32k     -2.38 -> -2.38      -2.32 -> -2.32
+                    64k     -1.20 -> -1.17      -1.39 -> -1.27
+  HF tonal sweep    32k     24.07 -> 24.96      20.39 -> 21.57
+                    64k     41.41 -> 41.41      38.14 -> 38.14
+  music-like        32k      1.71 ->  1.71       2.24 ->  2.24
+                    64k      6.76 ->  6.78       9.84 ->  9.90
+  anti-phase bursts 32k     -1.42 -> -1.42      -1.20 -> -1.20
+                    64k      0.03 -> -0.02       0.10 ->  0.16
+
+Per-band L/R energy-ratio error above 6 kHz (what the
+tool exists to preserve) is unchanged within 0.1 dB on
+every row (0.01-5.55 dB before and after; the music-like
+signal's 5.55 dB is its PNS-substituted noise detail,
+which intensity correctly leaves alone). The honest
+verdict: the win is real but narrow. On tonal panned
+high-frequency content at low bitrate -- the sweep --
+intensity is worth about +0.9 / +1.2 dB; noise-like HF
+detail is already PNS territory and the decoded-error
+discipline declines intensity there (identical streams);
+at 64 kbit/s per channel the right channel codes well
+enough that the tool mostly stays out. The standard table
+is unchanged on every signal (sine 53.77, tone pair
+54.21, full-scale 55.98, dual mono 54.15, centre 53.93,
+sweep 57.56, clicks 29.20 / 52.62, noise -0.62 / 11.14,
+pattern 24.92 / 43.37, pattern at 288k 44.82) -- intensity
+never survives its keep/revert test there -- and
+intensity-off output is byte-identical to the pre-slice
+encoder on every new signal, so no golden changed (the
+TNS suite's helper now also pins intensity off alongside
+M/S and PNS, keeping its hashes about TNS only).
+Cross-decoder agreement on forced intensity streams
+(PNS off, so the two decoders' noise synthesis does not
+confound the comparison): 107-110 dB mutual SNR on both
+the in-phase and the inverted book, the slice-12 standard.
+Encode time is unchanged where the tool does not engage
+and about 1.09x on the engaging sweep (the extra offset
+search on engaging frames). With this slice the encoder
+emits the full AAC-LC toolset; what remains is quality
+work (the pattern's residual gap is the allocation model,
+as slice 15 already concluded), not missing tools.
+
 `rinmedia_mp4_mux.h` provides an original, allocation-free MP4
 (ISO-BMFF) writer for a single H.264 video track, pairing with the
 encoders above. MP4 was chosen over Matroska because this library's

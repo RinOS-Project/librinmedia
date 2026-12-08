@@ -58,6 +58,27 @@ static int test_encoder_init(TestEncoder* te, uint32_t rate,
 
 /* ---- signal generators (deterministic; normalized double) ---- */
 
+/* Stateless hash noise in [-1, 1), a function of the sample
+ * index only (the same construction as kind 10's, but shared
+ * between channels so the intensity signals below can build
+ * correlated content from it). */
+static double hash_noise(long n)
+{
+    uint32_t h = (uint32_t)n * 2654435761u;
+    h ^= h >> 15;
+    h *= 2246822519u;
+    h ^= h >> 13;
+    return (double)(h >> 8) / 8388608.0 - 1.0;
+}
+
+/* One-zero highpassed hash noise: the difference of consecutive
+ * hash values, which concentrates the energy in the high
+ * frequencies the intensity signals exercise. */
+static double hf_noise(long n)
+{
+    return 0.5 * (hash_noise(n) - hash_noise(n - 1));
+}
+
 static double gen_sample(int kind, int ch, long n, uint32_t rate)
 {
     const double t = (double)n / (double)rate;
@@ -126,6 +147,48 @@ static double gen_sample(int kind, int ch, long n, uint32_t rate)
                 0.4 * sin(2.0 * 3.141592653589793 * 880.0 * t) +
                 0.25 * sin(2.0 * 3.141592653589793 * 2640.0 * t);
             return ch == 0 ? v : -v;
+        }
+    case 12: /* intensity (a): correlated high-frequency noise
+             * bursts panned about -6 dB to the right (R = L / 2),
+             * gated 2048 samples on / 2048 at low level */
+        {
+            double env = ((n / 2048) % 2 == 0) ? 1.0 : 0.15;
+            double v = hf_noise(n) * env;
+            return ch == 0 ? 0.55 * v : 0.28 * v;
+        }
+    case 13: /* intensity (b): a tonal sweep 6 -> 14 kHz panned
+             * right (R at about -7 dB, same phase) */
+        {
+            double dur = 16.0 * 1024.0 / (double)rate;
+            double ratio = 14000.0 / 6000.0;
+            double ph = 2.0 * 3.141592653589793 * 6000.0 *
+                (dur / log(ratio)) * (pow(ratio, t / dur) - 1.0);
+            return (ch == 0 ? 0.5 : 0.22) * sin(ph);
+        }
+    case 14: /* intensity (c): music-like mix -- a centred low
+             * end (300 + 700 Hz, identical in both channels)
+             * under continuous panned high-frequency detail
+             * (correlated HF noise at -6 dB right, plus an
+             * 8 kHz tone panned the other way) */
+        {
+            double low =
+                0.35 * sin(2.0 * 3.141592653589793 * 300.0 * t) +
+                0.25 * sin(2.0 * 3.141592653589793 * 700.0 * t);
+            double hf = hf_noise(n);
+            double tone = sin(2.0 * 3.141592653589793 * 8000.0 * t);
+            if (ch == 0) return low + 0.30 * hf + 0.10 * tone;
+            return low + 0.15 * hf + 0.18 * tone;
+        }
+    case 15: /* intensity (d): out-of-phase HF noise bursts
+             * (R = -0.84 * the common source against L's 0.5)
+             * over a quiet centred tone: exercises the inverted
+             * intensity book */
+        {
+            double env = ((n / 2048) % 2 == 0) ? 1.0 : 0.15;
+            double v = hf_noise(n) * env;
+            double low = 0.1 * sin(2.0 * 3.141592653589793 *
+                                   500.0 * t);
+            return low + (ch == 0 ? 0.50 * v : -0.42 * v);
         }
     default:
         return 0.0;
@@ -441,9 +504,12 @@ static int test_encoder_init_tns(TestEncoder* te, uint32_t rate,
     /* The TNS tests pin the pre-TNS behaviour; M/S stereo and
      * PNS (slice 9) are separate tools with their own tests
      * below, so both are held off here to keep these golden
-     * hashes about TNS only. */
+     * hashes about TNS only. Intensity stereo (slice 20) is
+     * held off for the same reason: it engages on the click
+     * train's correlated high bands and would move that hash. */
     cfg.ms_mode = RIN_MEDIA_AAC_MS_OFF;
     cfg.pns_mode = RIN_MEDIA_AAC_PNS_OFF;
+    cfg.intensity_mode = RIN_MEDIA_AAC_INTENSITY_OFF;
     need = rin_media_aac_encode_scratch_size(&cfg);
     memset(te, 0, sizeof *te);
     te->scratch = (uint8_t*)malloc(need != 0u ? need : 1u);
@@ -1015,6 +1081,212 @@ static void test_pns(void)
     }
 }
 
+/* ---- intensity stereo (slice 20) ---- */
+
+static int test_encoder_init_full_i(TestEncoder* te, uint32_t rate,
+                                    uint32_t channels,
+                                    uint32_t bitrate, uint32_t wm,
+                                    uint32_t tns, uint32_t ms,
+                                    uint32_t pns, uint32_t inten)
+{
+    RinMediaAacEncodeConfigV1 cfg = make_config(rate, channels, bitrate);
+    size_t need;
+    cfg.window_mode = wm;
+    cfg.tns_mode = tns;
+    cfg.ms_mode = ms;
+    cfg.pns_mode = pns;
+    cfg.intensity_mode = inten;
+    need = rin_media_aac_encode_scratch_size(&cfg);
+    memset(te, 0, sizeof *te);
+    te->scratch = (uint8_t*)malloc(need != 0u ? need : 1u);
+    if (te->scratch == NULL) return -1;
+    return rin_media_aac_encode_init(&te->enc, &cfg, te->scratch, need);
+}
+
+/* Total raw bytes and FNV hash of one signal under one
+ * intensity mode, all other tools automatic. */
+static size_t is_signal_bytes(int kind, uint32_t br, uint32_t inten,
+                              int frames, uint64_t* hash_out)
+{
+    TestEncoder te;
+    size_t total = 0u;
+    uint64_t h = 1469598103934665603ull;
+    int i;
+    CHECK(test_encoder_init_full_i(&te, 48000u, 2u, br, 0u,
+                                   RIN_MEDIA_AAC_TNS_AUTO,
+                                   RIN_MEDIA_AAC_MS_AUTO,
+                                   RIN_MEDIA_AAC_PNS_AUTO,
+                                   inten) == 0);
+    for (i = 0; i < frames; ++i) {
+        int16_t frame[2048];
+        uint8_t out[8192];
+        size_t w = 0u, k;
+        fill_pcm(frame, kind, 2u, 48000u, (long)i * 1024, 1024);
+        CHECK(rin_media_aac_encode_frame(&te.enc, frame, out,
+                                         sizeof out, &w) == 0);
+        CHECK(w > 0u);
+        total += w;
+        for (k = 0u; k < w; ++k) {
+            h ^= out[k];
+            h *= 1099511628211ull;
+        }
+    }
+    free(te.scratch);
+    if (hash_out != NULL) *hash_out = h;
+    return total;
+}
+
+static void test_intensity(void)
+{
+    /* ---- config validation ---- */
+    {
+        RinMediaAacEncodeConfigV1 cfg =
+            make_config(48000u, 2u, 128000u);
+        cfg.intensity_mode = 3u;
+        CHECK(rin_media_aac_encode_config_valid(&cfg) == 0);
+        CHECK(rin_media_aac_encode_scratch_size(&cfg) == 0u);
+        cfg.intensity_mode = RIN_MEDIA_AAC_INTENSITY_FORCE;
+        CHECK(rin_media_aac_encode_config_valid(&cfg) == 1);
+        CHECK(rin_media_aac_encode_scratch_size(&cfg) > 0u);
+    }
+
+    /* ---- off is the pre-slice encoder: with intensity off the
+     * new signals encode exactly as the other tools alone
+     * encode them (the golden hashes elsewhere pin those
+     * bytes), and engaging the tool changes the streams ---- */
+    {
+        uint64_t h_off = 0u, h_auto = 0u, h_force = 0u;
+        /* Automatic mode engages on the panned HF tonal sweep
+         * at 32 kbit/s per channel (the measured win is in the
+         * external SNR table), and force mode engages on the
+         * panned correlated bursts. On the bursts at this rate
+         * automatic mode declines -- the noise detail is
+         * already PNS territory and the stage's decoded-error
+         * comparison against the refined allocation does not
+         * keep it -- which the identical hash asserts. */
+        (void)is_signal_bytes(13, 32000u,
+                              RIN_MEDIA_AAC_INTENSITY_OFF, 16,
+                              &h_off);
+        (void)is_signal_bytes(13, 32000u,
+                              RIN_MEDIA_AAC_INTENSITY_AUTO, 16,
+                              &h_auto);
+        CHECK(h_auto != h_off);
+        (void)is_signal_bytes(12, 32000u,
+                              RIN_MEDIA_AAC_INTENSITY_OFF, 16,
+                              &h_off);
+        (void)is_signal_bytes(12, 32000u,
+                              RIN_MEDIA_AAC_INTENSITY_FORCE, 16,
+                              &h_force);
+        CHECK(h_force != h_off);
+        (void)is_signal_bytes(12, 32000u,
+                              RIN_MEDIA_AAC_INTENSITY_AUTO, 16,
+                              &h_auto);
+        CHECK(h_auto == h_off);
+    }
+
+    /* The out-of-phase bursts exercise the inverted book:
+     * force mode must change that stream too. */
+    {
+        uint64_t h_off = 0u, h_force = 0u;
+        (void)is_signal_bytes(15, 32000u,
+                              RIN_MEDIA_AAC_INTENSITY_OFF, 16,
+                              &h_off);
+        (void)is_signal_bytes(15, 32000u,
+                              RIN_MEDIA_AAC_INTENSITY_FORCE, 16,
+                              &h_force);
+        CHECK(h_force != h_off);
+    }
+
+    /* Uncorrelated noise: the shape gate keeps automatic
+     * intensity out (the channels share no shape to keep), so
+     * the automatic stream is byte-identical to off. */
+    {
+        uint64_t h_off = 0u, h_auto = 0u;
+        (void)is_signal_bytes(10, 32000u,
+                              RIN_MEDIA_AAC_INTENSITY_OFF, 16,
+                              &h_off);
+        (void)is_signal_bytes(10, 32000u,
+                              RIN_MEDIA_AAC_INTENSITY_AUTO, 16,
+                              &h_auto);
+        CHECK(h_auto == h_off);
+    }
+
+    /* Mono is untouched: no pair, no intensity, any mode. */
+    {
+        TestEncoder te;
+        int16_t frame[2048];
+        uint8_t out_a[8192], out_b[8192];
+        size_t wa = 0u, wb = 0u;
+        int i;
+        CHECK(test_encoder_init_full_i(&te, 48000u, 1u, 64000u, 0u,
+                                       RIN_MEDIA_AAC_TNS_AUTO,
+                                       RIN_MEDIA_AAC_MS_AUTO,
+                                       RIN_MEDIA_AAC_PNS_AUTO,
+                                       RIN_MEDIA_AAC_INTENSITY_FORCE)
+              == 0);
+        for (i = 0; i < 4; ++i) {
+            fill_pcm(frame, 12, 1u, 48000u, (long)i * 1024, 1024);
+            CHECK(rin_media_aac_encode_frame(&te.enc, frame, out_a,
+                                             sizeof out_a, &wa) == 0);
+        }
+        free(te.scratch);
+        CHECK(test_encoder_init_full_i(&te, 48000u, 1u, 64000u, 0u,
+                                       RIN_MEDIA_AAC_TNS_AUTO,
+                                       RIN_MEDIA_AAC_MS_AUTO,
+                                       RIN_MEDIA_AAC_PNS_AUTO,
+                                       RIN_MEDIA_AAC_INTENSITY_OFF)
+              == 0);
+        for (i = 0; i < 4; ++i) {
+            fill_pcm(frame, 12, 1u, 48000u, (long)i * 1024, 1024);
+            CHECK(rin_media_aac_encode_frame(&te.enc, frame, out_b,
+                                             sizeof out_b, &wb) == 0);
+        }
+        free(te.scratch);
+        CHECK(wa == wb && memcmp(out_a, out_b, wa) == 0);
+    }
+
+    /* Reservoir invariants with intensity automatic and forced
+     * on the adversarial alternation, as in the earlier
+     * suites. */
+    {
+        uint32_t modes[2] = { RIN_MEDIA_AAC_INTENSITY_AUTO,
+                              RIN_MEDIA_AAC_INTENSITY_FORCE };
+        int m;
+        for (m = 0; m < 2; ++m) {
+            TestEncoder te;
+            int16_t silence[2048];
+            int16_t noise[2048];
+            uint8_t out[8192];
+            size_t w = 0u, cumulative = 0u;
+            int f;
+            memset(silence, 0, sizeof silence);
+            CHECK(test_encoder_init_full_i(&te, 48000u, 2u, 64000u,
+                                           0u,
+                                           RIN_MEDIA_AAC_TNS_AUTO,
+                                           RIN_MEDIA_AAC_MS_AUTO,
+                                           RIN_MEDIA_AAC_PNS_AUTO,
+                                           modes[m]) == 0);
+            for (f = 0; f < 100; ++f) {
+                if (f % 2 == 0) {
+                    CHECK(rin_media_aac_encode_frame(
+                              &te.enc, silence, out, sizeof out,
+                              &w) == 0);
+                } else {
+                    fill_noise(noise, 2u, 0x12345678u + (uint32_t)f);
+                    CHECK(rin_media_aac_encode_frame(
+                              &te.enc, noise, out, sizeof out,
+                              &w) == 0);
+                }
+                CHECK(w * 8u <= 6144u * 2u + 7u);
+                cumulative += w * 8u;
+                CHECK(cumulative <= (size_t)(f + 1) * 2730u +
+                                    (6144u * 2u - 2730u) + 7u);
+            }
+            free(te.scratch);
+        }
+    }
+}
+
 /* ---- exact bit accounting (slice 17) ----
  *
  * The allocation refinement's running frame total must be
@@ -1038,16 +1310,30 @@ static void test_pns(void)
  * configuration (TNS/M/S/PNS off) where the drift was first
  * isolated. kind -1 is the slice-7 adversarial alternation
  * (silence / full-scale noise). */
+static void budget_run_i(uint32_t rate, uint32_t channels,
+                         uint32_t br, uint32_t wm, uint32_t tns,
+                         uint32_t ms, uint32_t pns, uint32_t inten,
+                         int kind, int frames);
+
 static void budget_run(uint32_t rate, uint32_t channels,
                        uint32_t br, uint32_t wm, uint32_t tns,
                        uint32_t ms, uint32_t pns, int kind,
                        int frames)
 {
+    budget_run_i(rate, channels, br, wm, tns, ms, pns,
+                 RIN_MEDIA_AAC_INTENSITY_AUTO, kind, frames);
+}
+
+static void budget_run_i(uint32_t rate, uint32_t channels,
+                         uint32_t br, uint32_t wm, uint32_t tns,
+                         uint32_t ms, uint32_t pns, uint32_t inten,
+                         int kind, int frames)
+{
     TestEncoder te;
     size_t avg, hard, rmax, reservoir = 0u, cumulative = 0u;
     int f;
-    CHECK(test_encoder_init_full(&te, rate, channels, br, wm,
-                                 tns, ms, pns) == 0);
+    CHECK(test_encoder_init_full_i(&te, rate, channels, br, wm,
+                                   tns, ms, pns, inten) == 0);
     avg = (size_t)br * channels * 1024u / rate;
     hard = 6144u * channels;
     if (avg > hard) avg = hard;
@@ -1160,6 +1446,40 @@ static void test_bit_exactness(void)
             budget_run(48000u, 2u, rates_b[b],
                        RIN_MEDIA_AAC_WINDOW_AUTO, adv_combos[a][0],
                        adv_combos[a][1], adv_combos[a][2], -1, 100);
+
+    /* Intensity-engaging signals (slice 20): the exact
+     * accounting must hold when the is chain is live, in
+     * automatic and in forced mode -- the position chain is
+     * part of the same shared chain accounting as the regular
+     * and noise chains, and these runs replay it end to end. */
+    {
+        static const int kinds_i[] = { 12, 13, 14, 15 };
+        static const uint32_t rates_i[] = { 32000u, 64000u };
+        static const uint32_t imodes[] = {
+            RIN_MEDIA_AAC_INTENSITY_AUTO,
+            RIN_MEDIA_AAC_INTENSITY_FORCE
+        };
+        size_t ia, ib, ic;
+        for (ia = 0u; ia < sizeof kinds_i / sizeof kinds_i[0]; ++ia)
+            for (ib = 0u; ib < sizeof rates_i / sizeof rates_i[0];
+                 ++ib)
+                for (ic = 0u; ic < 2u; ++ic)
+                    budget_run_i(48000u, 2u, rates_i[ib],
+                                 RIN_MEDIA_AAC_WINDOW_AUTO,
+                                 RIN_MEDIA_AAC_TNS_AUTO,
+                                 RIN_MEDIA_AAC_MS_AUTO,
+                                 RIN_MEDIA_AAC_PNS_AUTO, imodes[ic],
+                                 kinds_i[ia], 24);
+        /* Forced-short windows carry the is chain per group. */
+        for (ia = 0u; ia < sizeof kinds_i / sizeof kinds_i[0]; ++ia)
+            budget_run_i(48000u, 2u, 32000u,
+                         RIN_MEDIA_AAC_WINDOW_FORCE_SHORT,
+                         RIN_MEDIA_AAC_TNS_AUTO,
+                         RIN_MEDIA_AAC_MS_AUTO,
+                         RIN_MEDIA_AAC_PNS_AUTO,
+                         RIN_MEDIA_AAC_INTENSITY_FORCE,
+                         kinds_i[ia], 16);
+    }
 }
 
 int main(int argc, char** argv)
@@ -1332,6 +1652,10 @@ int main(int argc, char** argv)
             { "fullscale",     5, 48000u, 2u, 128000u, 16 },
             { "lowlevel",      6, 48000u, 2u, 128000u, 16 },
             { "mono44",        1, 44100u, 1u, 128000u, 16 },
+            { "is_bursts",    12, 48000u, 2u, 32000u,  16 },
+            { "is_sweep",     13, 48000u, 2u, 32000u,  16 },
+            { "is_music",     14, 48000u, 2u, 32000u,  16 },
+            { "is_antiphase", 15, 48000u, 2u, 32000u,  16 },
         };
         size_t s;
         for (s = 0u; s < sizeof signals / sizeof signals[0]; ++s) {
@@ -1405,6 +1729,7 @@ int main(int argc, char** argv)
     test_tns();
     test_ms();
     test_pns();
+    test_intensity();
     test_bit_exactness();
 
     printf("test_aac_encode: checks=%d failures=%d\n", checks, failures);

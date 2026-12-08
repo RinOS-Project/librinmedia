@@ -119,6 +119,8 @@ int rin_media_aac_encode_config_valid(
         return 0;
     if (config->pns_mode > RIN_MEDIA_AAC_PNS_FORCE)
         return 0;
+    if (config->intensity_mode > RIN_MEDIA_AAC_INTENSITY_FORCE)
+        return 0;
     return 1;
 }
 
@@ -199,6 +201,7 @@ int rin_media_aac_encode_init(
     encoder->tns_mode = config->tns_mode;
     encoder->ms_mode = config->ms_mode;
     encoder->pns_mode = config->pns_mode;
+    encoder->intensity_mode = config->intensity_mode;
     encoder->scratch = scratch;
     encoder->scratch_bytes = scratch_bytes;
     encoder->cos_table = (double*)(scratch + cos_off);
@@ -500,6 +503,18 @@ typedef struct AacChannelPlan {
  * with pseudo-random values normalised so the band's total
  * energy is 2^(nrg/2) in the decoder's spectral domain. */
 #define AAC_NOISE_HCB 13
+/* Intensity stereo codebooks: a band of the right channel coded
+ * with one of these carries no spectral data; the decoder
+ * rebuilds the band from the left channel's dequantised spectrum
+ * scaled by 2^(-pos/4), where pos is the value this channel's
+ * scalefactor chain carries for the band (the is chain, anchored
+ * at 0 -- see sf_chain_bits). INTENSITY_HCB (14) negates the
+ * partner spectrum (out of phase); INTENSITY_HCB2 (15) keeps
+ * its sign. The convention is the decoder's own
+ * (rinmedia_aac_decode.c, dequant_channel), which was pinned
+ * against the reference decoder in slice 12. */
+#define AAC_INTENSITY_HCB 14
+#define AAC_INTENSITY_HCB2 15
 /* Sentinel for "band is coded spectrally" in a PNS plan. The
  * legal noise values span [-100, 155], so -1000 cannot occur. */
 #define AAC_PNS_NONE (-1000)
@@ -553,6 +568,40 @@ typedef struct AacPnsPlan {
     int snrg[AAC_NUM_GROUPS][16];
 } AacPnsPlan;
 
+/* Per-frame intensity stereo decision for a channel pair (the
+ * plan is a property of the pair, not of one channel): for each
+ * band the right channel may transmit an intensity position
+ * instead of its spectrum. pos[b] (long) / spos[g][b] (short)
+ * is the position the right channel's is chain carries; inv
+ * selects INTENSITY_HCB (out of phase) over INTENSITY_HCB2.
+ * Only bands with used / sused set are intensity bands. */
+typedef struct AacIntensityPlan {
+    int any;
+    int32_t pos[64];
+    uint8_t used[64];
+    uint8_t inv[64];
+    int32_t spos[AAC_NUM_GROUPS][16];
+    uint8_t sused[AAC_NUM_GROUPS][16];
+    uint8_t sinv[AAC_NUM_GROUPS][16];
+} AacIntensityPlan;
+
+/* Intensity eligibility floor: a band's lower edge must sit at
+ * or above this frequency. Below it the ear localises by phase
+ * and waveform, which intensity discards; above it localisation
+ * is level-driven, which is exactly what the position carries.
+ * 6 kHz sits in the range real encoders use for the tool and,
+ * at the harness rates, keeps the decision clear of the bands
+ * that carry the stereo image's tonal content. */
+#define AAC_INTENSITY_MIN_FREQ 6000.0
+/* Automatic-mode shape gate: the normalised correlation
+ * between the two channels' band spectra must reach this
+ * magnitude. The intensity residual after the best scalar fit
+ * is E_R * (1 - rho^2), so 0.75 bounds the shape error at 44%
+ * of the right band's energy before quantisation is priced in;
+ * the decoded-error comparison of the finished frame (see
+ * run_intensity_stage) is the final arbiter. */
+#define AAC_INTENSITY_MIN_CORR 0.75
+
 /* Per-channel flatness eligibility, computed from the raw
  * (pre-TNS) spectra: flat[b] / sflat[g][b] mark the bands that
  * pass the flatness, width and peak floors. Used by the TNS
@@ -566,11 +615,13 @@ typedef struct AacPnsElig {
 /* Scalefactor chains: the global gain and the bit count of the
  * scalefactor data, shared verbatim by the analysis accounting
  * and the writer so the two can never drift apart. A frame's
- * bands carry two independent differential chains: regular
- * scalefactors (anchored at the global gain) and, once PNS
- * exists, noise values (anchored at global gain - 90, the first
- * one sent as a 9-bit preamble, later ones Huffman-coded like
- * regular differences). The global gain is the first spectral
+ * bands carry three independent differential chains: regular
+ * scalefactors (anchored at the global gain), noise values once
+ * PNS exists (anchored at global gain - 90, the first one sent
+ * as a 9-bit preamble, later ones Huffman-coded like regular
+ * differences), and intensity positions once intensity stereo
+ * exists (anchored at 0, Huffman-coded like regular
+ * differences; only the right channel of a pair carries them). The global gain is the first spectral
  * band's scalefactor, shifted the minimum amount needed when
  * the first noise value could not otherwise be reached: the
  * first scalefactor difference must stay within the code's
@@ -588,6 +639,12 @@ static int plan_global_gain(const int32_t* sf, const int* cb, int n)
     for (i = 0; i < n; ++i) {
         if (cb[i] == 0) continue;
         if (cb[i] == AAC_NOISE_HCB) { if (fn < 0) fn = i; }
+        else if (cb[i] == AAC_INTENSITY_HCB ||
+                 cb[i] == AAC_INTENSITY_HCB2) {
+            /* Intensity positions ride their own chain (anchored
+             * at 0), never the global gain. */
+            continue;
+        }
         else if (fs < 0) fs = i;
     }
     if (fs < 0 && fn < 0) return 0;
@@ -617,7 +674,7 @@ static size_t sf_chain_bits(const int32_t* sf, const int* cb, int n,
                             int gg)
 {
     size_t bits = 0u;
-    int prev_sf = gg, prev_nrg = 0, noise_started = 0, i;
+    int prev_sf = gg, prev_nrg = 0, noise_started = 0, prev_is = 0, i;
     for (i = 0; i < n; ++i) {
         if (cb[i] == 0) continue;
         if (cb[i] == AAC_NOISE_HCB) {
@@ -628,6 +685,10 @@ static size_t sf_chain_bits(const int32_t* sf, const int* cb, int n,
                 bits += rin_aac_sf_bits[sf[i] - prev_nrg + 60];
             }
             prev_nrg = (int)sf[i];
+        } else if (cb[i] == AAC_INTENSITY_HCB ||
+                   cb[i] == AAC_INTENSITY_HCB2) {
+            bits += rin_aac_sf_bits[sf[i] - prev_is + 60];
+            prev_is = (int)sf[i];
         } else {
             bits += rin_aac_sf_bits[sf[i] - prev_sf + 60];
             prev_sf = (int)sf[i];
@@ -827,6 +888,7 @@ static int quantize_value(double x, double scale)
 static void analyse_channel(const RinMediaAacEncoderV1* enc,
                             uint32_t ch, int delta, double gate_abs,
                             const AacPnsPlan* pns,
+                            const AacIntensityPlan* inten,
                             AacChannelPlan* plan)
 {
     const uint16_t* swb =
@@ -839,6 +901,7 @@ static void analyse_channel(const RinMediaAacEncoderV1* enc,
     int32_t raw_sf[64];
     int nonzero[64];
     int pnsflag[64];
+    int intflag[64];
     int b, k, i;
 
     plan->is_short = 0;
@@ -889,12 +952,24 @@ static void analyse_channel(const RinMediaAacEncoderV1* enc,
             int32_t s;
             pnsflag[b] = (pns != NULL &&
                           pns->nrg[b] != AAC_PNS_NONE);
+            intflag[b] = (inten != NULL && inten->used[b]);
             if (pnsflag[b]) {
                 /* Substituted band: no spectral scalefactor is
                  * derived; the noise value replaces it below and
                  * the band stays out of the regular chain's
                  * pre-limiting passes, exactly as the decoder's
                  * independent noise chain treats it. */
+                nonzero[b] = 0;
+                raw_sf[b] = -1;
+                continue;
+            }
+            if (intflag[b]) {
+                /* Intensity band: this channel transmits no
+                 * spectrum here; the position replaces the
+                 * scalefactor below and the band stays out of
+                 * the regular chain's pre-limiting passes,
+                 * exactly as the decoder's independent is chain
+                 * treats it. */
                 nonzero[b] = 0;
                 raw_sf[b] = -1;
                 continue;
@@ -973,6 +1048,12 @@ static void analyse_channel(const RinMediaAacEncoderV1* enc,
             plan->cb[b] = AAC_NOISE_HCB;
             continue;
         }
+        if (intflag[b]) {
+            plan->sf[b] = inten->pos[b];
+            plan->cb[b] = inten->inv[b] ? AAC_INTENSITY_HCB
+                                        : AAC_INTENSITY_HCB2;
+            continue;
+        }
         if (!nonzero[b]) { plan->sf[b] = -1; plan->cb[b] = 0; continue; }
         plan->sf[b] = raw_sf[b] + delta;
         if (plan->sf[b] < 0) plan->sf[b] = 0;
@@ -989,6 +1070,15 @@ static void analyse_channel(const RinMediaAacEncoderV1* enc,
                  * band from the noise value alone. The band
                  * counts as transmitted (it bounds max_sfb) but
                  * never touches the regular scalefactor chain. */
+                for (k = start; k < end; ++k) quant[k] = 0;
+                plan->last_nonzero = b;
+                continue;
+            }
+            if (intflag[b]) {
+                /* No spectral data: the decoder rebuilds the
+                 * band from the partner channel. The band counts
+                 * as transmitted (it bounds max_sfb) but never
+                 * touches the regular scalefactor chain. */
                 for (k = start; k < end; ++k) quant[k] = 0;
                 plan->last_nonzero = b;
                 continue;
@@ -1044,6 +1134,7 @@ static void analyse_channel(const RinMediaAacEncoderV1* enc,
 static void analyse_short(const RinMediaAacEncoderV1* enc, uint32_t ch,
                           int delta, double gate_abs,
                           const AacPnsPlan* pns,
+                          const AacIntensityPlan* inten,
                           AacChannelPlan* plan)
 {
     const uint32_t idx = enc->sampling_index;
@@ -1057,6 +1148,7 @@ static void analyse_short(const RinMediaAacEncoderV1* enc, uint32_t ch,
     int32_t raw_sf[AAC_NUM_GROUPS * 16];
     int nonzero[AAC_NUM_GROUPS * 16];
     int pnsflag[AAC_NUM_GROUPS * 16];
+    int intflag[AAC_NUM_GROUPS * 16];
     int g, b, k, t;
 
     plan->is_short = 1;
@@ -1107,7 +1199,13 @@ static void analyse_short(const RinMediaAacEncoderV1* enc, uint32_t ch,
                 int32_t s;
                 pnsflag[t] = (pns != NULL &&
                               pns->snrg[g][b] != AAC_PNS_NONE);
+                intflag[t] = (inten != NULL && inten->sused[g][b]);
                 if (pnsflag[t]) {
+                    nonzero[t] = 0;
+                    raw_sf[t] = -1;
+                    continue;
+                }
+                if (intflag[t]) {
                     nonzero[t] = 0;
                     raw_sf[t] = -1;
                     continue;
@@ -1188,6 +1286,20 @@ static void analyse_short(const RinMediaAacEncoderV1* enc, uint32_t ch,
                         quant[k] = 0;
                 plan->ssf[gg][bb] = pns->snrg[gg][bb];
                 plan->scb[gg][bb] = AAC_NOISE_HCB;
+                plan->slast[gg] = bb;
+                continue;
+            }
+            if (intflag[t]) {
+                /* Intensity pair: no spectral data in either
+                 * window; the position stands in the plan and
+                 * the regular chain is untouched. */
+                for (w = 0; w < AAC_GROUP_LEN; ++w)
+                    for (k = ranges[w][0]; k < ranges[w][1]; ++k)
+                        quant[k] = 0;
+                plan->ssf[gg][bb] = inten->spos[gg][bb];
+                plan->scb[gg][bb] = inten->sinv[gg][bb]
+                                        ? AAC_INTENSITY_HCB
+                                        : AAC_INTENSITY_HCB2;
                 plan->slast[gg] = bb;
                 continue;
             }
@@ -2270,7 +2382,7 @@ static void write_channel(const RinMediaAacEncoderV1* enc, uint32_t ch,
 {
     const int16_t* quant = enc->quant[ch];
     int global_gain;
-    int prev_sf, prev_nrg = 0, noise_started = 0;
+    int prev_sf, prev_nrg = 0, noise_started = 0, prev_is = 0;
     int b;
 
     /* The global gain comes from the shared chain accounting:
@@ -2284,15 +2396,17 @@ static void write_channel(const RinMediaAacEncoderV1* enc, uint32_t ch,
     bw_put(bw, (uint32_t)global_gain, 8u);
     if (ics_after_gain) write_ics_info(seq, max_sfb, bw);
     write_section(bw, plan, max_sfb);
-    /* Scalefactor data: two independent differential chains in
-     * transmission order. Regular bands difference against the
-     * previous regular band (the chain starts at the global
+    /* Scalefactor data: three independent differential chains
+     * in transmission order. Regular bands difference against
+     * the previous regular band (the chain starts at the global
      * gain); noise bands difference against the previous noise
      * value, and the first noise band of the frame instead
      * sends its 9-bit preamble (value - global gain + 346,
      * which plan_global_gain keeps inside [0, 511]; the clamp
-     * below is a last-resort guard, never expected to engage).
-     * This walk is exactly what sf_chain_bits accounts. */
+     * below is a last-resort guard, never expected to engage);
+     * intensity bands difference against the previous intensity
+     * position (the is chain starts at 0). This walk is exactly
+     * what sf_chain_bits accounts. */
     prev_sf = global_gain;
     if (!plan->is_short) {
         for (b = 0; b < (int)enc->num_swb; ++b) {
@@ -2310,6 +2424,12 @@ static void write_channel(const RinMediaAacEncoderV1* enc, uint32_t ch,
                            rin_aac_sf_bits[diff + 60]);
                 }
                 prev_nrg = plan->sf[b];
+            } else if (plan->cb[b] == AAC_INTENSITY_HCB ||
+                       plan->cb[b] == AAC_INTENSITY_HCB2) {
+                int diff = plan->sf[b] - prev_is;
+                bw_put(bw, rin_aac_sf_code[diff + 60],
+                       rin_aac_sf_bits[diff + 60]);
+                prev_is = plan->sf[b];
             } else {
                 int diff = plan->sf[b] - prev_sf;
                 bw_put(bw, rin_aac_sf_code[diff + 60],
@@ -2336,6 +2456,12 @@ static void write_channel(const RinMediaAacEncoderV1* enc, uint32_t ch,
                                rin_aac_sf_bits[diff + 60]);
                     }
                     prev_nrg = plan->ssf[g][b];
+                } else if (plan->scb[g][b] == AAC_INTENSITY_HCB ||
+                           plan->scb[g][b] == AAC_INTENSITY_HCB2) {
+                    int diff = plan->ssf[g][b] - prev_is;
+                    bw_put(bw, rin_aac_sf_code[diff + 60],
+                           rin_aac_sf_bits[diff + 60]);
+                    prev_is = plan->ssf[g][b];
                 } else {
                     int diff = plan->ssf[g][b] - prev_sf;
                     bw_put(bw, rin_aac_sf_code[diff + 60],
@@ -2348,13 +2474,16 @@ static void write_channel(const RinMediaAacEncoderV1* enc, uint32_t ch,
     write_tns(bw, tns, plan->is_short);
     bw_put(bw, 0u, 1u); /* gain_control_data_present */
     /* Spectral data: spectral bands only -- a NOISE band's
-     * coefficients are synthesised by the decoder. */
+     * coefficients are synthesised by the decoder and an
+     * INTENSITY band's are rebuilt from the partner channel. */
     if (!plan->is_short) {
         const uint16_t* swb =
             rin_aac_swb_offset_1024[rin_aac_swb_table_for_index[
                 enc->sampling_index]];
         for (b = 0; b < (int)enc->num_swb; ++b) {
-            if (plan->cb[b] == 0 || plan->cb[b] == AAC_NOISE_HCB)
+            if (plan->cb[b] == 0 || plan->cb[b] == AAC_NOISE_HCB ||
+                plan->cb[b] == AAC_INTENSITY_HCB ||
+                plan->cb[b] == AAC_INTENSITY_HCB2)
                 continue;
             write_spectral_range(bw, plan->cb[b], quant, swb[b],
                                  swb[b + 1]);
@@ -2367,7 +2496,9 @@ static void write_channel(const RinMediaAacEncoderV1* enc, uint32_t ch,
         for (g = 0; g < AAC_NUM_GROUPS; ++g)
             for (b = 0; b < 16; ++b) {
                 if (plan->scb[g][b] == 0 ||
-                    plan->scb[g][b] == AAC_NOISE_HCB)
+                    plan->scb[g][b] == AAC_NOISE_HCB ||
+                    plan->scb[g][b] == AAC_INTENSITY_HCB ||
+                    plan->scb[g][b] == AAC_INTENSITY_HCB2)
                     continue;
                 for (w = 0; w < AAC_GROUP_LEN; ++w) {
                     int base = (g * AAC_GROUP_LEN + w) * 128;
@@ -2387,7 +2518,9 @@ static void write_channel(const RinMediaAacEncoderV1* enc, uint32_t ch,
 static int bisect_frame(RinMediaAacEncoderV1* enc,
                         int is_short, const AacTnsPlan tns[2],
                         const AacMsPlan* ms,
-                        const AacPnsPlan pns[2], size_t budget_bits,
+                        const AacPnsPlan pns[2],
+                        const AacIntensityPlan* inten,
+                        size_t budget_bits,
                         double gate_abs, AacChannelPlan plans[2],
                         int* max_sfb_out)
 {
@@ -2402,10 +2535,12 @@ static int bisect_frame(RinMediaAacEncoderV1* enc,
         for (ch = 0u; ch < enc->channels; ++ch) {
             if (is_short)
                 analyse_short(enc, ch, mid, gate_abs,
-                              pns ? &pns[ch] : NULL, &plans[ch]);
+                              pns ? &pns[ch] : NULL,
+                              ch == 1u ? inten : NULL, &plans[ch]);
             else
                 analyse_channel(enc, ch, mid, gate_abs,
-                                pns ? &pns[ch] : NULL, &plans[ch]);
+                                pns ? &pns[ch] : NULL,
+                              ch == 1u ? inten : NULL, &plans[ch]);
             plans[ch].tns_bits = tns[ch].bits;
             if (plan_max_sfb(&plans[ch]) > msf)
                 msf = plan_max_sfb(&plans[ch]);
@@ -2419,10 +2554,12 @@ static int bisect_frame(RinMediaAacEncoderV1* enc,
     for (ch = 0u; ch < enc->channels; ++ch) {
         if (is_short)
             analyse_short(enc, ch, lo, gate_abs,
-                              pns ? &pns[ch] : NULL, &plans[ch]);
+                              pns ? &pns[ch] : NULL,
+                              ch == 1u ? inten : NULL, &plans[ch]);
         else
             analyse_channel(enc, ch, lo, gate_abs,
-                                pns ? &pns[ch] : NULL, &plans[ch]);
+                                pns ? &pns[ch] : NULL,
+                              ch == 1u ? inten : NULL, &plans[ch]);
         plans[ch].tns_bits = tns[ch].bits;
         if (plan_max_sfb(&plans[ch]) > max_sfb)
             max_sfb = plan_max_sfb(&plans[ch]);
@@ -2450,10 +2587,12 @@ static int bisect_frame(RinMediaAacEncoderV1* enc,
         for (ch = 0u; ch < enc->channels; ++ch) {
             if (is_short)
                 analyse_short(enc, ch, lo, gate_abs,
-                              pns ? &pns[ch] : NULL, &plans[ch]);
+                              pns ? &pns[ch] : NULL,
+                              ch == 1u ? inten : NULL, &plans[ch]);
             else
                 analyse_channel(enc, ch, lo, gate_abs,
-                                pns ? &pns[ch] : NULL, &plans[ch]);
+                                pns ? &pns[ch] : NULL,
+                              ch == 1u ? inten : NULL, &plans[ch]);
             plans[ch].tns_bits = tns[ch].bits;
             if (plan_max_sfb(&plans[ch]) > max_sfb)
                 max_sfb = plan_max_sfb(&plans[ch]);
@@ -2563,11 +2702,11 @@ static void decide_ms(RinMediaAacEncoderV1* enc,
     enc->spectrum[0] = view_m;
     enc->spectrum[1] = view_s;
     if (is_short) {
-        analyse_short(enc, 0u, delta, 0.0, NULL, &vplan[0]);
-        analyse_short(enc, 1u, delta, 0.0, NULL, &vplan[1]);
+        analyse_short(enc, 0u, delta, 0.0, NULL, NULL, &vplan[0]);
+        analyse_short(enc, 1u, delta, 0.0, NULL, NULL, &vplan[1]);
     } else {
-        analyse_channel(enc, 0u, delta, 0.0, NULL, &vplan[0]);
-        analyse_channel(enc, 1u, delta, 0.0, NULL, &vplan[1]);
+        analyse_channel(enc, 0u, delta, 0.0, NULL, NULL, &vplan[0]);
+        analyse_channel(enc, 1u, delta, 0.0, NULL, NULL, &vplan[1]);
     }
     if (!is_short) {
         for (b = 0; b < nswb; ++b) {
@@ -2757,7 +2896,31 @@ static double frame_error(const RinMediaAacEncoderV1* enc,
                 double e = 0.0;
                 for (k = swb[b]; k < swb[b + 1]; ++k)
                     e += spec[k] * spec[k];
-                if (plan->cb[b] == AAC_NOISE_HCB) {
+                if (ch == 1u &&
+                    (plan->cb[b] == AAC_INTENSITY_HCB ||
+                     plan->cb[b] == AAC_INTENSITY_HCB2)) {
+                    /* Intensity band: the decoder rebuilds this
+                     * channel from channel 0's dequantised
+                     * spectrum, scaled (and, for book 14,
+                     * negated) by the position. Price exactly
+                     * that reconstruction. */
+                    double gain = pow(2.0, -0.25 * (double)plan->sf[b]);
+                    double invl = 0.0;
+                    if (plan->cb[b] == AAC_INTENSITY_HCB) gain = -gain;
+                    if (plans[0].sf[b] >= 0 &&
+                        plans[0].cb[b] >= 1 &&
+                        plans[0].cb[b] <= 11)
+                        invl = pow(2.0, 0.25 * (double)plans[0].sf[b]) /
+                               AAC_QUANT_REF;
+                    for (k = swb[b]; k < swb[b + 1]; ++k) {
+                        double q = (double)enc->quant[0][k];
+                        double ld = invl == 0.0 || q == 0.0 ? 0.0 :
+                            (q > 0.0 ? 1.0 : -1.0) *
+                            pow(fabs(q), 4.0 / 3.0) * invl;
+                        double d = spec[k] - gain * ld;
+                        err += d * d;
+                    }
+                } else if (plan->cb[b] == AAC_NOISE_HCB) {
                     err += 2.0 * e;
                 } else if (plan->sf[b] < 0) {
                     err += e;
@@ -2789,7 +2952,37 @@ static double frame_error(const RinMediaAacEncoderV1* enc,
                              ++k)
                             e += spec[k] * spec[k];
                     }
-                    if (plan->scb[g][b] == AAC_NOISE_HCB) {
+                    if (ch == 1u &&
+                        (plan->scb[g][b] == AAC_INTENSITY_HCB ||
+                         plan->scb[g][b] == AAC_INTENSITY_HCB2)) {
+                        /* Intensity pair, as in the long branch:
+                         * rebuilt from channel 0's dequantised
+                         * spectra of the group's windows. */
+                        double gain =
+                            pow(2.0, -0.25 * (double)plan->ssf[g][b]);
+                        double invl = 0.0;
+                        if (plan->scb[g][b] == AAC_INTENSITY_HCB)
+                            gain = -gain;
+                        if (plans[0].ssf[g][b] >= 0 &&
+                            plans[0].scb[g][b] >= 1 &&
+                            plans[0].scb[g][b] <= 11)
+                            invl = pow(2.0, 0.25 *
+                                       (double)plans[0].ssf[g][b]) /
+                                   AAC_QUANT_REF;
+                        for (w = 0; w < AAC_GROUP_LEN; ++w) {
+                            int base = (g * AAC_GROUP_LEN + w) * 128;
+                            for (k = base + swb[b];
+                                 k < base + swb[b + 1]; ++k) {
+                                double q = (double)enc->quant[0][k];
+                                double ld = invl == 0.0 || q == 0.0
+                                    ? 0.0 :
+                                    (q > 0.0 ? 1.0 : -1.0) *
+                                    pow(fabs(q), 4.0 / 3.0) * invl;
+                                double d = spec[k] - gain * ld;
+                                err += d * d;
+                            }
+                        }
+                    } else if (plan->scb[g][b] == AAC_NOISE_HCB) {
                         err += 2.0 * e;
                     } else if (plan->ssf[g][b] < 0) {
                         err += e;
@@ -2865,6 +3058,24 @@ static double decoded_error_long(const RinMediaAacEncoderV1* enc,
                               pow(2.0, 0.25 * (double)plan->sf[b]) /
                               AAC_QUANT_REF;
             }
+    }
+    if (enc->channels == 2u) {
+        /* Intensity reconstruction precedes the M/S un-rotation,
+         * exactly as in the decoder: channel 1's intensity bands
+         * are rebuilt from channel 0's dequantised spectrum
+         * (which, on those bands, is the left spectrum itself --
+         * intensity and M/S never share a band). */
+        const AacChannelPlan* p1 = &plans[1];
+        for (b = 0; b < (int)enc->num_swb; ++b) {
+            double gain;
+            if (p1->cb[b] != AAC_INTENSITY_HCB &&
+                p1->cb[b] != AAC_INTENSITY_HCB2)
+                continue;
+            gain = pow(2.0, -0.25 * (double)p1->sf[b]);
+            if (p1->cb[b] == AAC_INTENSITY_HCB) gain = -gain;
+            for (k = swb[b]; k < swb[b + 1]; ++k)
+                recon[1][k] = recon[0][k] * gain;
+        }
     }
     if (enc->channels == 2u && ms->any) {
         for (b = 0; b < (int)enc->num_swb; ++b) {
@@ -2977,7 +3188,7 @@ static double decoded_error_long(const RinMediaAacEncoderV1* enc,
 static int sf_chain_valid(const int32_t* sf, const int* cb, int n)
 {
     int gg = plan_global_gain(sf, cb, n);
-    int prev_sf = gg, prev_nrg = 0, noise_started = 0, i;
+    int prev_sf = gg, prev_nrg = 0, noise_started = 0, prev_is = 0, i;
     for (i = 0; i < n; ++i) {
         if (cb[i] == 0) continue;
         if (cb[i] == AAC_NOISE_HCB) {
@@ -2990,6 +3201,11 @@ static int sf_chain_valid(const int32_t* sf, const int* cb, int n)
                 if (d < -60 || d > 60) return 0;
             }
             prev_nrg = (int)sf[i];
+        } else if (cb[i] == AAC_INTENSITY_HCB ||
+                   cb[i] == AAC_INTENSITY_HCB2) {
+            int d = (int)sf[i] - prev_is;
+            if (d < -60 || d > 60) return 0;
+            prev_is = (int)sf[i];
         } else {
             int d = (int)sf[i] - prev_sf;
             if (d < -60 || d > 60) return 0;
@@ -3496,7 +3712,7 @@ static void run_ms_stage(RinMediaAacEncoderV1* enc,
     decide_ms(enc, plans, is_short, *delta_io, pns_arg, ms);
     if (ms->any) {
         *delta_io = bisect_frame(enc, is_short, tns, ms, pns_arg,
-                                 budget_bits, pair_gate, plans,
+                                 NULL, budget_bits, pair_gate, plans,
                                  max_sfb_io);
         if (pns_arg != NULL &&
             ((frame_bits(enc, plans, *max_sfb_io, ms) + 7u) &
@@ -3509,10 +3725,395 @@ static void run_ms_stage(RinMediaAacEncoderV1* enc,
              * case; this branch only keeps the frame legal if
              * the fallback does not trigger.) */
             *delta_io = bisect_frame(enc, is_short, tns, ms, NULL,
-                                     budget_bits, pair_gate, plans,
-                                     max_sfb_io);
+                                     NULL, budget_bits, pair_gate,
+                                     plans, max_sfb_io);
         }
     }
+}
+
+/* ---- intensity stereo ---- */
+
+/* Dequantise one coefficient exactly as the decoder does (and
+ * as coded_band_stats does): sign * |q|^(4/3) * 2^(sf/4) / REF,
+ * with inv precomputed as 2^(sf/4) / REF. */
+static double is_dequant(int16_t qv, double inv)
+{
+    double q = (double)qv;
+    if (q == 0.0) return 0.0;
+    return (q > 0.0 ? 1.0 : -1.0) * pow(fabs(q), 4.0 / 3.0) * inv;
+}
+
+/* Fit one intensity band: given the two channels' true spectra
+ * (el / er / c their energies and cross-correlation), the left
+ * channel's dequantised spectrum at the working allocation
+ * (summarised by eld = sum of squares and cd = its correlation
+ * with the right spectrum), and the previous intensity position
+ * (the is chain's running value), choose the position and phase
+ * minimising the decoded-domain reconstruction error
+ * sum (R - g * Ldec)^2 = er - 2 g cd + g^2 eld over the
+ * quantised gains g = +/-2^(-pos/4). The position is clamped
+ * to +-60 and to +-60 steps of the previous position, the
+ * chain code's reach. Returns 1 and fills *pos_out / *inv_out /
+ * *err_out (the minimised error) on success, 0 when no scalar
+ * fit exists (no dequantised left energy, or zero correlation
+ * to fit). In force mode the fit falls back to the true
+ * spectra's energy ratio when the dequantised fit degenerates. */
+static int is_fit_band(double el, double er, double c,
+                       double eld, double cd, int prev_is,
+                       int force, int32_t* pos_out, uint8_t* inv_out,
+                       double* err_out)
+{
+    double g, posr;
+    int inv, p0, dp, best_pos = 0;
+    double best_err = -1.0;
+    if (eld > 0.0 && cd != 0.0) {
+        g = cd / eld;
+        inv = g < 0.0;
+        posr = -4.0 * log2(fabs(g));
+    } else if (force && el > 0.0 && er > 0.0) {
+        inv = c < 0.0;
+        posr = 2.0 * log2(el / er);
+    } else {
+        return 0;
+    }
+    p0 = (int)lrint(posr);
+    for (dp = -1; dp <= 1; ++dp) {
+        int p = p0 + dp;
+        double gh, ei;
+        if (p < -60) p = -60;
+        if (p > 60) p = 60;
+        if (p < prev_is - 60) p = prev_is - 60;
+        if (p > prev_is + 60) p = prev_is + 60;
+        gh = (inv ? -1.0 : 1.0) * pow(2.0, -0.25 * (double)p);
+        ei = er - 2.0 * gh * cd + gh * gh * eld;
+        if (eld <= 0.0) {
+            /* Force fallback: price against the true spectra. */
+            double gt = (inv ? -1.0 : 1.0) *
+                        pow(2.0, -0.25 * (double)p);
+            ei = er - 2.0 * gt * c + gt * gt * el;
+        }
+        if (best_err < 0.0 || ei < best_err) {
+            best_err = ei;
+            best_pos = p;
+        }
+    }
+    *pos_out = best_pos;
+    *inv_out = (uint8_t)inv;
+    *err_out = best_err;
+    return 1;
+}
+
+/* Decide this frame's intensity bands from the working
+ * allocation (plans + quantizers describe the coded form the
+ * decision is measured against; the spectra are the current
+ * ones, in which non-M/S bands still hold the channels' own
+ * spectra). Eligibility and the automatic decision are as
+ * documented in the header: high bands only, never on an M/S
+ * or PNS band, the left band coded spectrally, a shape
+ * correlation gate, and the reconstruction error of the fitted
+ * position no worse than the right band's own coded error at
+ * the working allocation while the substitution frees bits
+ * (the right band's spectral and scalefactor-chain cost
+ * against the position's chain cost; section-run and
+ * next-band chain effects are second-order and, following the
+ * M/S decision's precedent, not priced here -- the finished
+ * frame's exact comparison in run_intensity_stage is the
+ * arbiter). Force mode engages every structurally eligible
+ * band. */
+static void decide_intensity(const RinMediaAacEncoderV1* enc,
+                             const AacChannelPlan plans[2],
+                             int is_short, const AacMsPlan* ms,
+                             AacIntensityPlan* ip)
+{
+    const int force =
+        enc->intensity_mode == RIN_MEDIA_AAC_INTENSITY_FORCE;
+    const double* spec0 = enc->spectrum[0];
+    const double* spec1 = enc->spectrum[1];
+    memset(ip, 0, sizeof *ip);
+    if (!is_short) {
+        const uint16_t* swb =
+            rin_aac_swb_offset_1024[rin_aac_swb_table_for_index[
+                enc->sampling_index]];
+        int prev_is = 0;
+        int prev_sf1 = plan_global_gain(plans[1].sf, plans[1].cb,
+                                        (int)enc->num_swb);
+        int b, k;
+        for (b = 0; b < (int)enc->num_swb; ++b) {
+            int cb0 = plans[0].cb[b], cb1 = plans[1].cb[b];
+            double lo_freq = (double)swb[b] *
+                             (double)enc->sample_rate / 2048.0;
+            int eligible = lo_freq >= AAC_INTENSITY_MIN_FREQ &&
+                           cb0 >= 1 && cb0 <= 11 &&
+                           cb1 != AAC_NOISE_HCB &&
+                           !(ms != NULL && ms->used[b]);
+            if (eligible) {
+                double el = 0.0, er = 0.0, c = 0.0;
+                double eld = 0.0, cd = 0.0, errl = 0.0, errr;
+                double invl = pow(2.0, 0.25 * (double)plans[0].sf[b]) /
+                              AAC_QUANT_REF;
+                int32_t pos = 0;
+                uint8_t inv = 0u;
+                double erri = 0.0;
+                for (k = swb[b]; k < swb[b + 1]; ++k) {
+                    double l = spec0[k], r = spec1[k];
+                    double ld = is_dequant(enc->quant[0][k], invl);
+                    double d = l - ld;
+                    el += l * l;
+                    er += r * r;
+                    c += l * r;
+                    eld += ld * ld;
+                    cd += r * ld;
+                    errl += d * d;
+                }
+                if (el <= 0.0 || er <= 0.0)
+                    eligible = 0;
+                if (eligible && !force &&
+                    fabs(c) < AAC_INTENSITY_MIN_CORR * sqrt(el * er))
+                    eligible = 0;
+                if (eligible &&
+                    !is_fit_band(el, er, c, eld, cd, prev_is, force,
+                                 &pos, &inv, &erri))
+                    eligible = 0;
+                if (eligible && !force) {
+                    size_t spec_r = 0u, is_cost;
+                    if (plans[1].sf[b] >= 0) {
+                        double invr =
+                            pow(2.0, 0.25 * (double)plans[1].sf[b]) /
+                            AAC_QUANT_REF;
+                        errr = 0.0;
+                        for (k = swb[b]; k < swb[b + 1]; ++k) {
+                            double rd = is_dequant(enc->quant[1][k],
+                                                   invr);
+                            double d = spec1[k] - rd;
+                            errr += d * d;
+                        }
+                        (void)aac_choose_book(enc->quant[1], swb[b],
+                                              swb[b + 1], &spec_r);
+                        spec_r += (size_t)rin_aac_sf_bits[
+                            plans[1].sf[b] - prev_sf1 + 60];
+                    } else {
+                        errr = er;
+                    }
+                    is_cost = (size_t)rin_aac_sf_bits[pos - prev_is +
+                                                      60];
+                    if (!(errl + erri <= errl + errr &&
+                          spec_r > is_cost))
+                        eligible = 0;
+                }
+                if (eligible) {
+                    ip->used[b] = 1u;
+                    ip->pos[b] = pos;
+                    ip->inv[b] = inv;
+                    ip->any = 1;
+                    prev_is = pos;
+                }
+            }
+            if (cb1 >= 1 && cb1 <= 11) prev_sf1 = plans[1].sf[b];
+        }
+    } else {
+        const uint16_t* swb =
+            rin_aac_swb_offset_128[rin_aac_swb_table128_for_index[
+                enc->sampling_index]];
+        int nswb = rin_aac_num_swb_128[enc->sampling_index];
+        int prev_is = 0;
+        int prev_sf1 = plan_global_gain_short(&plans[1]);
+        int g, b, w, k;
+        for (g = 0; g < AAC_NUM_GROUPS; ++g)
+            for (b = 0; b < nswb; ++b) {
+                int cb0 = plans[0].scb[g][b], cb1 = plans[1].scb[g][b];
+                double lo_freq = (double)swb[b] *
+                                 (double)enc->sample_rate / 256.0;
+                int eligible = lo_freq >= AAC_INTENSITY_MIN_FREQ &&
+                               cb0 >= 1 && cb0 <= 11 &&
+                               cb1 != AAC_NOISE_HCB &&
+                               !(ms != NULL && ms->sused[g][b]);
+                if (eligible) {
+                    double el = 0.0, er = 0.0, c = 0.0;
+                    double eld = 0.0, cd = 0.0, errl = 0.0, errr;
+                    double invl =
+                        pow(2.0, 0.25 * (double)plans[0].ssf[g][b]) /
+                        AAC_QUANT_REF;
+                    int32_t pos = 0;
+                    uint8_t inv = 0u;
+                    double erri = 0.0;
+                    for (w = 0; w < AAC_GROUP_LEN; ++w) {
+                        int base = (g * AAC_GROUP_LEN + w) * 128;
+                        for (k = base + swb[b]; k < base + swb[b + 1];
+                             ++k) {
+                            double l = spec0[k], r = spec1[k];
+                            double ld = is_dequant(enc->quant[0][k],
+                                                   invl);
+                            double d = l - ld;
+                            el += l * l;
+                            er += r * r;
+                            c += l * r;
+                            eld += ld * ld;
+                            cd += r * ld;
+                            errl += d * d;
+                        }
+                    }
+                    if (el <= 0.0 || er <= 0.0)
+                        eligible = 0;
+                    if (eligible && !force &&
+                        fabs(c) <
+                            AAC_INTENSITY_MIN_CORR * sqrt(el * er))
+                        eligible = 0;
+                    if (eligible &&
+                        !is_fit_band(el, er, c, eld, cd, prev_is,
+                                     force, &pos, &inv, &erri))
+                        eligible = 0;
+                    if (eligible && !force) {
+                        size_t spec_r = 0u, is_cost;
+                        if (plans[1].ssf[g][b] >= 0) {
+                            double invr = pow(
+                                2.0, 0.25 *
+                                (double)plans[1].ssf[g][b]) /
+                                AAC_QUANT_REF;
+                            int ranges[AAC_GROUP_LEN][2];
+                            errr = 0.0;
+                            for (w = 0; w < AAC_GROUP_LEN; ++w) {
+                                int base =
+                                    (g * AAC_GROUP_LEN + w) * 128;
+                                ranges[w][0] = base + swb[b];
+                                ranges[w][1] = base + swb[b + 1];
+                                for (k = ranges[w][0];
+                                     k < ranges[w][1]; ++k) {
+                                    double rd = is_dequant(
+                                        enc->quant[1][k], invr);
+                                    double d = spec1[k] - rd;
+                                    errr += d * d;
+                                }
+                            }
+                            (void)aac_choose_book_multi(
+                                enc->quant[1],
+                                (const int (*)[2])ranges,
+                                AAC_GROUP_LEN, &spec_r);
+                            spec_r += (size_t)rin_aac_sf_bits[
+                                plans[1].ssf[g][b] - prev_sf1 + 60];
+                        } else {
+                            errr = er;
+                        }
+                        is_cost = (size_t)rin_aac_sf_bits[pos -
+                                                          prev_is +
+                                                          60];
+                        if (!(errl + erri <= errl + errr &&
+                              spec_r > is_cost))
+                            eligible = 0;
+                    }
+                    if (eligible) {
+                        ip->sused[g][b] = 1u;
+                        ip->spos[g][b] = pos;
+                        ip->sinv[g][b] = inv;
+                        ip->any = 1;
+                        prev_is = pos;
+                    }
+                }
+                if (cb1 >= 1 && cb1 <= 11)
+                    prev_sf1 = plans[1].ssf[g][b];
+            }
+    }
+}
+
+/* Run the intensity stage on the frame's finished allocation:
+ * decide the candidate bands, re-run the offset search with
+ * the intensity plan (the freed right-channel bits are respent
+ * across the frame), and -- in automatic mode -- keep the
+ * result only when the finished frame's measured decoded error
+ * beats the same frame without intensity, restoring the
+ * pre-stage allocation exactly otherwise. Long frames are
+ * compared with decoded_error_long (the decoder's own
+ * reconstruction, intensity included, against the frame's true
+ * L/R spectra); short frames with frame_error, the measure the
+ * PNS fallback uses (its M/S-domain bias is common to both
+ * candidates of the same frame). Returns 1 when intensity is
+ * in effect on return. The stage never runs on a TNS-shaped
+ * frame: the decoder applies the right channel's TNS synthesis
+ * to the intensity-rebuilt spectrum, and the encoder's
+ * per-channel shaping model does not price that composition,
+ * so the tools are kept mutually exclusive per frame. */
+static int run_intensity_stage(RinMediaAacEncoderV1* enc,
+                               AacChannelPlan plans[2],
+                               const AacTnsPlan tns[2],
+                               int is_short, size_t budget_bits,
+                               const AacMsPlan* ms,
+                               const AacPnsPlan* pns_arg,
+                               int* delta_io, int* max_sfb_io,
+                               AacIntensityPlan* ip)
+{
+    AacChannelPlan saved_plans[2];
+    int16_t saved_quant[2][1024];
+    int saved_delta = *delta_io, saved_msfb = *max_sfb_io;
+    double orig[2][1024];
+    double err_before = 0.0;
+    uint32_t ch;
+    int k;
+
+    memset(ip, 0, sizeof *ip);
+    if (enc->channels != 2u ||
+        enc->intensity_mode == RIN_MEDIA_AAC_INTENSITY_OFF ||
+        tns[0].present || tns[1].present)
+        return 0;
+    decide_intensity(enc, plans, is_short, ms, ip);
+    if (!ip->any) return 0;
+
+    if (enc->intensity_mode != RIN_MEDIA_AAC_INTENSITY_FORCE) {
+        if (!is_short) {
+            /* True L/R spectra for the decoded-domain measure:
+             * the current spectra hold M/S views on M/S bands,
+             * which the measure's un-rotation expects to undo
+             * from the reconstruction side, so invert the views
+             * here (L = M + S, R = M - S on M/S bands). */
+            const uint16_t* swb =
+                rin_aac_swb_offset_1024[rin_aac_swb_table_for_index[
+                    enc->sampling_index]];
+            int b;
+            for (ch = 0u; ch < 2u; ++ch)
+                memcpy(orig[ch], enc->spectrum[ch],
+                       sizeof orig[ch]);
+            if (ms != NULL && ms->any)
+                for (b = 0; b < (int)enc->num_swb; ++b) {
+                    if (!ms->used[b]) continue;
+                    for (k = swb[b]; k < swb[b + 1]; ++k) {
+                        double m = orig[0][k], s = orig[1][k];
+                        orig[0][k] = m + s;
+                        orig[1][k] = m - s;
+                    }
+                }
+            err_before = decoded_error_long(
+                enc, plans, ms, tns, *max_sfb_io,
+                (const double (*)[1024])orig);
+        } else {
+            err_before = frame_error(enc, plans, is_short);
+        }
+        saved_plans[0] = plans[0];
+        saved_plans[1] = plans[1];
+        for (ch = 0u; ch < 2u; ++ch)
+            memcpy(saved_quant[ch], enc->quant[ch],
+                   sizeof saved_quant[ch]);
+    }
+    *delta_io = bisect_frame(enc, is_short, tns, ms,
+                             (const AacPnsPlan*)pns_arg, ip,
+                             budget_bits, 0.0, plans, max_sfb_io);
+    if (enc->intensity_mode == RIN_MEDIA_AAC_INTENSITY_FORCE)
+        return 1;
+    {
+        double err_after = !is_short
+            ? decoded_error_long(enc, plans, ms, tns, *max_sfb_io,
+                                 (const double (*)[1024])orig)
+            : frame_error(enc, plans, is_short);
+        if (err_after < err_before) return 1;
+    }
+    /* The re-allocation did not pay: restore the pre-stage
+     * allocation exactly. */
+    plans[0] = saved_plans[0];
+    plans[1] = saved_plans[1];
+    for (ch = 0u; ch < 2u; ++ch)
+        memcpy(enc->quant[ch], saved_quant[ch],
+               sizeof saved_quant[ch]);
+    *delta_io = saved_delta;
+    *max_sfb_io = saved_msfb;
+    memset(ip, 0, sizeof *ip);
+    return 0;
 }
 
 /* The allocation stages that follow a frame's TNS decision:
@@ -3566,7 +4167,8 @@ static void run_frame_stages(RinMediaAacEncoderV1* enc,
                      (enc->channels == 2u && pns[1].any);
         if (pns_active) {
             delta = bisect_frame(enc, is_short, tns, NULL, pns,
-                                 budget_bits, 0.0, plans, &max_sfb);
+                                 NULL, budget_bits, 0.0, plans,
+                                 &max_sfb);
             /* A substituted band's cost does not depend on the
              * allocation offset, so at a starved budget the
              * offset search alone cannot guarantee the fit:
@@ -3584,7 +4186,7 @@ static void run_frame_stages(RinMediaAacEncoderV1* enc,
                 pns_active = pns[0].any ||
                              (enc->channels == 2u && pns[1].any);
                 delta = bisect_frame(enc, is_short, tns, NULL,
-                                     pns_active ? pns : NULL,
+                                     pns_active ? pns : NULL, NULL,
                                      budget_bits, 0.0, plans,
                                      &max_sfb);
             }
@@ -3646,7 +4248,8 @@ static void run_frame_stages(RinMediaAacEncoderV1* enc,
                        sizeof saved_spec[c2]);
             memset(ms, 0, sizeof *ms);
             delta = bisect_frame(enc, is_short, tns, NULL, NULL,
-                                 budget_bits, 0.0, plans, &max_sfb);
+                                 NULL, budget_bits, 0.0, plans,
+                                 &max_sfb);
             run_ms_stage(enc, plans, tns, is_short, budget_bits,
                          NULL, &delta, &max_sfb, ms);
             if (frame_error(enc, plans, is_short) *
@@ -3671,7 +4274,7 @@ static void run_frame_stages(RinMediaAacEncoderV1* enc,
                     pair_gate = pair_peak * AAC_GATE_REL;
                 }
                 delta = bisect_frame(enc, is_short, tns,
-                                     ms->any ? ms : NULL, pns,
+                                     ms->any ? ms : NULL, pns, NULL,
                                      budget_bits, pair_gate, plans,
                                      &max_sfb);
             } else {
@@ -3701,6 +4304,29 @@ static void run_frame_stages(RinMediaAacEncoderV1* enc,
         (enc->channels == 1u || !tns[1].present))
         refine_allocation(enc, plans, is_short, ms, max_sfb,
                           refine_budget_bits);
+
+    /* Intensity stereo runs LAST, on the refined allocation:
+     * its keep/revert comparison (inside the stage) is then
+     * against the allocation the frame would otherwise ship --
+     * refinement included -- and a kept candidate has beaten
+     * exactly that in measured decoded error. Running it
+     * before refinement instead measured a candidate that had
+     * silently forfeited the refinement against one that had
+     * not, which cost the music-like harness signal about
+     * 1.5 dB at 32 kbit/s per channel. The descent itself
+     * never sees an intensity plan (it prices a band of
+     * channel 0 against channel 0 alone, but an intensity
+     * band's step also moves the right channel's rebuilt
+     * spectrum), so a kept intensity frame is unrefined --
+     * the price of the tool, paid only when the measured
+     * comparison says it is worth it. */
+    {
+        AacIntensityPlan ip;
+        (void)run_intensity_stage(enc, plans, tns, is_short,
+                                  budget_bits, ms,
+                                  pns_active ? pns : NULL, &delta,
+                                  &max_sfb, &ip);
+    }
 
     *delta_io = delta;
     *max_sfb_io = max_sfb;
@@ -3790,7 +4416,7 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
         }
     }
     delta = bisect_frame(enc, is_short, tns, NULL, NULL,
-                         budget_bits, 0.0, plans, &max_sfb);
+                         NULL, budget_bits, 0.0, plans, &max_sfb);
     {
         int engaged = 0;
         /* The unshaped pass's spectra, plans and quantized
@@ -3824,8 +4450,8 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
             }
             if (engaged) {
                 delta = bisect_frame(enc, is_short, tns, NULL,
-                                     NULL, budget_bits, 0.0, plans,
-                                     &max_sfb);
+                                     NULL, NULL, budget_bits, 0.0,
+                                     plans, &max_sfb);
                 choose = enc->tns_mode == RIN_MEDIA_AAC_TNS_AUTO &&
                          !is_short;
             }
