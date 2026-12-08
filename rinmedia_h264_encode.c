@@ -5,7 +5,9 @@
  * Constrained subset (see rinmedia_h264_encode.h): Baseline profile,
  * 8-bit 4:2:0, Intra_16x16 and Intra_4x4 macroblocks, CAVLC entropy
  * coding, IDR and P pictures, fixed-QP or frame-level rate control
- * (see the rate-control section below). Written from the structure of ITU-T
+ * (see the rate-control section below), and optional macroblock-level
+ * adaptive quantization around the picture QP (see the AQ section
+ * below). Written from the structure of ITU-T
  * H.264: SPS/PPS/slice syntax, the 4x4 integer transform and its
  * inverse, Hadamard DC transforms, intra prediction, and CAVLC
  * (Tables 9-5, 9-7, 9-8, 9-10 are the standard's normative values).
@@ -945,6 +947,11 @@ typedef struct H264ChromaPlan {
 typedef struct H264MbPlan {
     int is_i4;    /* luma coded Intra_4x4 */
     int is_inter; /* luma coded P_L0_16x16 (P pictures) */
+    int qp;       /* this macroblock's QP (the picture QP plus its
+                   * AQ offset; the picture QP itself when AQ is
+                   * off). The writers emit it as
+                   * qp - (the slice's running QP) whenever the
+                   * syntax carries an mb_qp_delta for the block. */
     int i16_mode; /* Intra_16x16 luma mode when !is_i4 && !is_inter */
     int i4_mode[16];
     int mvx, mvy; /* inter: chosen motion vector, quarter-pel */
@@ -1096,7 +1103,7 @@ static void h264_mb_chroma_plan(RinMediaH264EncoderV1* enc,
                                 H264ChromaPlan* plan)
 {
     const int x0 = mbx * 16, y0 = mby * 16;
-    const int qpc = (int)enc->qp_chroma;
+    const int qpc = (int)enc->mb_qp_chroma;
     int cbest_mode = PREDC_DC;
     int32_t cbest_sad = INT32_MAX;
     int mode, comp, i;
@@ -1218,7 +1225,7 @@ static void h264_mb_luma_i16_plan(RinMediaH264EncoderV1* enc,
                                   H264MbPlan* plan)
 {
     const int x0 = mbx * 16, y0 = mby * 16;
-    const int qp = (int)enc->qp;
+    const int qp = (int)enc->mb_qp;
     uint8_t pred[256];
     int best_mode = PRED16_DC;
     int32_t best_sad = INT32_MAX;
@@ -1328,7 +1335,7 @@ static void h264_mb_luma_i4_plan(RinMediaH264EncoderV1* enc,
                                  H264MbPlan* plan)
 {
     const int x0 = mbx * 16, y0 = mby * 16;
-    const int qp = (int)enc->qp;
+    const int qp = (int)enc->mb_qp;
     const int gw = (int)(enc->mb_width * 4u);
     const int64_t mode_lambda = 2 * (1 << (qp / 6));
     int idx;
@@ -1441,7 +1448,7 @@ static void h264_write_luma_blocks_full(RinMediaH264EncoderV1* enc,
 
 static void h264_write_mb_i16(RinMediaH264EncoderV1* enc, H264Writer* w,
                               const H264MbPlan* plan, int mbx, int mby,
-                              int p_slice)
+                              int p_slice, int chain_qp)
 {
     uint32_t base = p_slice ? 6u : 1u;
     uint32_t mb_type = base + (uint32_t)plan->i16_mode +
@@ -1450,8 +1457,9 @@ static void h264_write_mb_i16(RinMediaH264EncoderV1* enc, H264Writer* w,
     hw_ue(w, mb_type);
     hw_ue(w, (uint32_t)plan->chroma.mode);
     /* mb_qp_delta is always present for Intra_16x16 (its DC block is
-     * always coded), even when both coded block patterns are 0. */
-    hw_se(w, 0);
+     * always coded), even when both coded block patterns are 0. It
+     * moves the slice's running QP to this macroblock's QP. */
+    hw_se(w, plan->qp - chain_qp);
     {
         int nc = h264_nc(enc->nz_luma, (int)(enc->mb_width * 4),
                          mbx * 4, mby * 4);
@@ -1475,7 +1483,7 @@ static void h264_write_mb_i16(RinMediaH264EncoderV1* enc, H264Writer* w,
 
 static void h264_write_mb_i4(RinMediaH264EncoderV1* enc, H264Writer* w,
                              const H264MbPlan* plan, int mbx, int mby,
-                             int p_slice)
+                             int p_slice, int chain_qp)
 {
     int idx;
     hw_ue(w, p_slice ? 5u : 0u); /* mb_type: Intra_4x4 */
@@ -1494,29 +1502,198 @@ static void h264_write_mb_i4(RinMediaH264EncoderV1* enc, H264Writer* w,
     hw_ue(w, h264_cbp_code(plan->cbp_luma |
                                (plan->chroma.cbp_chroma << 4),
                            1));
+    /* mb_qp_delta is present exactly when the coded block pattern
+     * is nonzero; when it is absent the decoder keeps the running
+     * QP for this macroblock (which then has no residual, so the
+     * quantiser it would use is unobservable) and the running QP
+     * does not move. */
     if (plan->cbp_luma != 0 || plan->chroma.cbp_chroma != 0)
-        hw_se(w, 0); /* mb_qp_delta */
+        hw_se(w, plan->qp - chain_qp); /* mb_qp_delta */
     h264_write_luma_blocks_full(enc, w, plan, mbx, mby);
     h264_write_chroma_residual(enc, w, &plan->chroma, mbx, mby);
 }
 
-/* Encode one macroblock with the given luma path (plan + write). */
-static void h264_encode_mb_as(RinMediaH264EncoderV1* enc, H264Writer* w,
-                              const H264Frame* frame, int mbx, int mby,
-                              int use_i4, int p_slice)
+/* Adaptive quantization (macroblock-level)
+ *
+ * With aq_strength nonzero, each macroblock is coded at the
+ * picture QP plus a per-macroblock offset derived from the
+ * macroblock's local luma activity in the SOURCE picture (so the
+ * map is a deterministic function of the input, computed once per
+ * picture before its two encode passes):
+ *
+ *   activity(mb) = mean of the four 8x8 sub-block luma variances
+ *                  of the macroblock, plus 1. The sub-block mean is
+ *                  used instead of the whole-macroblock variance
+ *                  so that a single strong edge crossing an
+ *                  otherwise smooth macroblock does not mark the
+ *                  whole block busy; the +1 keeps flat macroblocks
+ *                  finite and bounds the ratio on flat pictures.
+ *   raw(mb)      = strength * log2(activity(mb) / activity_avg),
+ *                  strength = aq_strength / 1000, activity_avg the
+ *                  picture mean of activity. Smooth macroblocks
+ *                  (below-average activity) get a negative offset
+ *                  (finer quantization, where the eye sees
+ *                  banding and blocking first); busy ones get a
+ *                  positive offset.
+ *   offset(mb)   = clamp(round(raw(mb) - recenter), -6, +6), where
+ *                  recenter = 6 * log2(mean of 2^(raw/6)) over the
+ *                  picture. The recentering makes the offsets
+ *                  neutral in the 2^(QP/6) quantiser-step domain
+ *                  -- the domain the rate controller's complexity
+ *                  model works in -- so AQ redistributes the
+ *                  picture's bits between macroblocks without
+ *                  systematically raising or lowering its total,
+ *                  and the frame-level controller (which prices
+ *                  pictures at the picture QP) stays calibrated.
+ *
+ * The macroblock QP is clamp(picture QP + offset, 0, 51). The
+ * rate-control min_qp / max_qp bounds bind the PICTURE QP only:
+ * they are documented frame-QP bounds, and clamping the offsets
+ * into them would silently disable AQ exactly when the controller
+ * rides a bound. The buffer model stays honest because the
+ * offsets are step-neutral on average (above) and the controller
+ * tracks actual emitted bits regardless.
+ *
+ * Offsets are bounded by +-6, and the running QP and a macroblock's
+ * target QP are both always a picture QP plus such an offset (or
+ * the picture QP itself), so every emitted mb_qp_delta lies in
+ * [-12, +12] -- well inside the standard's [-26, +25] range for
+ * the syntax element. Deblocking plays no part in any of this:
+ * every slice this encoder writes disables the deblocking filter
+ * (disable_deblocking_filter_idc = 1), so neither the encoder's
+ * reconstruction nor a decoder's output of these streams depends
+ * on per-macroblock QP through the filter. (The companion decoder
+ * does implement the filter with per-macroblock QPs, for external
+ * streams that enable it.) */
+#define H264_AQ_OFFSET_LIMIT 6
+
+static void h264_set_mb_qp(RinMediaH264EncoderV1* enc, int qp)
+{
+    enc->mb_qp = qp;
+    enc->mb_qp_chroma = h264_chroma_qp[qp];
+}
+
+/* The QP macroblock mb_idx is planned at: the picture QP plus its
+ * AQ offset, clamped to the legal range. With AQ off this is the
+ * picture QP for every macroblock. */
+static int h264_mb_target_qp(const RinMediaH264EncoderV1* enc,
+                             int mb_idx)
+{
+    int qp = (int)enc->qp;
+    if (enc->aq_offsets != NULL) {
+        qp += enc->aq_offsets[mb_idx];
+        if (qp < 0) qp = 0;
+        if (qp > (int)RIN_MEDIA_H264_ENCODE_MAX_QP)
+            qp = (int)RIN_MEDIA_H264_ENCODE_MAX_QP;
+    }
+    return qp;
+}
+
+/* The activity of one macroblock: the mean of its four 8x8
+ * sub-block luma variances, plus 1 (see the AQ section comment).
+ * The variance sums are integers below 2^29, so the double
+ * arithmetic is exact. */
+static double h264_aq_mb_activity(const H264Frame* frame, int mbx,
+                                  int mby)
+{
+    double act = 0.0;
+    int sx, sy;
+    for (sy = 0; sy < 2; ++sy) {
+        for (sx = 0; sx < 2; ++sx) {
+            const int X = mbx * 16 + sx * 8, Y = mby * 16 + sy * 8;
+            uint32_t sum = 0;
+            uint64_t sumsq = 0;
+            int x, y;
+            for (y = 0; y < 8; ++y) {
+                const uint8_t* row =
+                    frame->y + (size_t)(Y + y) * frame->stride_y + X;
+                for (x = 0; x < 8; ++x) {
+                    sum += row[x];
+                    sumsq += (uint64_t)row[x] * row[x];
+                }
+            }
+            /* variance = E[x^2] - E[x]^2 over the 64 samples. */
+            act += ((double)sumsq * 64.0 - (double)sum * (double)sum) /
+                   4096.0;
+        }
+    }
+    return act / 4.0 + 1.0;
+}
+
+/* Recompute the current picture's AQ offset map from the source
+ * luma. Runs once per picture, before its two encode passes; the
+ * result depends only on the source and the configured strength,
+ * so both passes (and any retry of the picture) see the same map.
+ * Activities are recomputed per pass over the macroblocks rather
+ * than stored: the map itself holds only the final int8 offsets,
+ * and the activity of a macroblock is a few hundred adds. */
+static void h264_aq_compute_offsets(RinMediaH264EncoderV1* enc,
+                                    const H264Frame* frame)
+{
+    const double strength = (double)enc->aq_strength / 1000.0;
+    const int count = (int)(enc->mb_width * enc->mb_height);
+    double act_avg = 0.0;
+    double step_mean = 0.0;
+    double recenter;
+    int i;
+    for (i = 0; i < count; ++i)
+        act_avg += h264_aq_mb_activity(frame, i % (int)enc->mb_width,
+                                       i / (int)enc->mb_width);
+    act_avg /= (double)count;
+    for (i = 0; i < count; ++i) {
+        double act = h264_aq_mb_activity(frame,
+                                         i % (int)enc->mb_width,
+                                         i / (int)enc->mb_width);
+        step_mean += pow(2.0,
+                         strength * log2(act / act_avg) / 6.0);
+    }
+    step_mean /= (double)count;
+    recenter = 6.0 * log2(step_mean);
+    for (i = 0; i < count; ++i) {
+        double act = h264_aq_mb_activity(frame,
+                                         i % (int)enc->mb_width,
+                                         i / (int)enc->mb_width);
+        long off = lround(strength * log2(act / act_avg) - recenter);
+        if (off > H264_AQ_OFFSET_LIMIT) off = H264_AQ_OFFSET_LIMIT;
+        if (off < -H264_AQ_OFFSET_LIMIT) off = -H264_AQ_OFFSET_LIMIT;
+        enc->aq_offsets[i] = (int8_t)off;
+    }
+}
+
+/* The slice's running QP (the QP the decoder tracks, ITU-T H.264
+ * 7.4.5 / 8.5.1) as a value threaded through the macroblock loop:
+ * it starts at SliceQPy, and a macroblock moves it to its own QP
+ * exactly when its syntax carries an mb_qp_delta -- always for
+ * Intra_16x16, and for Intra_4x4 / P_L0_16x16 exactly when the
+ * coded block pattern is nonzero. A macroblock that carries no
+ * delta (P_Skip, or a coded block pattern of 0) leaves it where it
+ * was; the decoder assigns such a macroblock the running QP. The
+ * chain is a pure function of the macroblock sequence, so trial
+ * encodes and the frame's counting pass compute the same deltas as
+ * the storing pass; only the committed encode of each macroblock
+ * advances the caller's copy. */
+
+/* Encode one macroblock with the given luma path (plan + write).
+ * chain_qp is the running QP before this macroblock; the return
+ * value is the running QP after it. */
+static int h264_encode_mb_as(RinMediaH264EncoderV1* enc, H264Writer* w,
+                             const H264Frame* frame, int mbx, int mby,
+                             int use_i4, int p_slice, int chain_qp)
 {
     H264MbPlan plan;
+    int emitted;
     memset(&plan, 0, sizeof(plan));
     plan.is_inter = 0;
+    plan.qp = (int)enc->mb_qp;
     if (use_i4)
         h264_mb_luma_i4_plan(enc, frame, mbx, mby, &plan);
     else
         h264_mb_luma_i16_plan(enc, frame, mbx, mby, &plan);
     h264_mb_chroma_plan(enc, frame, mbx, mby, &plan.chroma);
     if (use_i4)
-        h264_write_mb_i4(enc, w, &plan, mbx, mby, p_slice);
+        h264_write_mb_i4(enc, w, &plan, mbx, mby, p_slice, chain_qp);
     else
-        h264_write_mb_i16(enc, w, &plan, mbx, mby, p_slice);
+        h264_write_mb_i16(enc, w, &plan, mbx, mby, p_slice, chain_qp);
     enc->mb_kind[mby * (int)enc->mb_width + mbx] = 0u;
     /* Statistics describe the stored picture only: trial encodes and
      * the frame-level counting pass run with out == NULL. */
@@ -1526,24 +1703,30 @@ static void h264_encode_mb_as(RinMediaH264EncoderV1* enc, H264Writer* w,
         else
             enc->stat_mb_i16++;
     }
+    emitted = !use_i4 || plan.cbp_luma != 0 ||
+              plan.chroma.cbp_chroma != 0;
+    return emitted ? plan.qp : chain_qp;
 }
 
 /* Encode one intra macroblock, applying the configured intra
  * policy. In AUTO the two luma paths are trial-encoded into
  * counting writers and the winner is chosen by SSE + lambda * bits
- * over the whole macroblock (chroma included, identical in both). */
-static void h264_encode_mb_intra(RinMediaH264EncoderV1* enc, H264Writer* w,
-                                 const H264Frame* frame, int mbx, int mby,
-                                 int p_slice)
+ * over the whole macroblock (chroma included, identical in both),
+ * with lambda taken at this macroblock's own QP. Returns the
+ * slice's running QP after this macroblock. */
+static int h264_encode_mb_intra(RinMediaH264EncoderV1* enc, H264Writer* w,
+                                const H264Frame* frame, int mbx, int mby,
+                                int p_slice, int chain_qp)
 {
-    if (enc->intra_mode == RIN_MEDIA_H264_INTRA_FORCE_16X16) {
-        h264_encode_mb_as(enc, w, frame, mbx, mby, 0, p_slice);
-        return;
-    }
-    if (enc->intra_mode == RIN_MEDIA_H264_INTRA_FORCE_4X4) {
-        h264_encode_mb_as(enc, w, frame, mbx, mby, 1, p_slice);
-        return;
-    }
+    const int target_qp =
+        h264_mb_target_qp(enc, mby * (int)enc->mb_width + mbx);
+    h264_set_mb_qp(enc, target_qp);
+    if (enc->intra_mode == RIN_MEDIA_H264_INTRA_FORCE_16X16)
+        return h264_encode_mb_as(enc, w, frame, mbx, mby, 0, p_slice,
+                                 chain_qp);
+    if (enc->intra_mode == RIN_MEDIA_H264_INTRA_FORCE_4X4)
+        return h264_encode_mb_as(enc, w, frame, mbx, mby, 1, p_slice,
+                                 chain_qp);
     {
         H264MbSnapshot snap;
         H264Writer cw;
@@ -1551,19 +1734,21 @@ static void h264_encode_mb_intra(RinMediaH264EncoderV1* enc, H264Writer* w,
         uint32_t saved_i16 = enc->stat_mb_i16, saved_i4 = enc->stat_mb_i4;
         h264_mb_snapshot_take(enc, &snap, mbx, mby);
         memset(&cw, 0, sizeof(cw));
-        h264_encode_mb_as(enc, &cw, frame, mbx, mby, 0, p_slice);
+        h264_encode_mb_as(enc, &cw, frame, mbx, mby, 0, p_slice,
+                          chain_qp);
         cost16 = h264_rd_cost_bits(h264_mb_sse(enc, frame, mbx, mby),
-                                   h264_writer_bits(&cw), (int)enc->qp);
+                                   h264_writer_bits(&cw), target_qp);
         h264_mb_snapshot_restore(enc, &snap, mbx, mby);
         memset(&cw, 0, sizeof(cw));
-        h264_encode_mb_as(enc, &cw, frame, mbx, mby, 1, p_slice);
+        h264_encode_mb_as(enc, &cw, frame, mbx, mby, 1, p_slice,
+                          chain_qp);
         cost4 = h264_rd_cost_bits(h264_mb_sse(enc, frame, mbx, mby),
-                                  h264_writer_bits(&cw), (int)enc->qp);
+                                  h264_writer_bits(&cw), target_qp);
         h264_mb_snapshot_restore(enc, &snap, mbx, mby);
         enc->stat_mb_i16 = saved_i16;
         enc->stat_mb_i4 = saved_i4;
-        h264_encode_mb_as(enc, w, frame, mbx, mby, cost4 < cost16,
-                          p_slice);
+        return h264_encode_mb_as(enc, w, frame, mbx, mby,
+                                 cost4 < cost16, p_slice, chain_qp);
     }
 }
 
@@ -1833,7 +2018,7 @@ static void h264_motion_estimate(const RinMediaH264EncoderV1* enc,
                                  const H264Frame* frame, int mbx, int mby,
                                  int mvpx, int mvpy, int* out_x, int* out_y)
 {
-    const int64_t lambda = h264_lambda_q10((int)enc->qp) >> 10;
+    const int64_t lambda = h264_lambda_q10((int)enc->mb_qp) >> 10;
     int best_x = 0, best_y = 0;
     int64_t best_cost = -1;
     int step, dx, dy;
@@ -1916,13 +2101,14 @@ static int h264_mb_inter_plan(RinMediaH264EncoderV1* enc,
                               int mvx, int mvy, H264MbPlan* plan)
 {
     const int x0 = mbx * 16, y0 = mby * 16;
-    const int qp = (int)enc->qp;
-    const int qpc = (int)enc->qp_chroma;
+    const int qp = (int)enc->mb_qp;
+    const int qpc = (int)enc->mb_qp_chroma;
     const int gw = (int)(enc->mb_width * 4u);
     uint8_t pred[256], pred_u[64], pred_v[64];
     int idx, comp, i, all_zero = 1;
     plan->is_inter = 1;
     plan->is_i4 = 0;
+    plan->qp = qp;
     plan->mvx = mvx;
     plan->mvy = mvy;
     plan->cbp_luma = 0;
@@ -2060,7 +2246,8 @@ static int h264_mb_inter_plan(RinMediaH264EncoderV1* enc,
 /* Write one P_L0_16x16 macroblock (mb_type 0, no ref_idx: the PPS
  * keeps one active reference and the slice does not override it). */
 static void h264_write_mb_inter(RinMediaH264EncoderV1* enc, H264Writer* w,
-                                const H264MbPlan* plan, int mbx, int mby)
+                                const H264MbPlan* plan, int mbx, int mby,
+                                int chain_qp)
 {
     int mvpx, mvpy;
     h264_mvp(enc, mbx, mby, &mvpx, &mvpy);
@@ -2070,8 +2257,9 @@ static void h264_write_mb_inter(RinMediaH264EncoderV1* enc, H264Writer* w,
     hw_ue(w, h264_cbp_code(plan->cbp_luma |
                                (plan->chroma.cbp_chroma << 4),
                            0));
+    /* mb_qp_delta, under the same presence rule as Intra_4x4. */
     if (plan->cbp_luma != 0 || plan->chroma.cbp_chroma != 0)
-        hw_se(w, 0); /* mb_qp_delta */
+        hw_se(w, plan->qp - chain_qp); /* mb_qp_delta */
     h264_write_luma_blocks_full(enc, w, plan, mbx, mby);
     h264_write_chroma_residual(enc, w, &plan->chroma, mbx, mby);
 }
@@ -2079,63 +2267,83 @@ static void h264_write_mb_inter(RinMediaH264EncoderV1* enc, H264Writer* w,
 /* Encode one macroblock of a P picture: try P_Skip (when the
  * skip-derived vector predicts the block exactly), P_L0_16x16 at the
  * estimated vector, and the intra paths; keep the RD winner.
- * *skip_run accumulates consecutive skips for the caller. */
-static void h264_encode_mb_p(RinMediaH264EncoderV1* enc, H264Writer* w,
-                             const H264Frame* frame, int mbx, int mby,
-                             uint32_t* skip_run)
+ * *skip_run accumulates consecutive skips for the caller. Returns
+ * the slice's running QP after this macroblock.
+ *
+ * The three candidates are not priced at the same QP, because they
+ * do not carry the same QP in the stream. A skipped macroblock
+ * emits nothing: the decoder assigns it the running QP (chain_qp)
+ * and the running QP does not move, so the skip trial quantizes
+ * its residual at chain_qp (its legality test -- the residual must
+ * vanish at the QP the skip would actually carry) and its RD price
+ * uses lambda at chain_qp. The coded candidates move the chain to
+ * this macroblock's own target QP whenever they emit an
+ * mb_qp_delta, so they are planned and priced at the target. */
+static int h264_encode_mb_p(RinMediaH264EncoderV1* enc, H264Writer* w,
+                            const H264Frame* frame, int mbx, int mby,
+                            uint32_t* skip_run, int chain_qp)
 {
     H264MbSnapshot snap;
     H264Writer cw;
     H264MbPlan plan;
     int64_t best_cost = -1, cost;
     int best_kind = 0; /* 0 = inter, 1 = skip, 2 = intra */
+    const int target_qp =
+        h264_mb_target_qp(enc, mby * (int)enc->mb_width + mbx);
     int mvpx, mvpy, mvx = 0, mvy = 0, smvx, smvy;
     int have_skip = 0;
     h264_mvp(enc, mbx, mby, &mvpx, &mvpy);
     h264_skip_mv(enc, mbx, mby, &smvx, &smvy);
     h264_mb_snapshot_take(enc, &snap, mbx, mby);
     /* P_Skip trial: legal only when the prediction at the derived
-     * vector quantizes to an all-zero residual. */
+     * vector quantizes to an all-zero residual at the running QP. */
+    h264_set_mb_qp(enc, chain_qp);
     if (h264_mb_inter_plan(enc, frame, mbx, mby, smvx, smvy, &plan)) {
         have_skip = 1;
         /* A skipped macroblock costs only its share of the
          * mb_skip_run code (about a bit or two amortised). */
         best_cost = h264_rd_cost_bits(h264_mb_sse(enc, frame, mbx, mby),
-                                      2, (int)enc->qp);
+                                      2, chain_qp);
         best_kind = 1;
     }
     h264_mb_snapshot_restore(enc, &snap, mbx, mby);
-    /* Inter trial at the estimated vector. */
+    /* Inter trial at the estimated vector, at the target QP. */
+    h264_set_mb_qp(enc, target_qp);
     h264_motion_estimate(enc, frame, mbx, mby, mvpx, mvpy, &mvx, &mvy);
     h264_mb_inter_plan(enc, frame, mbx, mby, mvx, mvy, &plan);
     memset(&cw, 0, sizeof(cw));
-    h264_write_mb_inter(enc, &cw, &plan, mbx, mby);
+    h264_write_mb_inter(enc, &cw, &plan, mbx, mby, chain_qp);
     cost = h264_rd_cost_bits(h264_mb_sse(enc, frame, mbx, mby),
-                             h264_writer_bits(&cw), (int)enc->qp);
+                             h264_writer_bits(&cw), target_qp);
     if (best_cost < 0 || cost < best_cost) {
         best_cost = cost;
         best_kind = 0;
     }
     h264_mb_snapshot_restore(enc, &snap, mbx, mby);
-    /* Intra trial (the configured intra policy, as in I pictures). */
+    /* Intra trial (the configured intra policy, as in I pictures;
+     * it plans at the target QP itself). */
     memset(&cw, 0, sizeof(cw));
-    h264_encode_mb_intra(enc, &cw, frame, mbx, mby, 1);
+    h264_encode_mb_intra(enc, &cw, frame, mbx, mby, 1, chain_qp);
     cost = h264_rd_cost_bits(h264_mb_sse(enc, frame, mbx, mby),
-                             h264_writer_bits(&cw), (int)enc->qp);
+                             h264_writer_bits(&cw), target_qp);
     if (cost < best_cost) {
         best_cost = cost;
         best_kind = 2;
     }
     h264_mb_snapshot_restore(enc, &snap, mbx, mby);
     if (best_kind == 1) {
-        /* Rebuild the skip reconstruction (identical to the trial's)
-         * and count the macroblock as skipped. */
+        /* Rebuild the skip reconstruction (identical to the trial's:
+         * planned at the running QP, so its residual vanishes and
+         * the reconstruction is the prediction alone, exactly what
+         * the decoder forms) and count the macroblock as skipped.
+         * The running QP does not move. */
+        h264_set_mb_qp(enc, chain_qp);
         h264_mb_inter_plan(enc, frame, mbx, mby, smvx, smvy, &plan);
         enc->mb_kind[mby * (int)enc->mb_width + mbx] = 2u;
         if (w->out != NULL) enc->stat_mb_skip++;
         (*skip_run)++;
         (void)have_skip;
-        return;
+        return chain_qp;
     }
     /* mb_skip_run precedes every non-skipped macroblock in a
      * P slice, including when it is zero: the decoder reads it
@@ -2143,12 +2351,18 @@ static void h264_encode_mb_p(RinMediaH264EncoderV1* enc, H264Writer* w,
     hw_ue(w, *skip_run);
     *skip_run = 0;
     if (best_kind == 0) {
+        h264_set_mb_qp(enc, target_qp);
         h264_mb_inter_plan(enc, frame, mbx, mby, mvx, mvy, &plan);
-        h264_write_mb_inter(enc, w, &plan, mbx, mby);
+        h264_write_mb_inter(enc, w, &plan, mbx, mby, chain_qp);
         if (w->out != NULL) enc->stat_mb_inter++;
-    } else {
-        h264_encode_mb_intra(enc, w, frame, mbx, mby, 1);
+        return (plan.cbp_luma != 0 || plan.chroma.cbp_chroma != 0)
+                   ? target_qp
+                   : chain_qp;
     }
+    /* The committed intra encode is the same deterministic
+     * regeneration the trial ran, so the chain it returns is the
+     * chain the trial's plan implied. */
+    return h264_encode_mb_intra(enc, w, frame, mbx, mby, 1, chain_qp);
 }
 
 /* The pic_init_qp every PPS carries. In fixed-QP mode it is the
@@ -2309,8 +2523,16 @@ static void h264_write_slice_header_p(RinMediaH264EncoderV1* enc,
  * as slice_qp_delta against the stream-fixed pic_init_qp. Rate
  * control changes only QP choice; reconstruction rules are
  * untouched, so decoder output still equals the encoder's
- * reconstruction bit-for-bit. There is no lookahead and no
- * MB-level adaptive QP in this model. */
+ * reconstruction bit-for-bit. There is no lookahead in this
+ * model. Macroblock-level adaptive quantization (the AQ section)
+ * is a separate, orthogonal layer: it redistributes quantization
+ * between macroblocks around the picture QP this controller
+ * picks, with offsets recentred to be neutral in the 2^(QP/6)
+ * step domain the complexity model works in, so the controller's
+ * calibration and its buffer accounting (which track actual
+ * emitted bits) are unaffected in aggregate. The min_qp / max_qp
+ * bounds bind the picture QP the controller picks; they do not
+ * clamp the per-macroblock AQ offsets. */
 #define H264_RC_DEFAULT_MIN_QP 10u
 #define H264_RC_DEFAULT_MAX_QP 45u
 
@@ -2452,6 +2674,10 @@ int rin_media_h264_encode_config_valid(
         return 0;
     if (config->intra_mode > 2u)
         return 0;
+    /* AQ strength is a per-mille value in [0, 2000]; it is
+     * independent of rate control (it applies in both modes). */
+    if (config->aq_strength > 2000u)
+        return 0;
     /* Any IDR interval is meaningful: 0/1 = all-IDR, N >= 2 = P
      * pictures between IDRs (frame_num wraps at 16 either way). */
     if (config->target_bitrate == 0u) {
@@ -2481,7 +2707,10 @@ int rin_media_h264_encode_config_valid(
 /* Scratch layout: current reconstruction frame (Y + U + V), the
  * reference frame for inter coding (same size), luma and chroma
  * coefficient-count grids, the Intra_4x4 mode grid, per-macroblock
- * motion vectors (2 x int16) and per-macroblock kinds. */
+ * motion vectors (2 x int16) and per-macroblock kinds, and -- only
+ * when AQ is enabled -- one signed QP-offset byte per macroblock.
+ * A config with aq_strength == 0 therefore sizes its scratch
+ * exactly as before AQ existed. */
 static size_t h264_scratch_layout(const RinMediaH264EncodeConfigV1* config,
                                   size_t* frame_bytes, size_t* nz_l,
                                   size_t* nz_c, size_t* mb_count)
@@ -2493,7 +2722,7 @@ static size_t h264_scratch_layout(const RinMediaH264EncodeConfigV1* config,
     *nz_c = 2u * (size_t)(config->width / 8u) * (config->height / 8u);
     *mb_count = (size_t)(config->width / 16u) * (config->height / 16u);
     return 2u * *frame_bytes + 2u * *nz_l + *nz_c + *mb_count * 4u +
-           *mb_count;
+           *mb_count + (config->aq_strength != 0u ? *mb_count : 0u);
 }
 
 size_t rin_media_h264_encode_scratch_size(
@@ -2586,6 +2815,12 @@ int rin_media_h264_encode_init(
     encoder->mb_mv = (int16_t*)(void*)p;
     p += mbc * 4u;
     encoder->mb_kind = p;
+    p += mbc;
+    encoder->aq_strength = config->aq_strength;
+    encoder->mb_qp = (int32_t)config->qp;
+    encoder->mb_qp_chroma = (int32_t)h264_chroma_qp[config->qp];
+    encoder->aq_offsets =
+        config->aq_strength != 0u ? (int8_t*)(void*)p : NULL;
     return RIN_MEDIA_H264_ENCODE_OK;
 }
 
@@ -2671,9 +2906,19 @@ int rin_media_h264_encode_frame(
                 encoder->qp = (uint32_t)frame_qp;
                 encoder->qp_chroma = h264_chroma_qp[frame_qp];
             }
+        /* The AQ offset map for this picture (a pure function of
+         * the source and the configured strength) is computed once,
+         * before both passes. */
+        if (encoder->aq_offsets != NULL)
+            h264_aq_compute_offsets(encoder, &frame);
         for (pass = 0; pass < 2; ++pass) {
             H264Writer w;
             uint32_t mbx, mby;
+            /* The slice's running QP starts at SliceQPy, which is
+             * the picture QP in both modes (pic_init_qp +
+             * slice_qp_delta in rate-control mode, the configured
+             * QP otherwise). */
+            int qp_chain = (int)encoder->qp;
             memset(&w, 0, sizeof(w));
             w.out = pass == 1 ? output : NULL;
             w.capacity = output_capacity;
@@ -2687,15 +2932,17 @@ int rin_media_h264_encode_frame(
                 h264_write_slice_header(encoder, &w);
                 for (mby = 0; mby < encoder->mb_height; ++mby)
                     for (mbx = 0; mbx < encoder->mb_width; ++mbx)
-                        h264_encode_mb_intra(encoder, &w, &frame, (int)mbx,
-                                             (int)mby, 0);
+                        qp_chain = h264_encode_mb_intra(
+                            encoder, &w, &frame, (int)mbx, (int)mby, 0,
+                            qp_chain);
             } else {
                 uint32_t skip_run = 0;
                 h264_write_slice_header_p(encoder, &w, frame_num);
                 for (mby = 0; mby < encoder->mb_height; ++mby)
                     for (mbx = 0; mbx < encoder->mb_width; ++mbx)
-                        h264_encode_mb_p(encoder, &w, &frame, (int)mbx,
-                                         (int)mby, &skip_run);
+                        qp_chain = h264_encode_mb_p(
+                            encoder, &w, &frame, (int)mbx, (int)mby,
+                            &skip_run, qp_chain);
                 if (skip_run != 0u)
                     hw_ue(&w, skip_run); /* trailing skipped MBs */
             }

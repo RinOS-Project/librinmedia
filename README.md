@@ -944,6 +944,115 @@ decodes the file cleanly; a structural 10,000-video +
 ffprobe counts in exact agreement (its video payloads are
 hand-made filler, so no decode claim is made for it).
 
+Slice 26 (2026-12-08) added macroblock-level adaptive
+quantization to the H.264 encoder, the layer slice 21's
+note listed as missing. The config gains `aq_strength`,
+a per-mille strength in [0, 2000] (1000 = strength 1.0)
+under the same struct_size discipline; 0 is off, and with
+it off the output is bit-identical to the pre-slice
+encoder in both fixed-QP and rate-control modes (all
+goldens and the ratectl suite's expectations unchanged;
+AQ on adds exactly one scratch byte per macroblock, AQ
+off sizes the scratch exactly as before). Per picture,
+each macroblock's activity is the mean of its four 8x8
+sub-block SOURCE luma variances, plus 1 (the sub-block
+mean, so one strong edge does not mark a whole smooth
+macroblock busy); the raw offset is strength *
+log2(activity / picture-mean activity), recentred by
+subtracting 6 * log2(mean of 2^(raw/6)) so the offsets
+are neutral in the 2^(QP/6) quantiser-step domain the
+rate controller's complexity model works in, then
+rounded and clamped to +-6. The macroblock QP is the
+picture QP plus its offset, clamped to [0, 51]. The
+rate-control min_qp / max_qp bounds bind the picture QP
+only: they are documented frame-QP bounds, and clamping
+the offsets into them would silently disable AQ exactly
+when the controller rides a bound; the buffer model
+stays honest because the offsets are step-neutral on
+average and the controller tracks actual emitted bits.
+
+The correctness core is the mb_qp_delta chain. The
+slice's running QP is threaded by value through the
+macroblock loop (never through encoder state, so trial
+encodes cannot advance it): a macroblock emits
+mb_qp_delta = its QP minus the running QP exactly where
+the pre-slice encoder emitted the element with value 0
+(always for Intra_16x16; for Intra_4x4 and P_L0_16x16
+exactly when the coded block pattern is nonzero), and
+the chain moves to the macroblock's QP exactly when a
+delta is emitted. P_Skip emits nothing and is assigned
+the running QP by the decoder, so the encoder plans the
+skip candidate AT the running QP -- both its legality
+test (the residual must vanish at the QP the skip would
+actually carry) and its RD price (lambda at the running
+QP) -- while the coded candidates are planned and priced
+at the macroblock's own target QP, lambda included
+(the Intra_16x16/4x4 choice, motion estimation, and the
+skip comparison all follow the per-macroblock QP; chroma
+follows the standard luma-to-chroma mapping per
+macroblock). Deblocking has no part in any of this for
+this encoder's own streams: every slice it writes sets
+disable_deblocking_filter_idc = 1, so neither its
+reconstruction nor a decoder's output of these streams
+depends on per-macroblock QP through the filter (the
+companion decoder does implement the filter with
+per-macroblock QPs, for external streams that enable
+it). With AQ off every target QP equals the picture QP,
+every delta is 0, and the chain never moves -- which is
+why the off mode is bit-identical by construction, not
+just by measurement.
+
+Measured (new test_h264_aq suite, 65 checks; 128x96;
+per-region PSNR is luma PSNR over the flat / busy pixel
+masks, matched-bits figures interpolated on the AQ-off
+RD curve in log2(bytes)): mixed gradient/texture
+content, single intra pictures at QP 28 -- AQ 3,336
+bytes vs 3,924 AQ-off at the same QP (net -588 bytes);
+at matched bits the flat region gains +3.72 dB, the
+busy region gives back -0.19 dB, overall -0.14 dB, and
+the flat-region mean absolute error improves 0.538 ->
+0.517. Flat-foreground-over-texture intra at QP 28 --
+AQ 6,455 vs 6,755 bytes; matched bits: flat +2.28 dB,
+busy +0.06 dB, overall +0.06 dB; the foreground's MAE
+moved 0.406 -> 0.417 against AQ off (a mode-choice
+artefact on the ramp, reported rather than hidden,
+against the >2 dB PSNR gain). Panning mixed content,
+30 pictures at QP 28 -- totals 117,880 -> 100,029
+bytes (-15.1%) at the same QP; against the AQ-off
+encode at QP 32 (99,064 bytes, within 1% of the AQ
+total): flat +3.76 dB, busy 0.00 dB, overall +0.05 dB.
+The mb_qp_delta syntax cost is bounded by construction
+-- offsets within +-6 put every delta within +-12,
+which is at most 9 bits against 1 bit for the zero
+delta, i.e. at most 8 extra bits per delta-carrying
+macroblock (48 bytes per 128x96 picture) -- and the
+measured NET byte delta at identical picture QP is
+negative on all measured content, because the
+redistribution saves more residual than the deltas
+cost. Rate control with AQ on (strength 1000, 90
+pictures): pan -1.3%, scene change -0.9%, noise -0.0%
+of target, buffer level inside [0, capacity] on every
+picture and no clamped bits -- inside slice 21's
+tolerances with no change to the controller's model.
+Conformance: a chain-stress GOP (strength 2000, 16
+pictures, two GOPs) engineered so each raster row runs
+coded +6 macroblocks, then static-texture macroblocks
+that skip inheriting QP 34, then a coded -6 macroblock
+(a -12 delta after the skips), then a constant
+macroblock that skips inheriting QP 22 -- its last P
+picture holds 30 skips and 18 coded macroblocks -- and
+the encoder's reconstruction equals the in-house
+decoder's output bit-for-bit on every frame of every
+AQ run in the suite; FFmpeg 8.1.2 decodes the AQ
+streams (all-intra at strength 2000, the chain-stress
+GOP, and a 90-picture rate-controlled stream)
+byte-identical to the in-house decoder. AQ encoding is
+deterministic (same input, same bytes). AQ is
+luma-activity only -- chroma follows the standard
+mapping from each macroblock's luma QP -- and offsets
+are picture-local: there is still no lookahead, and
+the controller remains CBR only.
+
 `rinmedia_mp4_mux.h` provides an original MP4
 (ISO-BMFF) writer for a single H.264 video track, pairing with the
 encoders above. MP4 was chosen over Matroska because this library's

@@ -13,7 +13,11 @@ extern "C" {
 /* Constrained encoder subset: Baseline profile, 8-bit 4:2:0, frame
  * dimensions that are multiples of 16, CAVLC entropy coding. IDR
  * pictures choose per macroblock between Intra_16x16 and Intra_4x4
- * (see intra_mode below). With idr_interval >= 2, P pictures sit
+ * (see intra_mode below). An optional macroblock-level adaptive
+ * quantization (see aq_strength below) offsets each macroblock's
+ * QP around the picture QP by an activity-derived amount carried
+ * in mb_qp_delta; with it disabled every macroblock uses the
+ * picture QP exactly. With idr_interval >= 2, P pictures sit
  * between IDRs (IPPP, no B pictures): one reference (the previous
  * reconstructed picture), P_L0_16x16 and P_Skip macroblocks,
  * quarter-pel luma motion compensation (6-tap half-pel) and
@@ -76,8 +80,10 @@ typedef struct RinMediaH264EncodeConfigV1 {
      * output is bit-identical to the pre-rate-control encoder.
      * Nonzero enables the frame-level rate control documented in
      * rinmedia_h264_encode.c (VBV-style buffer model, per-frame QP
-     * carried by slice_qp_delta; frame-level only, no MB-level
-     * adaptive QP and no lookahead). */
+     * carried by slice_qp_delta; frame-level only, no lookahead.
+     * The aq_strength redistribution below is orthogonal to the
+     * controller: it moves quantization between macroblocks of a
+     * picture around the picture QP the controller picks). */
     uint32_t target_bitrate;
     /* Formerly reserved1[1] of the tail pair: stream frame rate in
      * pictures per second (1..1000). Required when target_bitrate
@@ -100,6 +106,20 @@ typedef struct RinMediaH264EncodeConfigV1 {
      * Otherwise 0 <= min_qp <= max_qp <= 51 with max_qp >= 1. */
     uint32_t min_qp;
     uint32_t max_qp;
+    /* Appended macroblock-level adaptive quantization strength
+     * (the struct_size field covers it), in thousandths of the
+     * nominal strength: 0 (the default) disables AQ -- every
+     * macroblock is coded at the picture QP, mb_qp_delta is always
+     * 0, and the output is bit-identical to the pre-AQ encoder in
+     * both fixed-QP and rate-control mode. 1000 is strength 1.0
+     * and 2000 (the maximum) is strength 2.0; anything above 2000
+     * is invalid. AQ applies in both fixed-QP and rate-control
+     * mode: each macroblock's QP is the picture QP plus an
+     * activity-derived offset in [-6, +6], clamped to [0, 51]; the
+     * rate-control min_qp / max_qp bounds bind the picture QP only
+     * and do not clamp the per-macroblock offsets (see the AQ
+     * section of rinmedia_h264_encode.c). */
+    uint32_t aq_strength;
     uint32_t reserved2[3]; /* must be zero */
 } RinMediaH264EncodeConfigV1;
 
@@ -207,6 +227,22 @@ typedef struct RinMediaH264EncoderV1 {
     double rc_x_intra;         /* complexity: bits * 2^(qp/6) */
     double rc_x_inter;
     uint64_t rc_clamped_bits;  /* cumulative clamping discards */
+    /* Appended: adaptive-quantization state (all zero / NULL when
+     * AQ is off). aq_strength is the resolved per-mille strength
+     * from the config. mb_qp / mb_qp_chroma are the quantisers of
+     * the macroblock currently being planned or written; they
+     * equal the picture QP for every macroblock when AQ is off,
+     * and during a P_Skip trial they hold the slice's running QP
+     * (the QP the decoder assigns the skipped macroblock), so the
+     * skip legality test and its RD price are evaluated at the QP
+     * the skip would actually carry. aq_offsets points into the
+     * scratch at one signed offset byte per macroblock for the
+     * current picture (recomputed from the source before each
+     * picture's two passes); NULL when AQ is off. */
+    uint32_t aq_strength;
+    int32_t mb_qp;
+    int32_t mb_qp_chroma;
+    int8_t* aq_offsets;
 } RinMediaH264EncoderV1;
 
 int rin_media_h264_encode_config_valid(
