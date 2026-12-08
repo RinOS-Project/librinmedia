@@ -147,7 +147,7 @@ codec authority.
 | Unsupported API | The legacy AVI/WAV APIs are not general media compatibility promises. Supported codecs and containers depend on the documented implementation and linked FFmpeg/build profile. This library does not grant access to arbitrary paths or descriptors. |
 | ownership | Legacy parser contexts borrow their source bytes. `RinMedia::AudioDecoder::openDescriptor` takes ownership of its File Portal descriptor; packet/frame buffers and callbacks otherwise follow the declared caller-owned lifetime. Close or destroy objects through their owning API. |
 | thread-safety | Decoder, playback, and session instances hold mutable state and must not be used concurrently unless a declaration explicitly says otherwise. Synchronize shared callbacks, descriptors, and output buffers. |
-| limits | Container inspection and packet indexing are capped at 4 MiB, 32 tracks, and 256 packet extents per call (fragmented MP4 may be paged past the total with `rin_media_container_index_packets_from`); ISO-BMFF/EBML nesting and all variable-length fields are bounded by the caller-owned input. Individual packet extents, `rin_media_container_copy_packet()` output, and decoded FLAC frames are capped at 1 MiB; FLAC blocks are capped at 65,536 samples and 8 channels. AVI parsing is capped at 16 streams. The public PCM packet decoder caps input at 1 MiB, frames at 65,536, sample rate at 384 kHz, and channels at 32. The shared framework caps packets at 1 MiB, tracks at 32, and channels at 32; audio output rate is capped at 384 kHz and channels at 32. Other bounds depend on the selected backend and build. |
+| limits | Container inspection and packet indexing are capped at 4 MiB, 32 tracks, and 256 packet extents per call (MP4 — fragmented or stbl — may be paged past the total with `rin_media_container_index_packets_from`, the stbl indexer bounded by RIN_MEDIA_DEMUX_MAX_INDEXED_PACKETS samples per track since slice 25); ISO-BMFF/EBML nesting and all variable-length fields are bounded by the caller-owned input. Individual packet extents, `rin_media_container_copy_packet()` output, and decoded FLAC frames are capped at 1 MiB; FLAC blocks are capped at 65,536 samples and 8 channels. AVI parsing is capped at 16 streams. The public PCM packet decoder caps input at 1 MiB, frames at 65,536, sample rate at 384 kHz, and channels at 32. The shared framework caps packets at 1 MiB, tracks at 32, and channels at 32; audio output rate is capped at 384 kHz and channels at 32. Other bounds depend on the selected backend and build. |
 | errors | Legacy APIs return status constants such as OK, data error, unsupported, and end-of-file. C++ methods return booleans or frame counts and expose last-error/cancellation state where declared. Callers must check results and stop use after failure. |
 | ABI stability | C headers provide source-level C interfaces with packed structures; C++ classes follow compiler and standard-library ABI. No general cross-version binary ABI promise is published. |
 | security | Treat media as untrusted. Use authenticated File Portal descriptors for the modern pipeline, enforce service authorization at the boundary, bound decode output, and do not pass arbitrary paths or shared-memory names as authority. |
@@ -906,7 +906,45 @@ scene-change and noise streams compared raw). There is
 no lookahead and no MB-level adaptive QP; the model is
 CBR only.
 
-`rinmedia_mp4_mux.h` provides an original, allocation-free MP4
+Slice 25 (2026-12-08) lifted the regular MP4 256-packet
+caps on both sides. Muxer: the regular mode's per-track
+sample storage was fixed 256-entry caller scratch; entries
+past 256 per track now live in a muxer-owned heap block
+that grows by doubling (9 bytes per video sample, 8 per
+audio sample; `rin_media_mp4_mux_dispose()` or re-init
+releases it), so the only remaining ceiling is
+RIN_MEDIA_MP4_MUX_SAMPLE_LIMIT (2^24 samples per track,
+reported as LIMIT, never truncated). Output at or under
+the old cap is byte-identical to the pre-slice muxer
+(verified by byte-comparing the test_mp4_mux /
+test_mp4_frag outputs against a pre-change build). Chunk
+offsets are written as `stco` while they fit 32 bits and
+`co64` past that (`rin_media_mp4_mux_chunk_needs_co64()`
+is the exact rule, unit-tested at the boundary; a >4 GiB
+end-to-end file is not part of the evidence). The regular
+muxer still assembles the whole file in memory — payload
+blobs plus the output span plus per-sample metadata — and
+fragmented mode remains the long-form/streaming choice.
+Demuxer: the stbl sample tables are parsed into
+dynamically grown storage instead of fixed 256-entry
+stack arrays, and `rin_media_container_index_packets_from`
+pages a regular MP4 completely (the plain call keeps its
+256-entry table contract and fails when the total exceeds
+it, exactly as it already did for fragmented files).
+Declared counts are admitted only after being bounded by
+RIN_MEDIA_DEMUX_MAX_INDEXED_PACKETS (2^20 per track), by
+the source byte size, and by the declaring box's own
+length; the other containers' indexing behaviour is
+unchanged. Evidence (new test_mp4_long suite, 188,043
+checks): 1,000 real H.264 frames muxed and paged back
+packet-for-packet (payloads, sizes, durations, timestamps,
+keyframe flags), ffprobe counts 1,000 packets and ffmpeg
+decodes the file cleanly; a structural 10,000-video +
+20,000-PCM-audio file round-trips the same way with
+ffprobe counts in exact agreement (its video payloads are
+hand-made filler, so no decode claim is made for it).
+
+`rinmedia_mp4_mux.h` provides an original MP4
 (ISO-BMFF) writer for a single H.264 video track, pairing with the
 encoders above. MP4 was chosen over Matroska because this library's
 reader is table-driven for MP4 (stsz/stts/stsc/stco/stss), so the
@@ -918,7 +956,9 @@ BT.709 colour), samples are appended by the caller to its own media
 blob, and `rin_media_mp4_mux_finish()` assembles ftyp + mdat + moov
 failure-atomically into a caller-owned span. Scope: one video track,
 DTS-order samples with PTS == DTS and caller-supplied durations, at
-most 256 samples (the reader's packet bound). Composition offsets
+at most RIN_MEDIA_MP4_MUX_SAMPLE_LIMIT samples per track
+(slice 25; the first 256 entries per track live in the caller's
+scratch, the rest in grown muxer-owned storage). Composition offsets
 are an explicit unsupported boundary. Fragmented MP4 output is
 supported through the separate fragmented mode described below.
 Validated on

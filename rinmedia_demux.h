@@ -11,6 +11,21 @@ extern "C" {
 #define RIN_MEDIA_DEMUX_ABI_V1 1u
 #define RIN_MEDIA_DEMUX_MAX_TRACKS 32u
 #define RIN_MEDIA_DEMUX_MAX_PACKETS 256u
+/* Per-track sample ceiling for the MP4 stbl indexer (slice 25).
+ * The packet TABLE above stays a 256-entry window — that is its
+ * ABI — but since slice 25 the stbl indexer itself grows its
+ * sample storage dynamically and pages over files of any length
+ * up to this ceiling: 2^20 samples per track is 4096x the old
+ * total cap, ~9.7 hours of 30 fps video or ~6.2 hours of
+ * 1024-sample AAC frames per track, and bounds the indexer's
+ * transient memory to roughly 25 bytes per sample (~26 MiB at the
+ * ceiling) for a source span that is itself capped at
+ * RIN_MEDIA_CONTAINER_PROBE_MAX_BYTES. A table declaring more
+ * samples than this — or more than the source has bytes for —
+ * fails the index call with RIN_MEDIA_DEMUX_UNSUPPORTED; counts
+ * are never trusted into an allocation before both bounds and the
+ * box's own byte length have been checked. */
+#define RIN_MEDIA_DEMUX_MAX_INDEXED_PACKETS 1048576u
 #define RIN_MEDIA_DEMUX_MAX_PACKET_BYTES (1024u * 1024u)
 #define RIN_MEDIA_DEMUX_PACKET_READ_CHUNK_BYTES (64u * 1024u)
 #define RIN_MEDIA_DEMUX_CODEC_NAME_MAX 32u
@@ -140,8 +155,11 @@ int rin_media_container_inspect(const uint8_t* data, size_t source_bytes,
                                 size_t output_size);
 
 /* Index bounded packet extents after a successful metadata inspect.  The
- * output is failure-atomic and ordered by source byte offset.  MP4 requires
- * bounded stbl sample tables; EBML supports fixed, Xiph, and EBML-laced
+ * output is failure-atomic and ordered by source byte offset.  MP4 stbl
+ * sample tables are indexed into grown storage bounded by
+ * RIN_MEDIA_DEMUX_MAX_INDEXED_PACKETS per track (slice 25); a file whose
+ * total exceeds this call's 256-entry table fails here — page it with
+ * rin_media_container_index_packets_from() instead. EBML supports fixed, Xiph, and EBML-laced
  * SimpleBlock entries plus one bounded Block per Matroska BlockGroup;
  * ReferenceBlock marks BlockGroup packets as non-keyframes and a bounded
  * single-frame BlockDuration is exposed as packet duration.  Laced blocks
@@ -187,6 +205,16 @@ int rin_media_container_index_packets(
  * rin_media_container_index_packets() above keeps its contract: it
  * fails with RIN_MEDIA_DEMUX_UNSUPPORTED when the total exceeds
  * the table bound.
+ *
+ * For a non-fragmented MP4 (stbl sample tables) the walk is the
+ * same kind of streaming walk since slice 25: the sample tables
+ * are parsed into dynamically grown storage (bounded by
+ * RIN_MEDIA_DEMUX_MAX_INDEXED_PACKETS per track and by the source
+ * size), every sample is validated, and the window selects from
+ * the full packet sequence — a regular MP4 of any practical
+ * length pages completely. The plain call above keeps the shared
+ * contract: a total above the table bound fails with
+ * RIN_MEDIA_DEMUX_UNSUPPORTED.
  *
  * For every other container this runs the existing indexing and
  * slices the resulting table, so those containers keep their

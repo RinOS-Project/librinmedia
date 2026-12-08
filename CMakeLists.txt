@@ -47,6 +47,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_mp4_frag PRIVATE rinmedia)
     add_test(NAME mp4_frag COMMAND test_mp4_frag
              ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_frag.mp4)
+    add_executable(test_mp4_long tests/test_mp4_long.c)
+    target_link_libraries(test_mp4_long PRIVATE rinmedia)
+    add_test(NAME mp4_long COMMAND test_mp4_long
+             ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_long_real.mp4
+             ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_long_big.mp4)
     add_executable(test_aac_decode tests/test_aac_decode.c)
     target_link_libraries(test_aac_decode PRIVATE rinmedia)
     add_test(NAME aac_decode COMMAND test_aac_decode

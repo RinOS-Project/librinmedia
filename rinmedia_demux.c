@@ -4,6 +4,7 @@
 #include "rinavi.h"
 #include "rinwav.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct BoxView {
@@ -2037,13 +2038,24 @@ typedef struct Mp4StscEntry {
     uint32_t sample_description_index;
 } Mp4StscEntry;
 
+/* Sample tables for one stbl track (slice 25: dynamically grown).
+ * Until slice 25 these were fixed 256-entry stack arrays and the
+ * sample count was hard-capped at RIN_MEDIA_DEMUX_MAX_PACKETS. The
+ * per-sample arrays are now heap-allocated at exactly the declared
+ * sample count, which is admitted only after it has been bounded
+ * by sample_limit (the smaller of RIN_MEDIA_DEMUX_MAX_INDEXED_PACKETS
+ * and the source byte size — every sample's payload occupies at
+ * least one byte of the source) AND by the declaring box's own
+ * byte length. All storage is freed by mp4_tables_free() on every
+ * path out of the stbl indexer. */
 typedef struct Mp4SampleTables {
     uint32_t sample_count;
     uint32_t sample_size;
-    uint32_t sample_sizes[RIN_MEDIA_DEMUX_MAX_PACKETS];
-    uint32_t sample_durations[RIN_MEDIA_DEMUX_MAX_PACKETS];
-    int64_t composition_offsets[RIN_MEDIA_DEMUX_MAX_PACKETS];
-    uint64_t chunk_offsets[RIN_MEDIA_DEMUX_MAX_PACKETS];
+    uint32_t sample_limit;
+    uint32_t* sample_sizes;
+    uint32_t* sample_durations;
+    int64_t* composition_offsets;
+    uint64_t* chunk_offsets;
     Mp4StscEntry stsc[64u];
     uint32_t chunk_count;
     uint32_t stsc_count;
@@ -2053,8 +2065,54 @@ typedef struct Mp4SampleTables {
     int has_stsc;
     int has_stss;
     int has_ctts;
-    uint8_t sync_samples[RIN_MEDIA_DEMUX_MAX_PACKETS];
+    /* stss entries as declared (sample numbers, 1-based); applied
+     * to a per-index scratch bitmap by mp4_index_track, which is
+     * where the final sample count is known. */
+    uint32_t* sync_list;
+    uint32_t sync_count;
 } Mp4SampleTables;
+
+static void mp4_tables_free(Mp4SampleTables* tables)
+{
+    free(tables->sample_sizes);
+    free(tables->sample_durations);
+    free(tables->composition_offsets);
+    free(tables->chunk_offsets);
+    free(tables->sync_list);
+    tables->sample_sizes = NULL;
+    tables->sample_durations = NULL;
+    tables->composition_offsets = NULL;
+    tables->chunk_offsets = NULL;
+    tables->sync_list = NULL;
+}
+
+/* Allocate the per-sample arrays for `count` samples. The first
+ * table to declare the track's sample count fixes it; a later
+ * declaration of a different count is inconsistent and fails, as
+ * before slice 25. */
+static int mp4_tables_reserve(Mp4SampleTables* tables, uint32_t count)
+{
+    if (count == 0u || count > tables->sample_limit) return 0;
+    if (tables->sample_sizes) return count == tables->sample_count;
+    tables->sample_sizes =
+        (uint32_t*)malloc((size_t)count * sizeof(uint32_t));
+    tables->sample_durations =
+        (uint32_t*)calloc(count, sizeof(uint32_t));
+    tables->composition_offsets =
+        (int64_t*)calloc(count, sizeof(int64_t));
+    if (!tables->sample_sizes || !tables->sample_durations ||
+        !tables->composition_offsets) {
+        free(tables->sample_sizes);
+        free(tables->sample_durations);
+        free(tables->composition_offsets);
+        tables->sample_sizes = NULL;
+        tables->sample_durations = NULL;
+        tables->composition_offsets = NULL;
+        return 0;
+    }
+    tables->sample_count = count;
+    return 1;
+}
 
 static int mp4_table_count(const uint8_t* data, size_t length,
                            uint32_t* count)
@@ -2072,12 +2130,16 @@ static int mp4_parse_sample_table(const uint8_t* data, size_t length,
     if (!data || !tables) return -1;
     if (type == UINT32_C(0x7374737a)) { /* stsz */
         if (length < 12u || tables->has_stsz ||
-            (count = read_be32(data + 8u)) > RIN_MEDIA_DEMUX_MAX_PACKETS)
+            (count = read_be32(data + 8u)) > tables->sample_limit)
             return -1;
         if (tables->sample_count != 0u && tables->sample_count != count)
             return -1;
         tables->sample_size = read_be32(data + 4u);
-        tables->sample_count = count;
+        if (tables->sample_size != 0u &&
+            count > tables->sample_limit / tables->sample_size)
+            return -1; /* constant-size samples occupy count*size
+                        * bytes of the source by construction */
+        if (!mp4_tables_reserve(tables, count)) return -1;
         if (tables->sample_size == 0u) {
             if (length - 12u < (size_t)count * 4u) return -1;
             for (index = 0u; index < count; ++index)
@@ -2093,20 +2155,25 @@ static int mp4_parse_sample_table(const uint8_t* data, size_t length,
             !mp4_table_count(data, length, &entry_count) ||
             (size_t)entry_count > (length - 8u) / 8u)
             return -1;
+        /* First pass: the run total is the track's sample count;
+         * bound it before anything is allocated or written. */
+        for (index = 0u; index < entry_count; ++index) {
+            uint32_t run = read_be32(data + 8u + index * 8u);
+            if (run == 0u || run > tables->sample_limit ||
+                sample > tables->sample_limit - run)
+                return -1;
+            sample += run;
+        }
+        if (!mp4_tables_reserve(tables, sample)) return -1;
+        sample = 0u;
         for (index = 0u; index < entry_count; ++index) {
             uint32_t run = read_be32(data + 8u + index * 8u);
             uint32_t duration = read_be32(data + 12u + index * 8u);
             uint32_t item;
-            if (run == 0u || run > RIN_MEDIA_DEMUX_MAX_PACKETS ||
-                sample > RIN_MEDIA_DEMUX_MAX_PACKETS - run)
-                return -1;
             for (item = 0u; item < run; ++item)
                 tables->sample_durations[sample++] = duration;
         }
         tables->has_stts = 1;
-        if (tables->sample_count != 0u && sample != tables->sample_count)
-            return -1;
-        tables->sample_count = sample;
         return 1;
     }
     if (type == UINT32_C(0x63747473)) { /* ctts */
@@ -2121,19 +2188,22 @@ static int mp4_parse_sample_table(const uint8_t* data, size_t length,
         version = data[0];
         for (index = 0u; index < entry_count; ++index) {
             uint32_t run = read_be32(data + 8u + index * 8u);
+            if (run == 0u || run > tables->sample_limit ||
+                sample > tables->sample_limit - run)
+                return -1;
+            sample += run;
+        }
+        if (!mp4_tables_reserve(tables, sample)) return -1;
+        sample = 0u;
+        for (index = 0u; index < entry_count; ++index) {
+            uint32_t run = read_be32(data + 8u + index * 8u);
             uint32_t raw = read_be32(data + 12u + index * 8u);
             int64_t offset = version == 1u ? (int64_t)(int32_t)raw :
                                             (int64_t)raw;
             uint32_t item;
-            if (run == 0u || run > RIN_MEDIA_DEMUX_MAX_PACKETS ||
-                sample > RIN_MEDIA_DEMUX_MAX_PACKETS - run)
-                return -1;
             for (item = 0u; item < run; ++item)
                 tables->composition_offsets[sample++] = offset;
         }
-        if (tables->sample_count != 0u && sample != tables->sample_count)
-            return -1;
-        if (tables->sample_count == 0u) tables->sample_count = sample;
         tables->has_ctts = 1;
         return 1;
     }
@@ -2163,9 +2233,12 @@ static int mp4_parse_sample_table(const uint8_t* data, size_t length,
         size_t width = type == UINT32_C(0x7374636f) ? 4u : 8u;
         if (length < 8u || tables->has_stco ||
             !mp4_table_count(data, length, &count) || count == 0u ||
-            count > RIN_MEDIA_DEMUX_MAX_PACKETS ||
+            count > tables->sample_limit ||
             (size_t)count > (length - 8u) / width)
             return -1;
+        tables->chunk_offsets =
+            (uint64_t*)malloc((size_t)count * sizeof(uint64_t));
+        if (!tables->chunk_offsets) return -1;
         for (index = 0u; index < count; ++index) {
             tables->chunk_offsets[index] = width == 4u ?
                 (uint64_t)read_be32(data + 8u + index * width) :
@@ -2178,16 +2251,22 @@ static int mp4_parse_sample_table(const uint8_t* data, size_t length,
     if (type == UINT32_C(0x73747373)) { /* stss */
         if (length < 8u || tables->has_stss ||
             !mp4_table_count(data, length, &count) || count == 0u ||
-            count > RIN_MEDIA_DEMUX_MAX_PACKETS ||
+            count > tables->sample_limit ||
             (size_t)count > (length - 8u) / 4u)
             return -1;
-        memset(tables->sync_samples, 0, sizeof(tables->sync_samples));
+        tables->sync_list =
+            (uint32_t*)malloc((size_t)count * sizeof(uint32_t));
+        if (!tables->sync_list) return -1;
         for (index = 0u; index < count; ++index) {
             uint32_t sample = read_be32(data + 8u + index * 4u);
-            if (sample == 0u || sample > RIN_MEDIA_DEMUX_MAX_PACKETS)
+            if (sample == 0u) {
+                free(tables->sync_list);
+                tables->sync_list = NULL;
                 return -1;
-            tables->sync_samples[sample - 1u] = 1u;
+            }
+            tables->sync_list[index] = sample;
         }
+        tables->sync_count = count;
         tables->has_stss = 1;
         return 1;
     }
@@ -2237,28 +2316,51 @@ static int mp4_stsc_for_chunk(const Mp4SampleTables* tables,
     return 0;
 }
 
+/* Packet sink for the stbl walk, shaped like the fragment sink:
+ * every sample is validated and counted in `total`; only the
+ * window [first, first + RIN_MEDIA_DEMUX_MAX_PACKETS) is stored. */
+typedef struct Mp4StblSink {
+    RinMediaDemuxPacketTableV1* table;
+    uint32_t first;
+    uint32_t total;
+} Mp4StblSink;
+
 static int mp4_index_track(const uint8_t* data, size_t source_bytes,
                            const RinMediaDemuxTrackV1* track,
                            const Mp4SampleTables* tables,
-                           RinMediaDemuxPacketTableV1* output)
+                           Mp4StblSink* sink)
 {
     uint32_t chunk;
     uint32_t sample = 0u;
     uint64_t dts = 0u;
-    if (!data || !track || !tables || !output || !tables->has_stsz ||
+    uint8_t* sync_samples = NULL;
+    int ok = 0;
+    if (!data || !track || !tables || !sink || !sink->table ||
+        !tables->has_stsz ||
         !tables->has_stts || !tables->has_stco || !tables->has_stsc ||
-        tables->sample_count == 0u || tables->sample_count >
-            RIN_MEDIA_DEMUX_MAX_PACKETS)
+        tables->sample_count == 0u)
         return 0;
+    if (tables->has_stss) {
+        uint32_t i;
+        sync_samples = (uint8_t*)calloc(tables->sample_count, 1u);
+        if (!sync_samples) return 0;
+        for (i = 0u; i < tables->sync_count; ++i) {
+            if (tables->sync_list[i] > tables->sample_count) {
+                free(sync_samples);
+                return 0;
+            }
+            sync_samples[tables->sync_list[i] - 1u] = 1u;
+        }
+    }
     /* ctts is optional; the zero-filled offsets mean PTS equals DTS. */
     for (chunk = 1u; chunk <= tables->chunk_count; ++chunk) {
         uint32_t samples_per_chunk;
         uint32_t item;
         uint64_t byte_offset = tables->chunk_offsets[chunk - 1u];
-        if (!mp4_stsc_for_chunk(tables, chunk, &samples_per_chunk)) return 0;
+        if (!mp4_stsc_for_chunk(tables, chunk, &samples_per_chunk)) goto done;
         if (sample > tables->sample_count ||
             samples_per_chunk > tables->sample_count - sample)
-            return 0;
+            goto done;
         for (item = 0u; item < samples_per_chunk &&
                        sample < tables->sample_count; ++item, ++sample) {
             uint32_t size = tables->sample_size != 0u ? tables->sample_size :
@@ -2273,9 +2375,7 @@ static int mp4_index_track(const uint8_t* data, size_t source_bytes,
                     (uint64_t)(-composition) > dts) ||
                 (composition >= 0 && UINT64_MAX - dts <
                     (uint64_t)composition))
-                return 0;
-            if (output->packet_count >= RIN_MEDIA_DEMUX_MAX_PACKETS)
-                return 0;
+                goto done;
             memset(&packet, 0, sizeof(packet));
             packet.byte_offset = byte_offset;
             packet.byte_size = size;
@@ -2283,19 +2383,25 @@ static int mp4_index_track(const uint8_t* data, size_t source_bytes,
             packet.timestamp_ticks = composition < 0 ?
                 dts - (uint64_t)(-composition) : dts + (uint64_t)composition;
             packet.duration_ticks = duration;
-            packet.flags = tables->has_stss ? tables->sync_samples[sample] ?
+            packet.flags = tables->has_stss ? sync_samples[sample] ?
                 RIN_MEDIA_DEMUX_PACKET_KEYFRAME : 0u :
                 RIN_MEDIA_DEMUX_PACKET_KEYFRAME;
-            output->packets[output->packet_count++] = packet;
-            if (UINT64_MAX - byte_offset < size) return 0;
+            if (sink->total >= sink->first &&
+                sink->table->packet_count < RIN_MEDIA_DEMUX_MAX_PACKETS)
+                sink->table->packets[sink->table->packet_count++] = packet;
+            sink->total += 1u;
+            if (UINT64_MAX - byte_offset < size) goto done;
             byte_offset += size;
-            if (UINT64_MAX - dts < duration) return 0;
+            if (UINT64_MAX - dts < duration) goto done;
             dts += duration;
         }
         if (item != samples_per_chunk && sample != tables->sample_count)
-            return 0;
+            goto done;
     }
-    return sample == tables->sample_count;
+    ok = sample == tables->sample_count;
+done:
+    free(sync_samples);
+    return ok;
 }
 
 static int media_track_index(const RinMediaDemuxInfoV1* info, uint32_t track_id)
@@ -2938,10 +3044,16 @@ static void mp4_slice_table(RinMediaDemuxPacketTableV1* output,
 
 static int mp4_index_packets_stbl(const uint8_t* data, size_t source_bytes,
                                   const RinMediaDemuxInfoV1* info,
-                                  RinMediaDemuxPacketTableV1* output)
+                                  uint32_t first,
+                                  RinMediaDemuxPacketTableV1* output,
+                                  uint32_t* total_out)
 {
     size_t offset = 0u;
     int found = 0;
+    Mp4StblSink sink;
+    memset(&sink, 0, sizeof(sink));
+    sink.table = output;
+    sink.first = first;
     while (offset < source_bytes) {
         BoxView box;
         if (!iso_box(data, source_bytes, offset, &box)) return 0;
@@ -2952,6 +3064,7 @@ static int mp4_index_packets_stbl(const uint8_t* data, size_t source_bytes,
                 RinMediaDemuxTrackV1 track;
                 uint32_t seen_fields = 0u;
                 Mp4SampleTables tables;
+                int track_ok;
                 if (!iso_box(data, box.end, child, &track_box)) return 0;
                 if (track_box.type == UINT32_C(0x7472616b)) {
                     memset(&track, 0, sizeof(track));
@@ -2963,11 +3076,19 @@ static int mp4_index_packets_stbl(const uint8_t* data, size_t source_bytes,
                     if (media_track_index(info, track.track_id) < 0)
                         return 0;
                     memset(&tables, 0, sizeof(tables));
-                    if (!mp4_collect_sample_tables(data, track_box.payload,
-                                                   track_box.end, &tables, 0) ||
-                        !mp4_index_track(data, source_bytes, &track, &tables,
-                                         output))
-                        return 0;
+                    tables.sample_limit =
+                        source_bytes >
+                                RIN_MEDIA_DEMUX_MAX_INDEXED_PACKETS
+                            ? RIN_MEDIA_DEMUX_MAX_INDEXED_PACKETS
+                            : (uint32_t)source_bytes;
+                    track_ok =
+                        mp4_collect_sample_tables(data, track_box.payload,
+                                                  track_box.end, &tables,
+                                                  0) &&
+                        mp4_index_track(data, source_bytes, &track,
+                                        &tables, &sink);
+                    mp4_tables_free(&tables);
+                    if (!track_ok) return 0;
                     found = 1;
                 }
                 child = track_box.end;
@@ -2975,13 +3096,15 @@ static int mp4_index_packets_stbl(const uint8_t* data, size_t source_bytes,
         }
         offset = box.end;
     }
-    return found && output->packet_count != 0u;
+    if (!found || sink.total == 0u) return 0;
+    *total_out = sink.total;
+    return 1;
 }
 
 /* Fragment-aware MP4 indexing: locates the moov, and when it
  * carries an mvex the fragment walker produces the packets (with
- * the caller's window applied); otherwise the stbl indexer runs
- * and its whole-file table is sliced to the window. *total_out
+ * the caller's window applied); otherwise the stbl indexer walks
+ * its grown sample tables into the same windowed sink. *total_out
  * always receives the stream's total packet count on success. */
 static int mp4_index_internal(const uint8_t* data, size_t source_bytes,
                               const RinMediaDemuxInfoV1* info,
@@ -3026,11 +3149,8 @@ static int mp4_index_internal(const uint8_t* data, size_t source_bytes,
         *total_out = sink.total;
         return 1;
     }
-    if (!mp4_index_packets_stbl(data, source_bytes, info, output))
-        return 0;
-    *total_out = output->packet_count;
-    mp4_slice_table(output, first);
-    return 1;
+    return mp4_index_packets_stbl(data, source_bytes, info, first,
+                                  output, total_out);
 }
 
 static int webm_track_number(const uint8_t* data, size_t length,
