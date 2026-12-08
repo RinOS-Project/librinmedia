@@ -4,7 +4,8 @@
  *
  * Constrained subset (see rinmedia_h264_encode.h): Baseline profile,
  * 8-bit 4:2:0, Intra_16x16 and Intra_4x4 macroblocks, CAVLC entropy
- * coding, every picture an IDR picture. Written from the structure of ITU-T
+ * coding, IDR and P pictures, fixed-QP or frame-level rate control
+ * (see the rate-control section below). Written from the structure of ITU-T
  * H.264: SPS/PPS/slice syntax, the 4x4 integer transform and its
  * inverse, Hadamard DC transforms, intra prediction, and CAVLC
  * (Tables 9-5, 9-7, 9-8, 9-10 are the standard's normative values).
@@ -13,6 +14,7 @@
 
 #include "rinmedia_h264_encode.h"
 
+#include <math.h>
 #include <string.h>
 
 /* Quantization scaling factors (ITU-T H.264 8.5.11): category A is
@@ -2149,6 +2151,25 @@ static void h264_encode_mb_p(RinMediaH264EncoderV1* enc, H264Writer* w,
     }
 }
 
+/* The pic_init_qp every PPS carries. In fixed-QP mode it is the
+ * configured QP and slice_qp_delta is always 0, exactly as before
+ * rate control existed. In rate-control mode pic_init_qp is fixed
+ * at init (the initial QP estimate) for the whole stream, and each
+ * slice's slice_qp_delta carries that picture's chosen QP relative
+ * to it; the frame QP itself lives in enc->qp while the picture is
+ * coded, so every quantiser / lambda consumer follows it. */
+static uint32_t h264_pic_init_qp(const RinMediaH264EncoderV1* enc)
+{
+    return enc->rc_enabled ? enc->rc_pic_init_qp : enc->qp;
+}
+
+static int32_t h264_slice_qp_delta(const RinMediaH264EncoderV1* enc)
+{
+    return enc->rc_enabled
+               ? (int32_t)enc->qp - (int32_t)enc->rc_pic_init_qp
+               : 0;
+}
+
 /* Parameter sets and slice header */
 static void h264_write_sps(RinMediaH264EncoderV1* enc, H264Writer* w)
 {
@@ -2182,7 +2203,7 @@ static void h264_write_pps(RinMediaH264EncoderV1* enc, H264Writer* w)
     hw_ue(w, 0u);   /* num_ref_idx_l1_default_active_minus1 */
     hw_u(w, 0u, 1); /* weighted_pred_flag */
     hw_u(w, 0u, 2); /* weighted_bipred_idc */
-    hw_se(w, (int32_t)enc->qp - 26); /* pic_init_qp_minus26 */
+    hw_se(w, (int32_t)h264_pic_init_qp(enc) - 26); /* pic_init_qp */
     hw_se(w, 0);                     /* pic_init_qs_minus26 */
     hw_se(w, 0);                     /* chroma_qp_index_offset */
     hw_u(w, 1u, 1); /* deblocking_filter_control_present_flag */
@@ -2204,7 +2225,7 @@ static void h264_write_slice_header(RinMediaH264EncoderV1* enc,
     /* dec_ref_pic_marking (IDR): */
     hw_u(w, 0u, 1); /* no_output_of_prior_pics_flag */
     hw_u(w, 0u, 1); /* long_term_reference_flag */
-    hw_se(w, 0);    /* slice_qp_delta */
+    hw_se(w, h264_slice_qp_delta(enc)); /* slice_qp_delta */
     hw_ue(w, 1u);   /* disable_deblocking_filter_idc = 1: the decoder
                      * output is then exactly the encoder's
                      * reconstruction, which the tests rely on. */
@@ -2227,10 +2248,191 @@ static void h264_write_slice_header_p(RinMediaH264EncoderV1* enc,
      * reference (the no_output / long_term flags exist only in IDR
      * slice headers). */
     hw_u(w, 0u, 1); /* adaptive_ref_pic_marking_mode_flag = 0 */
-    hw_se(w, 0);    /* slice_qp_delta */
+    hw_se(w, h264_slice_qp_delta(enc)); /* slice_qp_delta */
     hw_ue(w, 1u);   /* disable_deblocking_filter_idc = 1, as in the
                      * I slices: decoder output == reconstruction */
-    (void)enc;
+}
+
+/* Rate control (frame-level, VBV-style)
+ *
+ * Model: a decoder buffer of rc_vbv_bits capacity fills at the
+ * target bitrate and drains by one picture per frame interval.
+ * The level is tracked with the ACTUAL emitted bits of every
+ * picture (counted exactly by the two-pass writer), never with
+ * estimates; estimates only steer the QP choice. Level invariant:
+ * 0 <= level <= capacity, maintained by clamping; bits discarded
+ * by the clamp accumulate in rc_clamped_bits and surface in the
+ * stats, so a stream that overruns the model (a frame too large
+ * for the buffer even at max_qp, or too small at min_qp) is
+ * visible to the caller instead of silently absorbed.
+ *
+ * Per picture the controller works in the QP domain, not the
+ * bits domain (a budget-first controller was measured first and
+ * rejected: forcing each picture to a bit budget starves intra
+ * pictures relative to the fixed-QP allocation at the same total
+ * rate and cost 0.5-1.4 dB across the test sequences):
+ *   1. an equilibrium QP is solved from per-type complexity
+ *      estimates X = bits * 2^(qp/6) (bits halve per +6 QP in this
+ *      quantiser family), tracked separately for intra and inter
+ *      pictures from measured pictures (exponential blend 0.6 new
+ *      / 0.4 old; replaced outright after a scene cut, whose
+ *      content the old estimate does not describe). The
+ *      equilibrium is the constant-QP point where the GOP's
+ *      average picture cost equals one frame interval of target
+ *      bits, with inter pictures priced 2 QP coarser than intra
+ *      pictures -- so the I:P bit ratio stays the one the content
+ *      itself dictates at a shared QP, as in fixed-QP coding.
+ *      Before any inter measurement exists, X_inter seeds at
+ *      X_intra / 6 (the conservative end of the 6-10x I:P ratio
+ *      measured on this encoder's content); before any
+ *      measurement at all, X seeds at ~1.0 bit/pixel at QP 28.
+ *      The intra side of the equation uses the effective GOP
+ *      length (pictures since the last IDR, capped by the
+ *      configured interval), so a scene-cut storm is priced as
+ *      the all-intra stream it is.
+ *   2. the equilibrium is solved against a buffer-corrected
+ *      average bitrate (the level's deviation from half capacity
+ *      repaid at 35% per picture), which holds the long-run
+ *      average on target while leaving the GOP's internal
+ *      distribution to the QP-domain allocation.
+ *   3. the result is clamped against the previous picture's QP
+ *      (+-3 inter, +-6 IDR, +-10 scene-cut IDR), clamped to
+ *      [min_qp, max_qp], and finally passed through the buffer
+ *      guards, which override the step clamp: raise QP while the
+ *      predicted picture exceeds the bits the buffer will hold
+ *      (underflow guard), lower it while the predicted remainder
+ *      would exceed capacity (overflow guard).
+ *
+ * The chosen QP is applied by setting enc->qp for the duration of
+ * the picture (restored on failure), so quantisers, RD lambdas
+ * and motion estimation all follow it, and it reaches the stream
+ * as slice_qp_delta against the stream-fixed pic_init_qp. Rate
+ * control changes only QP choice; reconstruction rules are
+ * untouched, so decoder output still equals the encoder's
+ * reconstruction bit-for-bit. There is no lookahead and no
+ * MB-level adaptive QP in this model. */
+#define H264_RC_DEFAULT_MIN_QP 10u
+#define H264_RC_DEFAULT_MAX_QP 45u
+
+static double h264_rc_tpf(const RinMediaH264EncoderV1* enc)
+{
+    return (double)enc->rc_target_bitrate / (double)enc->rc_frame_rate;
+}
+
+static double h264_rc_seed_x(const RinMediaH264EncoderV1* enc)
+{
+    return (double)enc->width * (double)enc->height *
+           pow(2.0, 28.0 / 6.0);
+}
+
+static double h264_rc_predict(double x, int qp)
+{
+    return x * pow(2.0, -(double)qp / 6.0);
+}
+
+static int h264_rc_choose_qp(RinMediaH264EncoderV1* enc, int keyframe,
+                             int scene_cut)
+{
+    double tpf = h264_rc_tpf(enc);
+    double cap = (double)enc->rc_vbv_bits;
+    double avail = enc->rc_buffer_level + tpf;
+    uint32_t gop = enc->idr_interval >= 2u ? enc->idr_interval : 1u;
+    double xi = (enc->rc_x_valid & 1u) ? enc->rc_x_intra
+                                       : h264_rc_seed_x(enc);
+    double xp = (enc->rc_x_valid & 2u)
+                    ? enc->rc_x_inter
+                    : xi / 6.0; /* conservative end of the measured
+                                 * 6-10x I:P complexity ratio */
+    double x_frame = keyframe ? xi : xp;
+    /* The equilibrium is solved against a buffer-corrected
+     * average: the level's deviation from half capacity is repaid
+     * at 35% per picture, so a surplus or deficit drains in a few
+     * pictures instead of accumulating. This corrects the GOP
+     * AVERAGE only; the distribution across the GOP stays the
+     * QP-domain allocation, unlike a per-picture bit budget. */
+    double avg = tpf + (enc->rc_buffer_level - 0.5 * cap) * 0.35;
+    if (avg < 0.25 * tpf) avg = 0.25 * tpf;
+    double q;
+    if (gop == 1u) {
+        q = 6.0 * log2(x_frame / avg);
+    } else {
+        /* Equilibrium QP: the constant-QP point at which the
+         * GOP's average picture cost equals one frame interval of
+         * target bits, with inter pictures priced 2 QP coarser
+         * than intra pictures. Both picture types solve the same
+         * equation, so the pair (q, q + 2) is consistent. The
+         * intra side uses the effective GOP length -- pictures
+         * since the last IDR, capped by the configured interval --
+         * so a scene-cut storm (an IDR every picture) is priced
+         * as the all-intra stream it is, not as a 30-picture GOP. */
+        double g = (double)gop;
+        if (keyframe) {
+            uint32_t eff = enc->rc_idr_credit + 1u;
+            if (eff < gop) g = (double)eff;
+            q = 6.0 * log2((xi + (g - 1.0) * xp * pow(2.0, -2.0 / 6.0)) /
+                           (g * avg));
+        } else {
+            q = 6.0 * log2((xi * pow(2.0, 2.0 / 6.0) + (g - 1.0) * xp) /
+                           (g * avg)) +
+                2.0;
+        }
+    }
+    {
+        int qp = (int)lround(q);
+        if (enc->rc_prev_qp >= 0) {
+            int lim = scene_cut ? 10 : keyframe ? 6 : 3;
+            if (qp > enc->rc_prev_qp + lim) qp = enc->rc_prev_qp + lim;
+            if (qp < enc->rc_prev_qp - lim) qp = enc->rc_prev_qp - lim;
+        }
+        if (qp < (int)enc->rc_min_qp) qp = (int)enc->rc_min_qp;
+        if (qp > (int)enc->rc_max_qp) qp = (int)enc->rc_max_qp;
+        /* Buffer guards override the step clamp: never promise a
+         * picture the buffer cannot hold, never leave it fuller
+         * than capacity. */
+        while (qp < (int)enc->rc_max_qp &&
+               h264_rc_predict(x_frame, qp) > avail)
+            ++qp;
+        while (qp > (int)enc->rc_min_qp &&
+               avail - h264_rc_predict(x_frame, qp) > cap)
+            --qp;
+        return qp;
+    }
+}
+
+static void h264_rc_update(RinMediaH264EncoderV1* enc, int keyframe,
+                           int scene_cut, uint32_t au_bytes, int qp_used)
+{
+    double actual = (double)au_bytes * 8.0;
+    double cap = (double)enc->rc_vbv_bits;
+    double level = enc->rc_buffer_level + h264_rc_tpf(enc) - actual;
+    double xm;
+    if (level < 0.0) {
+        enc->rc_clamped_bits += (uint64_t)(-level + 0.5);
+        level = 0.0;
+    } else if (level > cap) {
+        enc->rc_clamped_bits += (uint64_t)(level - cap + 0.5);
+        level = cap;
+    }
+    enc->rc_buffer_level = level;
+    xm = actual * pow(2.0, (double)qp_used / 6.0);
+    if (keyframe) {
+        if (scene_cut || !(enc->rc_x_valid & 1u))
+            enc->rc_x_intra = xm;
+        else
+            enc->rc_x_intra = 0.6 * xm + 0.4 * enc->rc_x_intra;
+        enc->rc_x_valid |= 1u;
+    } else {
+        if (!(enc->rc_x_valid & 2u))
+            enc->rc_x_inter = xm;
+        else
+            enc->rc_x_inter = 0.6 * xm + 0.4 * enc->rc_x_inter;
+        enc->rc_x_valid |= 2u;
+    }
+    enc->rc_prev_qp = qp_used;
+    if (keyframe)
+        enc->rc_idr_credit = 0;
+    else
+        enc->rc_idr_credit++;
 }
 
 /* Public API */
@@ -2252,8 +2454,27 @@ int rin_media_h264_encode_config_valid(
         return 0;
     /* Any IDR interval is meaningful: 0/1 = all-IDR, N >= 2 = P
      * pictures between IDRs (frame_num wraps at 16 either way). */
-    for (i = 0; i < sizeof(config->reserved1) / sizeof(uint32_t); ++i)
-        if (config->reserved1[i] != 0u) return 0;
+    if (config->target_bitrate == 0u) {
+        /* Rate control off: its parameters must all be at their
+         * defaults so an off config is unambiguous. */
+        if (config->frame_rate != 0u || config->vbv_buffer_bits != 0u ||
+            config->min_qp != 0u || config->max_qp != 0u)
+            return 0;
+    } else {
+        if (config->frame_rate == 0u || config->frame_rate > 1000u)
+            return 0;
+        if (config->vbv_buffer_bits != 0u &&
+            (config->vbv_buffer_bits < 8192u ||
+             config->vbv_buffer_bits >= (1u << 31)))
+            return 0;
+        if (!(config->min_qp == 0u && config->max_qp == 0u) &&
+            (config->max_qp == 0u ||
+             config->max_qp > RIN_MEDIA_H264_ENCODE_MAX_QP ||
+             config->min_qp > config->max_qp))
+            return 0;
+    }
+    for (i = 0; i < sizeof(config->reserved2) / sizeof(uint32_t); ++i)
+        if (config->reserved2[i] != 0u) return 0;
     return 1;
 }
 
@@ -2314,6 +2535,37 @@ int rin_media_h264_encode_init(
     encoder->idr_pic_id = 0u;
     encoder->intra_mode = config->intra_mode;
     encoder->idr_interval = config->idr_interval;
+    encoder->rc_prev_qp = -1;
+    if (config->target_bitrate != 0u) {
+        encoder->rc_enabled = 1u;
+        encoder->rc_target_bitrate = config->target_bitrate;
+        encoder->rc_frame_rate = config->frame_rate;
+        encoder->rc_vbv_bits = config->vbv_buffer_bits != 0u
+                                   ? config->vbv_buffer_bits
+                                   : config->target_bitrate;
+        encoder->rc_min_qp = config->max_qp == 0u
+                                 ? H264_RC_DEFAULT_MIN_QP
+                                 : config->min_qp;
+        encoder->rc_max_qp = config->max_qp == 0u
+                                 ? H264_RC_DEFAULT_MAX_QP
+                                 : config->max_qp;
+        /* The buffer starts half full: the first picture may draw
+         * on half a buffer of credit, and steady state is centred. */
+        encoder->rc_buffer_level = 0.5 * (double)encoder->rc_vbv_bits;
+        encoder->rc_idr_credit =
+            config->idr_interval >= 2u ? config->idr_interval - 1u : 0u;
+        /* pic_init_qp is fixed for the stream at the initial QP
+         * estimate: the seeded complexity priced at the first
+         * picture's budget. The first picture's own chosen QP is
+         * computed by the same formula, so its slice_qp_delta
+         * starts at (or near) zero. */
+        {
+            int q0 = h264_rc_choose_qp(encoder, 1, 0);
+            if (q0 < (int)encoder->rc_min_qp) q0 = (int)encoder->rc_min_qp;
+            if (q0 > (int)encoder->rc_max_qp) q0 = (int)encoder->rc_max_qp;
+            encoder->rc_pic_init_qp = (uint32_t)q0;
+        }
+    }
     encoder->scratch = scratch;
     encoder->scratch_bytes = scratch_bytes;
     p = scratch;
@@ -2370,6 +2622,7 @@ int rin_media_h264_encode_frame(
                                    encoder->stat_mb_skip};
         uint32_t saved_keyframe = encoder->last_keyframe;
         int keyframe = 1;
+        int scene_cut = 0;
         uint32_t frame_num = 0;
         if (encoder->idr_interval >= 2u && encoder->pic_count != 0u) {
             keyframe =
@@ -2388,8 +2641,10 @@ int rin_media_h264_encode_frame(
                         sad += (uint64_t)(d < 0 ? -d : d);
                     }
                 if (sad > 32ull * (uint64_t)encoder->width *
-                              (uint64_t)encoder->height)
+                              (uint64_t)encoder->height) {
                     keyframe = 1;
+                    scene_cut = 1;
+                }
             }
         }
         /* A caller-requested keyframe overrides the interval and
@@ -2399,6 +2654,23 @@ int rin_media_h264_encode_frame(
         if (encoder->force_keyframe) keyframe = 1;
         if (!keyframe)
             frame_num = (encoder->frame_num + 1u) & 15u;
+        /* Rate control picks this picture's QP before either pass
+         * (both passes must see the same QP); the pick is applied
+         * through enc->qp so every quantiser and lambda follows,
+         * and restored if the encode fails, keeping a failed call
+         * fully side-effect free. The controller state itself
+         * (buffer level, complexity, previous QP) advances only
+         * in the success commit below. */
+        {
+            uint32_t saved_qp = encoder->qp;
+            uint32_t saved_qpc = encoder->qp_chroma;
+            int frame_qp = (int)encoder->qp;
+            if (encoder->rc_enabled) {
+                frame_qp = h264_rc_choose_qp(encoder, keyframe,
+                                             scene_cut);
+                encoder->qp = (uint32_t)frame_qp;
+                encoder->qp_chroma = h264_chroma_qp[frame_qp];
+            }
         for (pass = 0; pass < 2; ++pass) {
             H264Writer w;
             uint32_t mbx, mby;
@@ -2443,6 +2715,11 @@ int rin_media_h264_encode_frame(
         encoder->pic_count++;
         encoder->last_keyframe = keyframe ? 1u : 0u;
         encoder->force_keyframe = 0u; /* request consumed */
+        encoder->stat_frame_bytes = (uint32_t)*bytes_written;
+        encoder->stat_frame_qp = (uint32_t)frame_qp;
+        if (encoder->rc_enabled)
+            h264_rc_update(encoder, keyframe, scene_cut,
+                           (uint32_t)*bytes_written, frame_qp);
         /* The picture just reconstructed becomes the reference for
          * the next one. */
         {
@@ -2463,7 +2740,10 @@ int rin_media_h264_encode_frame(
         encoder->stat_mb_inter = saved_stats[2];
         encoder->stat_mb_skip = saved_stats[3];
         encoder->last_keyframe = saved_keyframe;
+        encoder->qp = saved_qp;
+        encoder->qp_chroma = saved_qpc;
         return RIN_MEDIA_H264_ENCODE_OUTPUT_TOO_SMALL;
+        }
     }
 }
 
@@ -2496,5 +2776,20 @@ int rin_media_h264_encode_stats(const RinMediaH264EncoderV1* encoder,
     stats->mb_inter = encoder->stat_mb_inter;
     stats->mb_skip = encoder->stat_mb_skip;
     stats->keyframe = encoder->last_keyframe;
+    stats->last_frame_bytes = encoder->stat_frame_bytes;
+    stats->last_frame_qp = encoder->stat_frame_qp;
+    stats->rc_enabled = encoder->rc_enabled;
+    stats->rc_buffer_level_bits = 0;
+    stats->rc_buffer_capacity_bits = 0;
+    stats->rc_clamped_bits = 0;
+    if (encoder->rc_enabled) {
+        stats->rc_buffer_level_bits =
+            (int32_t)encoder->rc_buffer_level;
+        stats->rc_buffer_capacity_bits = encoder->rc_vbv_bits;
+        stats->rc_clamped_bits =
+            encoder->rc_clamped_bits > 0xffffffffull
+                ? 0xffffffffu
+                : (uint32_t)encoder->rc_clamped_bits;
+    }
     return RIN_MEDIA_H264_ENCODE_OK;
 }

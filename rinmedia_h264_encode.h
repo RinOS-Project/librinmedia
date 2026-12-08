@@ -57,7 +57,9 @@ typedef struct RinMediaH264EncodeConfigV1 {
     uint16_t reserved0;
     uint32_t width;   /* pixels, multiple of 16 */
     uint32_t height;  /* pixels, multiple of 16 */
-    uint32_t qp;      /* 0..51, fixed for the stream */
+    uint32_t qp;      /* 0..51, fixed for the stream in fixed-QP
+                       * mode; ignored (but still range-checked)
+                       * when rate control is enabled below */
     /* Formerly reserved1[0]: intra prediction policy for I pictures
      * (and for intra macroblocks inside P pictures); one of the
      * RIN_MEDIA_H264_INTRA_* values. */
@@ -68,7 +70,37 @@ typedef struct RinMediaH264EncodeConfigV1 {
      * plus an IDR forced by the scene-cut rule documented in
      * rinmedia_h264_encode.c. */
     uint32_t idr_interval;
-    uint32_t reserved1[2]; /* must be zero */
+    /* Formerly reserved1[0] of the tail pair: rate-control target
+     * bitrate in bits per second. 0 (the default) disables rate
+     * control: the stream is encoded at the fixed qp above and the
+     * output is bit-identical to the pre-rate-control encoder.
+     * Nonzero enables the frame-level rate control documented in
+     * rinmedia_h264_encode.c (VBV-style buffer model, per-frame QP
+     * carried by slice_qp_delta; frame-level only, no MB-level
+     * adaptive QP and no lookahead). */
+    uint32_t target_bitrate;
+    /* Formerly reserved1[1] of the tail pair: stream frame rate in
+     * pictures per second (1..1000). Required when target_bitrate
+     * is nonzero (the rate model works in bits per frame interval);
+     * must be 0 when target_bitrate is 0. Callers with a rational
+     * rate (e.g. 30000/1001) round to the nearest integer; the
+     * induced rate error is far below the controller's tolerance. */
+    uint32_t frame_rate;
+    /* Appended rate-control parameters (the struct_size field
+     * covers these). All are consulted only when target_bitrate
+     * is nonzero, and all must be 0 when it is 0. */
+    /* VBV buffer capacity in bits. 0 selects the default: one
+     * second of target bits (target_bitrate bits). */
+    uint32_t vbv_buffer_bits;
+    /* Frame QP bounds for rate control. min_qp == max_qp == 0
+     * selects the defaults 10 and 45: below 10 this CAVLC subset
+     * spends large bit counts for negligible distortion gain, and
+     * above 45 the quantiser step (doubling every 6 QP) makes
+     * picture quality collapse faster than the buffer can reward.
+     * Otherwise 0 <= min_qp <= max_qp <= 51 with max_qp >= 1. */
+    uint32_t min_qp;
+    uint32_t max_qp;
+    uint32_t reserved2[3]; /* must be zero */
 } RinMediaH264EncodeConfigV1;
 
 /* Per-stream statistics of the most recent successfully encoded
@@ -81,6 +113,22 @@ typedef struct RinMediaH264EncodeStatsV1 {
     uint32_t mb_inter;  /* P_L0_16x16 macroblocks */
     uint32_t mb_skip;   /* P_Skip macroblocks */
     uint32_t keyframe;  /* the picture was an IDR */
+    /* Appended (the struct_size field covers these): the most
+     * recent picture's emitted size and the QP it was coded at
+     * (the configured fixed QP when rate control is off), and the
+     * rate-control buffer state after that picture. The buffer
+     * level is the model's decoder-buffer fullness in bits,
+     * clamped to [0, rc_buffer_capacity_bits]; rc_clamped_bits is
+     * the cumulative number of bits the clamping has discarded
+     * (nonzero means actual frames overran the model: an underflow
+     * or overflow the QP bounds could not prevent). All rc_*
+     * fields are 0 when rate control is off. */
+    uint32_t last_frame_bytes;
+    uint32_t last_frame_qp;
+    int32_t rc_buffer_level_bits;
+    uint32_t rc_buffer_capacity_bits;
+    uint32_t rc_clamped_bits; /* saturates at UINT32_MAX */
+    uint32_t rc_enabled;
 } RinMediaH264EncodeStatsV1;
 
 /* Encoder state. The reconstruction frame and per-block coefficient
@@ -130,6 +178,35 @@ typedef struct RinMediaH264EncoderV1 {
      * rin_media_h264_encode_request_keyframe). Set by the request,
      * consumed by the next successfully encoded picture. */
     uint32_t force_keyframe;
+    /* Appended: rate-control state (zero when rate control is
+     * off). The buffer level and complexity estimates are doubles:
+     * the controller's arithmetic is exact integer wherever the
+     * bitstream is concerned (emitted bits are counted, never
+     * estimated), and the doubles only steer QP choice, which is
+     * itself written into the stream, so output bytes are a
+     * deterministic function of the input on any IEEE-754 host. */
+    uint32_t rc_enabled;
+    uint32_t rc_target_bitrate;
+    uint32_t rc_frame_rate;
+    uint32_t rc_vbv_bits;      /* resolved capacity (never 0 on) */
+    uint32_t rc_min_qp;
+    uint32_t rc_max_qp;
+    uint32_t rc_pic_init_qp;   /* pic_init_qp for the whole stream
+                                * in rate-control mode */
+    int32_t rc_prev_qp;        /* QP of the last coded picture,
+                                * -1 before the first */
+    uint32_t rc_x_valid;       /* bit 0: intra estimate, bit 1:
+                                * inter estimate */
+    uint32_t rc_idr_credit;    /* pictures since the last IDR
+                                * (the effective GOP length's
+                                * basis for intra pricing) */
+    uint32_t stat_frame_bytes; /* last picture's access-unit size */
+    uint32_t stat_frame_qp;    /* last picture's QP */
+    uint32_t rc_pad;
+    double rc_buffer_level;    /* bits, in [0, rc_vbv_bits] */
+    double rc_x_intra;         /* complexity: bits * 2^(qp/6) */
+    double rc_x_inter;
+    uint64_t rc_clamped_bits;  /* cumulative clamping discards */
 } RinMediaH264EncoderV1;
 
 int rin_media_h264_encode_config_valid(

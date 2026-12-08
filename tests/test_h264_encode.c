@@ -82,7 +82,21 @@ int main(void)
     cfg = make_config(1936, 64, 28); /* beyond the subset limit */
     CHECK(rin_media_h264_encode_config_valid(&cfg) == 0);
     cfg = make_config(64, 64, 28);
-    cfg.reserved1[0] = 1; /* reserved fields must be zero */
+    cfg.reserved2[0] = 1; /* reserved fields must be zero */
+    CHECK(rin_media_h264_encode_config_valid(&cfg) == 0);
+    /* Rate-control parameters are all-or-nothing: a bitrate
+     * without a frame rate is invalid, as are RC parameters with
+     * the bitrate off. */
+    cfg = make_config(64, 64, 28);
+    cfg.target_bitrate = 400000;
+    CHECK(rin_media_h264_encode_config_valid(&cfg) == 0);
+    cfg.frame_rate = 30;
+    CHECK(rin_media_h264_encode_config_valid(&cfg) == 1);
+    cfg.min_qp = 40;
+    cfg.max_qp = 20; /* min above max */
+    CHECK(rin_media_h264_encode_config_valid(&cfg) == 0);
+    cfg = make_config(64, 64, 28);
+    cfg.frame_rate = 30; /* frame rate with no bitrate */
     CHECK(rin_media_h264_encode_config_valid(&cfg) == 0);
     cfg = make_config(64, 64, 28);
     cfg.intra_mode = 3; /* only 0 (auto), 1 (force 16x16), 2 (force

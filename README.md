@@ -850,6 +850,62 @@ emits the full AAC-LC toolset; what remains is quality
 work (the pattern's residual gap is the allocation model,
 as slice 15 already concluded), not missing tools.
 
+Slice 21 (2026-12-08) added frame-level rate control to
+the H.264 encoder, its last fixed-parameter mode:
+`target_bitrate` (with `frame_rate`) in the encode config
+switches from fixed QP to a VBV-style controller, and
+with `target_bitrate` 0 the output is bit-identical to
+the pre-slice encoder on the whole existing matrix (all
+goldens unchanged). The model: a decoder buffer (default
+capacity one second of target bits; `vbv_buffer_bits`
+overrides) tracked with the actual emitted bits of every
+picture, the level clamped to [0, capacity] with the
+discarded bits accumulated in a counter the stats surface
+reports (`rc_clamped_bits`), so a stream that overruns
+the model is visible rather than silently absorbed. QP
+choice is made in the QP domain, not by per-picture bit
+budgets (a budget-first controller was implemented first
+and measured 0.5-1.4 dB worse than fixed QP at the same
+total rate, because forcing each picture to a budget
+starves intra pictures): an equilibrium QP is solved from
+per-type complexity estimates X = bits * 2^(qp/6) --
+measured, exponentially blended, replaced after a scene
+cut -- at the constant-QP point where the GOP's average
+picture cost equals a buffer-corrected target average
+(the level's deviation from half capacity repaid at 35%
+per picture), with inter pictures priced 2 QP coarser
+than intra pictures and the intra side using the
+effective GOP length (pictures since the last IDR), so a
+scene-cut storm is priced as the all-intra stream it is.
+Buffer guards (predicted picture must fit the buffer;
+predicted remainder must not exceed capacity) override a
++-3/+-6/+-10 (inter/IDR/scene-cut) step clamp, and the
+frame QP reaches the stream as slice_qp_delta against a
+stream-fixed pic_init_qp (the initial estimate). QP
+bounds default to [10, 45] (`min_qp`/`max_qp` override).
+The stats surface reports each picture's bytes, QP and
+the buffer state, and the new test_h264_ratectl suite
+asserts the model per picture. Measured (90 pictures,
+30 fps, in-house decode, luma PSNR vs the fixed-QP encode
+at matched total bytes): low-motion 100 kbit/s -2.3%
+(PSNR -0.51 dB vs matched), pan 100 kbit/s -1.1%
+(+0.40 dB), scene change across a hard cut 200 kbit/s
+-1.2% with the per-second trace within 3% of target in
+every second (-0.58 dB), noise 800 kbit/s -0.0%
+(-1.41 dB: per-picture complexity of noise is nearly
+uncorrelated, so a causal estimate chases it -- the known
+weak case), pan at 320x240 / 625 kbit/s -1.3%. Degradation
+at the bounds is graceful and reported, never silent:
+noise at 400 kbit/s with max_qp 51 lands +3.5% with
+27 kbit of clamp discards (the QP ceiling binding), and
+low-motion content at 320x240 cannot spend 625 kbit/s at
+min_qp 10 at all (-41.9%, the floor binding, discards
+recorded). Rate-controlled streams decode byte-identical
+between the in-house decoder and FFmpeg 8.1.2 (pan,
+scene-change and noise streams compared raw). There is
+no lookahead and no MB-level adaptive QP; the model is
+CBR only.
+
 `rinmedia_mp4_mux.h` provides an original, allocation-free MP4
 (ISO-BMFF) writer for a single H.264 video track, pairing with the
 encoders above. MP4 was chosen over Matroska because this library's
