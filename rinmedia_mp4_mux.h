@@ -80,15 +80,54 @@ extern "C" {
  * muxer and never get an edit list. This library's own reader
  * surfaces the offset as the track's initial_offset_ticks.
  *
- * The muxer is allocation-free and failure-atomic, in the same style
- * as the rest of this library: the sample table and parameter sets
- * live in caller-owned scratch, converted samples are appended by the
- * caller to its own media blob in call order, and finish() assembles
- * ftyp + mdat + moov into a caller-owned output span only after every
- * size is known. On any error the output parameters are cleared and
- * the muxer state is unchanged, so the caller may retry. */
+ * The muxer is failure-atomic, in the same style as the rest of
+ * this library: the parameter sets and the first
+ * RIN_MEDIA_MP4_MUX_MAX_SAMPLES (audio: MAX_AUDIO_SAMPLES) sample
+ * table entries per track live in caller-owned scratch, converted
+ * samples are appended by the caller to its own media blob in call
+ * order, and finish() assembles ftyp + mdat + moov into a
+ * caller-owned output span only after every size is known. On any
+ * error the output parameters are cleared and the muxer state is
+ * unchanged, so the caller may retry.
+ *
+ * Sample storage beyond the scratch capacity (slice 25): the
+ * 256-entry scratch tables were the muxer's hard per-track limit
+ * until slice 25. Entries past the scratch capacity now live in a
+ * muxer-owned heap block that grows by doubling (9 bytes per video
+ * sample: size + duration + keyframe flag; 8 bytes per audio
+ * sample: size + duration). Growth happens only when an add call
+ * actually crosses the scratch capacity, is invisible in the
+ * output (files at or under the old cap are byte-identical to the
+ * pre-slice-25 muxer), and failing to grow leaves the muxer
+ * unchanged (RIN_MEDIA_MP4_MUX_NO_MEMORY). The grown blocks are
+ * released by rin_media_mp4_mux_dispose() or by re-initialising
+ * the muxer. The remaining hard ceiling is
+ * RIN_MEDIA_MP4_MUX_SAMPLE_LIMIT samples per track — four orders
+ * of magnitude above the old cap, reported as
+ * RIN_MEDIA_MP4_MUX_LIMIT, never a silent truncation.
+ *
+ * Memory honesty: the regular muxer assembles the whole file in
+ * memory by design. Expected memory is the caller's payload blobs
+ * (the sum of the sample bytes, once) plus the output span (the
+ * whole file size, once) plus per-sample metadata (the fixed
+ * ~5 KiB scratch, plus 9/8 bytes per sample past 256 per track in
+ * the grown blocks). Long-form or streaming recordings should use
+ * the fragmented mode below, which needs neither the payload blob
+ * nor the output span.
+ *
+ * Chunk offsets: each track's single chunk is described by 'stco'
+ * while its file offset fits 32 bits and by 'co64' when it does
+ * not (rin_media_mp4_mux_chunk_needs_co64() is the exact rule;
+ * with the per-track payload bounds finish() enforces, the co64
+ * case is reachable only in a narrow band near 4 GiB of video
+ * payload, so it is covered by the decision logic and its unit
+ * tests, not by a >4 GiB end-to-end file). */
 #define RIN_MEDIA_MP4_MUX_MAX_SAMPLES 256u
 #define RIN_MEDIA_MP4_MUX_MAX_AUDIO_SAMPLES 256u
+/* Hard per-track sample ceiling (slice 25): adds past this count
+ * fail with RIN_MEDIA_MP4_MUX_LIMIT. 2^24 samples is ~6.5 days of
+ * 30 fps video or ~47 hours of 1024-sample AAC frames per track. */
+#define RIN_MEDIA_MP4_MUX_SAMPLE_LIMIT 16777216u
 #define RIN_MEDIA_MP4_MUX_MAX_SPS_BYTES 512u
 #define RIN_MEDIA_MP4_MUX_MAX_PPS_BYTES 256u
 
@@ -98,7 +137,10 @@ enum {
     RIN_MEDIA_MP4_MUX_UNSUPPORTED = -2,
     RIN_MEDIA_MP4_MUX_OUTPUT_TOO_SMALL = -3,
     RIN_MEDIA_MP4_MUX_WRITE_FAILED = -4,
-    RIN_MEDIA_MP4_MUX_LIMIT = -5
+    RIN_MEDIA_MP4_MUX_LIMIT = -5,
+    /* Appended (slice 25): growing the sample storage past the
+     * scratch capacity failed; the muxer is unchanged. */
+    RIN_MEDIA_MP4_MUX_NO_MEMORY = -6
 };
 
 enum {
@@ -172,6 +214,18 @@ typedef struct RinMediaMp4MuxV1 {
                                  * tfdt base of the next video traf */
     uint64_t frag_audio_total_ticks; /* same for the audio track */
     uint32_t frag_reserved[4];
+    /* Grown sample storage (appended, slice 25; all zero until an
+     * add call crosses the scratch capacity of that track). Each
+     * block holds, for entries past the scratch capacity: sample
+     * sizes (capacity * 4 bytes), then sample durations
+     * (capacity * 4 bytes), then — video only — keyframe flags
+     * (capacity bytes). Owned by the muxer; released by
+     * rin_media_mp4_mux_dispose() or by re-initialising. */
+    uint8_t* ext_video;
+    uint32_t ext_video_capacity; /* entries past the scratch cap */
+    uint8_t* ext_audio;
+    uint32_t ext_audio_capacity; /* entries past the scratch cap */
+    uint32_t reserved3[4];
 } RinMediaMp4MuxV1;
 
 enum {
@@ -214,9 +268,24 @@ int rin_media_mp4_mux_aac_config_valid(
     const RinMediaMp4MuxAacConfigV1* config);
 
 /* Bytes of caller-owned scratch the muxer needs for this config, or 0
- * when the config is invalid. The scratch covers both the video and
- * the (optional) audio sample tables. */
+ * when the config is invalid. The scratch covers the parameter sets
+ * and the first RIN_MEDIA_MP4_MUX_MAX_SAMPLES /
+ * RIN_MEDIA_MP4_MUX_MAX_AUDIO_SAMPLES sample-table entries per
+ * track; entries past that grow on the heap (see the header note). */
 size_t rin_media_mp4_mux_scratch_size(const RinMediaMp4MuxConfigV1* config);
+
+/* Release the grown sample storage a muxer allocated past its
+ * scratch capacity (slice 25) and mark the muxer not ready. Safe
+ * on a muxer that never grew (a no-op beyond clearing `ready`) and
+ * on a zeroed muxer. Callers that create many muxers should dispose
+ * each one when done; re-initialising a muxer also releases the
+ * previous grown storage. */
+void rin_media_mp4_mux_dispose(RinMediaMp4MuxV1* mux);
+
+/* The muxer's chunk-offset width rule: 1 when a chunk starting at
+ * `chunk_offset` needs a 64-bit 'co64' entry, 0 when a 32-bit
+ * 'stco' entry suffices. */
+int rin_media_mp4_mux_chunk_needs_co64(uint64_t chunk_offset);
 
 int rin_media_mp4_mux_init(RinMediaMp4MuxV1* mux,
                            const RinMediaMp4MuxConfigV1* config,
@@ -333,9 +402,9 @@ int rin_media_mp4_mux_finish_av(RinMediaMp4MuxV1* mux,
  * has no final size).
  *
  * Sample flow is unchanged: the caller adds samples with the same
- * add_* functions (the per-fragment sample cap is the existing
- * RIN_MEDIA_MP4_MUX_MAX_SAMPLES per track — the tables now describe
- * one fragment, not the whole stream) and appends the converted
+ * add_* functions (the per-fragment sample storage is the shared
+ * scratch + grown storage described at the top of this header —
+ * the tables describe one fragment, not the whole stream) and appends the converted
  * samples to its per-fragment blobs in call order. The header must
  * be written after the first access unit (it carries the avcC) and
  * before the first fragment.

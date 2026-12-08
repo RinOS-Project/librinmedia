@@ -212,7 +212,7 @@ int main(int argc, char** argv)
         CHECK(mux.total_sample_bytes == blob_size);
     }
 
-    /* --- sample-count limit --- */
+    /* --- crossing the old sample-count cap (slice 25) --- */
     {
         RinMediaMp4MuxV1 limited;
         static uint8_t limited_scratch[8192];
@@ -227,24 +227,29 @@ int main(int argc, char** argv)
                                           0x88, 0x84};
         size_t ss = 0;
         int j;
-        /* The hand-made SPS is only a table filler for the limit
-         * check; the muxer treats parameter sets as opaque bytes. */
+        /* The hand-made SPS is only a table filler; the muxer
+         * treats parameter sets as opaque bytes. Until slice 25
+         * the (MAX_SAMPLES + 1)-th add failed with LIMIT; the
+         * storage now grows past the scratch capacity instead.
+         * The remaining SAMPLE_LIMIT ceiling is exercised in
+         * test_mp4_long.c by seeding the public counters. */
         CHECK(rin_media_mp4_mux_init(&limited, &cfg, limited_scratch,
                                      sizeof limited_scratch) ==
               RIN_MEDIA_MP4_MUX_OK);
-        for (j = 0; j < (int)RIN_MEDIA_MP4_MUX_MAX_SAMPLES; ++j) {
+        for (j = 0; j < (int)RIN_MEDIA_MP4_MUX_MAX_SAMPLES + 8; ++j) {
             rc = rin_media_mp4_mux_add_access_unit(
                 &limited, tiny_au, sizeof tiny_au, 1u,
                 RIN_MEDIA_MP4_MUX_SAMPLE_KEYFRAME, sample_buf,
                 sizeof sample_buf, &ss);
             if (rc != RIN_MEDIA_MP4_MUX_OK) break;
         }
-        CHECK(j == (int)RIN_MEDIA_MP4_MUX_MAX_SAMPLES);
-        rc = rin_media_mp4_mux_add_access_unit(
-            &limited, tiny_au, sizeof tiny_au, 1u,
-            RIN_MEDIA_MP4_MUX_SAMPLE_KEYFRAME, sample_buf,
-            sizeof sample_buf, &ss);
-        CHECK(rc == RIN_MEDIA_MP4_MUX_LIMIT);
+        CHECK(j == (int)RIN_MEDIA_MP4_MUX_MAX_SAMPLES + 8);
+        CHECK(limited.sample_count ==
+              RIN_MEDIA_MP4_MUX_MAX_SAMPLES + 8u);
+        CHECK(limited.ext_video != NULL);
+        rin_media_mp4_mux_dispose(&limited);
+        CHECK(limited.ext_video == NULL);
+        CHECK(limited.ready == 0u);
     }
 
     /* --- finish contract --- */
