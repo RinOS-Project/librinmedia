@@ -3016,9 +3016,32 @@ static double frame_error(const RinMediaAacEncoderV1* enc,
  * synthesis over its region (zero state at the region start,
  * the end clamped by max_sfb and the standard's per-rate TNS
  * band limit, exactly as the decoder clamps it), and sum the
- * squared error against the original spectra. A PNS band
- * contributes twice its original band energy (the decoder's
- * independent realisation), the model frame_error uses.
+ * squared error against the original spectra. A PNS band on
+ * an unshaped candidate contributes twice its original band
+ * energy (the decoder's independent realisation), the model
+ * frame_error uses. On a TNS-shaped candidate that charge is
+ * wrong, and measurably so: the decoder generates the band's
+ * noise in the transmitted (shaped) domain -- total energy
+ * 2^((nrg - 64) / 2) in this domain, spread evenly over the
+ * band's coefficients -- and the all-pole synthesis filter
+ * then amplifies it by its own power gain, ringing it over
+ * the rest of the region. The flat 2x charge prices that
+ * noise as if it had been generated in the original domain
+ * at the original energy with unit gain. On the sawtooth
+ * pattern at 32 kbit/s per channel mono the shaped
+ * candidate's PNS bands sit inside its TNS region, the true
+ * post-synthesis noise cost is about 2.7 times the flat
+ * charge, and the finished-candidate comparison keeps the
+ * shaped candidate on every admitted frame for a net
+ * 1.05 dB loss against the TNS-off stream (the unshaped
+ * candidate's charge is honest: no filter, and its noise
+ * energy is its own band energy). A shaped candidate's PNS
+ * band is therefore charged exactly: the base error against
+ * the synthesised reconstruction over the band, plus, per
+ * coefficient, the transmitted noise energy per coefficient
+ * times the synthesis filter's impulse-response tail energy
+ * from that coefficient to the region end (1 outside the
+ * region, where the decoder applies no filter).
  *
  * Neither candidate's own spectral domain predicts this
  * number: on the dense sawtooth pattern the shaped allocation's
@@ -3090,7 +3113,11 @@ static double decoded_error_long(const RinMediaAacEncoderV1* enc,
     for (ch = 0u; ch < enc->channels; ++ch) {
         const AacChannelPlan* plan = &plans[ch];
         double e = 0.0;
-        if (tns[ch].present && tns[ch].win[0].order > 0) {
+        int have_filter = tns[ch].present &&
+                          tns[ch].win[0].order > 0;
+        int reg_start = 0, reg_end = 0;
+        double tail[1024];
+        if (have_filter) {
             const AacTnsFilterPlan* f = &tns[ch].win[0];
             double par[AAC_TNS_ORDER_LONG];
             double lpc[AAC_TNS_ORDER_LONG];
@@ -3111,13 +3138,61 @@ static double decoded_error_long(const RinMediaAacEncoderV1* enc,
                     acc -= lpc[j - 1] * recon[ch][i - j];
                 recon[ch][i] = acc;
             }
+            /* The synthesis filter's impulse response over the
+             * region and its cumulative energy: tail[m] is the
+             * energy a unit impulse injected m coefficients
+             * before the region end deposits inside the region
+             * (see the PNS charge in the band loop below). */
+            {
+                double h[1024];
+                int rlen = end - start;
+                int m, l;
+                h[0] = 1.0;
+                for (m = 1; m < rlen; ++m) {
+                    double acc = 0.0;
+                    int up = m < f->order ? m : f->order;
+                    for (l = 1; l <= up; ++l)
+                        acc += lpc[l - 1] * h[m - l];
+                    h[m] = -acc;
+                }
+                tail[0] = 1.0;
+                for (m = 1; m < rlen; ++m)
+                    tail[m] = tail[m - 1] + h[m] * h[m];
+                reg_start = start;
+                reg_end = end;
+            }
         }
         for (b = 0; b < (int)enc->num_swb; ++b) {
             if (plan->cb[b] == AAC_NOISE_HCB) {
                 double be = 0.0;
                 for (k = swb[b]; k < swb[b + 1]; ++k)
                     be += orig[ch][k] * orig[ch][k];
-                e += 2.0 * be;
+                if (!have_filter) {
+                    e += 2.0 * be;
+                    continue;
+                }
+                /* Shaped candidate (see the header comment):
+                 * the base error against the synthesised
+                 * reconstruction over the band, plus the
+                 * transmitted noise energy per coefficient
+                 * spread through the synthesis filter. The
+                 * plan's scalefactor on a noise band is the
+                 * transmitted noise value nrg, whose band
+                 * energy in this domain is 2^((nrg - 64) / 2)
+                 * (pns_noise_value). */
+                {
+                    double en = pow(2.0, 0.5 *
+                                    ((double)plan->sf[b] - 64.0));
+                    double sigma2 =
+                        en / (double)(swb[b + 1] - swb[b]);
+                    for (k = swb[b]; k < swb[b + 1]; ++k) {
+                        double d = orig[ch][k] - recon[ch][k];
+                        double hg = (k >= reg_start && k < reg_end)
+                                        ? tail[reg_end - 1 - k]
+                                        : 1.0;
+                        e += d * d + sigma2 * hg;
+                    }
+                }
                 continue;
             }
             for (k = swb[b]; k < swb[b + 1]; ++k) {
