@@ -1504,6 +1504,114 @@ matrix, signalling, the round-trip matrix with per-frame
 reconstruction equality, the gain table, the RC
 composition, the MP4 path, and the fuzz-lite sweep.
 
+Slice 32 (2026-12-09) added opt-in rate-control lookahead
+(the config's appended lookahead_frames field; 0, the
+default, keeps every mode and entropy setting
+bit-identical). With lookahead_frames = N > 0 the encoder
+queues source frames and emits each picture N frames late:
+encode_frame returns success with zero bytes while the
+queue fills, and the new rin_media_h264_encode_flush()
+drains the tail at end of stream, one picture per call, in
+order. Lookahead requires an active controller -- CBR,
+VBR, or CRF; with a fixed QP it fails config validation --
+and is bounded at 60 frames.
+
+The planner runs on a cheap source-domain estimator, no
+trial encodes: for each queued frame, an intra proxy (the
+sum of Hadamard AC energy over every 4x4 block of every
+plane) and an inter proxy (an integer-pel diamond motion
+search against the previous source frame, pricing each
+macroblock at the cheaper of its best-motion residual
+SATD and its intra cost, chroma at zero motion). Each
+proxy is calibrated online into the controllers'
+complexity units (X = bits * 2^(qp/6)) by a per-type
+factor seeded from the first measured picture of the type
+and blended 50/50 with every later measurement, so the
+estimates live on the same scale the causal anchors use.
+Pearson correlation between the proxies and the actual X
+at fixed QP 28, per content: low-motion +0.99, pan +0.98,
+scene-change +0.94, mixed +0.99, two-scene +1.00. On
+noise the inter proxy is +0.04 -- honestly content-blind,
+because per-picture noise cost is near-uncorrelated frame
+to frame; the planner's response is the right one anyway:
+equal estimates get equal budget, which is exactly what
+the causal controller fails to do when it chases the
+previous picture's cost.
+
+The planner itself solves the window in closed form. For
+CBR and VBR it picks the base QP q* whose predicted
+window spend (sum of X_j * 2^(-(q*+off_j)/6), off = 0
+for IDR, +2 for inter) equals the window's pictures times
+exactly the per-picture average the causal controller
+would have used -- the CBR buffer-corrected average or
+the VBR 1-second-horizon average -- then runs the head
+picture through the same finish path as the causal modes,
+so the VBV/peak guards, the step clamps, and the
+clamped-bits accounting stay authoritative and a guard
+override is visible in the stats as before. A scene cut
+detected in the window (the encoder's own mean-difference
+rule, run on the sources) is planned as what it is: the
+cut picture gets its IDR share of the window budget and
+the pre-cut pictures tighten by their share of the same
+solve instead of the controller discovering the cut after
+paying for it. For CRF the head picture is priced at its
+own calibrated estimate instead of the previous
+pictures' blended complexity, with the slow anchors,
+QCOMP, and the +/-6 clamp unchanged. AQ offsets and both
+entropy modes compose unchanged (the planner only ever
+chooses the picture QP).
+
+Measured on the standard corpus (128x96, 90 frames,
+lookahead 10): the slice-21 noise weak case narrows from
+-1.41 dB to -0.97 dB against matched fixed-QP at CBR
+800 kbit/s (rate error -0.1% on both sides) -- about a
+third of the gap; the rest is a startup transient both
+controllers share (the seed complexity underestimates
+noise, the first IDR is coded far too fine, and both
+spend frames pinned at the max_qp ceiling recovering),
+not something the window can see around. On the
+scene-change stream at CBR 200 kbit/s the per-second
+PSNRs move [50.69, 50.40, 50.15] -> [50.49, 50.64,
+50.48]: the pre-cut second pays 0.20 dB of banking, the
+cut and recovery seconds gain it back. On the two-scene
+stream (a 30-frame noise burst between low-motion
+scenes) the burst second itself does not move (17.14 ->
+17.18 dB -- a noise second at 200 kbit/s is
+target-infeasible and no 10-20 frame window can fund it),
+but the recovery second after the burst improves
+35.60 -> 42.11 dB and the total overshoot falls from
++59% to +49%. VBR average accuracy improves on both
+measured streams (scene-change -7.0% -> -2.3%, mixed
+-11.4% -> -9.5% of the 150 kbit/s average, peak guard
+untouched). CRF earns its place in scope: at crf 28 the
+lookahead variant gains +0.44 dB (low-motion), +0.58
+(pan), +0.66 (scene-change), +0.50 (mixed) and +0.12
+(two-scene) at comparable rates, and is byte-identical
+on noise (all-IDR content leaves it nothing to price
+differently).
+
+Costs: latency is exactly N frames by construction.
+Runtime is within noise at 128x96 and x1.02 at 320x240
+(CPU time, pan, CBR) -- the estimator is a fraction of
+one encode. Scratch grows by one frame copy plus 17
+bytes of records per queued frame, plus one extra frame
+for the previous-source reference: at 1920x1088 and the
+60-frame maximum that is roughly 190 MB, which is why
+the maximum is a config-time constant rather than a
+suggestion. What lookahead does not fix: the
+target-infeasible burst second above, the startup seed
+transient, and anything about the VBV model not being
+HRD conformance (unchanged in every mode). Lookahead
+streams decode byte-identical between the in-house
+decoder and FFmpeg 8.1.2 in both entropy modes
+(scene-change CAVLC and CABAC, two-scene CABAC,
+90 frames each). The new test_h264_lookahead suite
+covers the validation matrix, the delay/drain arithmetic
+(including a mid-window flush, a short stream, and
+failure-atomic retries that reproduce the uninterrupted
+stream byte-for-byte), determinism, and the measured
+claims above with regression margins.
+
 `rinmedia_mp4_mux.h` provides an original MP4
 (ISO-BMFF) writer for a single H.264 video track, pairing with the
 encoders above. MP4 was chosen over Matroska because this library's
