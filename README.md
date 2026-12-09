@@ -1263,6 +1263,122 @@ mapping from each macroblock's luma QP -- and offsets
 are picture-local: there is still no lookahead, and
 the controller remains CBR only.
 
+Slice 30 (2026-12-09) added the two rate-control modes
+slice 21's note listed as missing, selected by a new
+`rc_mode` config field (the former reserved2 slots, so every
+previously valid config -- which had to carry zeros there --
+selects the legacy mode and stays bit-identical):
+`RIN_MEDIA_H264_RC_CRF` (constant quality) and
+`RIN_MEDIA_H264_RC_VBR` (variable bitrate), with `crf` in
+milli-QP (28000 = quality 28.0, the config's per-mille
+convention for fractional knobs) and `max_bitrate` as the
+peak cap. Invalid combinations fail config validation at
+config time -- CRF with a bitrate target, CRF without a
+quality in [1000, 51000], VBR without an average, a peak
+below the average -- rather than being silently
+reinterpreted. The stats surface reports the mode in
+effect, the resolved peak, and (VBR) the cumulative
+average error in bits. Legacy output is bit-identical to
+the pre-slice encoder on the whole corpus: stream hashes
+for fixed-QP and CBR, with and without AQ, across six
+contents were compared before and after (24 streams,
+identical), and the goldens and the ratectl suite's
+expectations did not move.
+
+CRF has no rate target: the picture QP is the crf value,
+plus the CBR controller's +2 inter pricing, plus a
+complexity adjustment -6 * log2(b_pred / b_slow) clamped
+to +-6, where b is a picture's bit cost translated to its
+type's base QP and b_slow is that type's slow blend
+(0.05/0.95 per picture) of it -- a per-type long-run
+anchor. Two designs failed on measurement before this
+landed (a fixed 2^(2/6) type normalisation, and a single
+mixed anchor for both types): an IDR costs 6-10x an inter
+picture at their base QPs, so anything but per-type
+anchors oscillates the picture QP (+-5 on pan, -1.0 to
+-4.1 dB). The response exponent was likewise measured
+(QCOMP 0 / 0.5 / 1.0 at crf 28: pan 40.77 / 41.15 /
+41.53 dB, two-scene stream 37.33 / 39.25 / 40.44 dB) and
+landed at 1.0. Measured at crf 28 (90 pictures, 128x96,
+in-house decode; fixed-QP 28 alongside): low-motion
+20,163 bit/s at 41.87 dB (fixed 42.10), pan 28,891 at
+41.53 (42.16), scene change 37,285 at 41.09 (41.34),
+noise 1,854,477 at 33.77 (33.77), mixed 41,093 at 39.40
+(40.20) -- an 8.10 dB spread dominated by noise's
+intrinsic distortion floor (it sits at 33.77 dB even at
+1.85 Mbit/s, in every mode), while the rate floats over
+a 92x range with content complexity. On stationary
+content CRF sits within 0.8 dB of flat fixed-QP at the
+crf value -- the +2 inter pricing is the same trade the
+CBR equilibrium makes. The within-stream claim is the
+two-scene stream (low-motion, a 30-picture noise burst,
+low-motion): per-second PSNR [41.70, 38.08, 43.22] for
+CRF against fixed-QP's [42.14, 33.78, 42.07] and
+CBR-at-200k's [52.61, 17.14, 35.60] -- the burst second
+holds at 38.08 dB because the adjustment codes the
+harder scene finer against the stream's history, where
+CBR's budget collapses it to 17.14. One corpus caveat,
+true in every mode: at crf/QP 36 the pan stream costs
+more than at 28 (degraded references trip the scene-cut
+rule), so byte counts are not monotone in the quality
+value across that cliff; CRF 36 tracks fixed 36
+(17,110 B / 33.68 dB against 15,810 B / 34.38 dB).
+An optional CRF peak cap rides in max_bitrate through
+the same underflow guard as VBR's (frame_rate is then
+required; vbv_buffer_bits defaults to one second of
+peak bits): a non-binding cap is a byte-identical no-op
+(a 200 kbit/s cap on the 96 kbit/s crf-16 pan stream),
+and a binding 60 kbit/s cap held the leaky-bucket bound
+(max one-second window 81,352 bits against the
+peak-plus-capacity bound of 120,000) with 3,032 bits of
+counted underflow discards and 45.97 dB against the
+uncapped 48.68 dB; its 3-second average ran 70,936
+bit/s, the excess over the cap being the initial
+half-buffer credit plus prediction overshoot -- the
+sustained rate converges to the cap, the window bound
+is the guarantee.
+
+VBR makes target_bitrate a long-run AVERAGE on a
+one-second horizon: the controller solves the same GOP
+equilibrium as CBR against avg = tpf - (cumulative
+actual-minus-target bits) / frame_rate, so an overspent
+second is repaid over the next one. The peak is a VBV
+model filled at the peak rate (max_bitrate, default
+twice the average; capacity defaults to one second of
+peak bits). It is deliberately ONE-SIDED -- only the
+underflow guard runs, and only underflow discards count
+as clamped: with the overflow guard also active (the
+first design), the permanently near-full peak buffer
+forced spending up and the scene-change stream landed
++35% over its average. The cap is therefore a
+leaky-bucket bound (any one-second window <= peak +
+capacity), not an HRD model -- as with CBR, the VBV
+machinery here is a controller model and no buffering-period
+or pic-timing SEI is emitted, so no HRD conformance is
+claimed in any mode. Measured (average 150 kbit/s, peak
+300 kbit/s, against CBR retargeted at each VBR run's
+achieved size): scene change 139,448 bit/s (-7.0%),
+49.37 dB against CBR's 48.72, worst second 48.96 against
+48.36, max window 166,296 bits; mixed 132,832 (-11.4%),
+51.33 against 50.81, worst second 49.39 against 48.74,
+max window 147,440. The suite asserts the average within
++-12.5% on these contents -- the shared GOP equilibrium
+undershoots this corpus (legacy CBR at 200 kbit/s on
+mixed lands -24% the same way). The floor case is
+reported, not hidden: mixed at a 200 kbit/s average
+cannot be spent at min_qp 10 (the whole GOP costs less),
+lands at 151,011 bit/s (-24.5%) with the cumulative
+average error at -146,968 bits in the stats -- the same
+QP-floor behaviour slice 21 documented for CBR.
+AQ composes with both modes unchanged (CRF+AQ pan
+41.52 dB against 41.53 without; VBR+AQ scene change
+-7.1% at 49.29 dB), and CRF, VBR and capped-CRF-with-AQ
+streams decode byte-identical between FFmpeg 8.1.2 and
+the in-house decoder. Both modes are deterministic and
+failure-atomic, asserted in the new test_h264_rcmodes
+suite (106 checks) alongside the validation matrix.
+There is still no lookahead in any mode.
+
 `rinmedia_mp4_mux.h` provides an original MP4
 (ISO-BMFF) writer for a single H.264 video track, pairing with the
 encoders above. MP4 was chosen over Matroska because this library's
