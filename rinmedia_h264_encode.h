@@ -42,6 +42,30 @@ enum {
     RIN_MEDIA_H264_ENCODE_LIMIT = -5
 };
 
+/* Values for RinMediaH264EncodeConfigV1.rc_mode. */
+enum {
+    /* Legacy behaviour, and the default (the field was a
+     * must-be-zero reserved slot before slice 30, so every
+     * previously valid config selects this): target_bitrate 0 is
+     * fixed-QP coding, nonzero is the slice-21 CBR controller.
+     * Output in this mode is bit-identical to the pre-slice-30
+     * encoder. */
+    RIN_MEDIA_H264_RC_LEGACY = 0,
+    /* Constant-quality mode: the picture QP derives from the
+     * crf field (below) plus a frame-type offset and a measured
+     * complexity adjustment, and the bitrate floats freely --
+     * there is no rate target. An optional peak cap rides in
+     * max_bitrate. target_bitrate must be 0 in this mode. */
+    RIN_MEDIA_H264_RC_CRF = 1,
+    /* Variable-bitrate mode: target_bitrate is a long-run
+     * AVERAGE (one-second correction horizon), and max_bitrate
+     * is a peak cap enforced through the VBV machinery with a
+     * buffer of max_bitrate bits by default. Complex segments
+     * may burst toward the cap; simple segments bank the
+     * difference. */
+    RIN_MEDIA_H264_RC_VBR = 2
+};
+
 /* Values for RinMediaH264EncodeConfigV1.intra_mode. */
 enum {
     /* Rate-distortion choice per macroblock (SSE + lambda * bits,
@@ -81,6 +105,9 @@ typedef struct RinMediaH264EncodeConfigV1 {
      * Nonzero enables the frame-level rate control documented in
      * rinmedia_h264_encode.c (VBV-style buffer model, per-frame QP
      * carried by slice_qp_delta; frame-level only, no lookahead.
+     * In VBR mode (rc_mode below) this field is the long-run
+     * average rather than a per-second target; in CRF mode it
+     * must be 0.
      * The aq_strength redistribution below is orthogonal to the
      * controller: it moves quantization between macroblocks of a
      * picture around the picture QP the controller picks). */
@@ -120,7 +147,35 @@ typedef struct RinMediaH264EncodeConfigV1 {
      * and do not clamp the per-macroblock offsets (see the AQ
      * section of rinmedia_h264_encode.c). */
     uint32_t aq_strength;
-    uint32_t reserved2[3]; /* must be zero */
+    /* Formerly reserved2[0]: rate-control mode, one of the
+     * RIN_MEDIA_H264_RC_* values. 0 (legacy) is what every
+     * pre-slice-30 config carries, because the slot had to be
+     * zero; see the mode enum for the semantics. The mode is
+     * consulted together with the fields below it; invalid
+     * combinations fail config validation (typed, at config
+     * time) rather than being silently reinterpreted. */
+    uint32_t rc_mode;
+    /* Formerly reserved2[1]: CRF quality in milli-QP (the
+     * config's fractional knobs are integer per-mille values --
+     * see aq_strength -- and a quality factor needs sub-QP
+     * resolution): 28000 is quality 28.0, on the same scale as
+     * the fixed qp field. Consulted only in CRF mode, where it
+     * is required and must lie in [1000, 51000] (1.0..51.0;
+     * 0 would be indistinguishable from "unset", and QP-0
+     * quality remains reachable through the fixed-QP mode).
+     * Must be 0 in legacy and VBR modes. */
+    uint32_t crf;
+    /* Formerly reserved2[2]: peak bitrate cap in bits per
+     * second. Legacy mode: must be 0. CRF mode: 0 leaves the
+     * stream uncapped (frame_rate and vbv_buffer_bits must then
+     * also be 0 -- there is no time base); nonzero caps the
+     * stream through the VBV guard machinery (frame_rate is
+     * then required; vbv_buffer_bits 0 selects a capacity of
+     * one second of peak bits). VBR mode: 0 selects twice the
+     * average target_bitrate; a nonzero value must be at least
+     * target_bitrate (a cap below the average is a config
+     * error, not a constraint the controller could meet). */
+    uint32_t max_bitrate;
 } RinMediaH264EncodeConfigV1;
 
 /* Per-stream statistics of the most recent successfully encoded
@@ -149,6 +204,20 @@ typedef struct RinMediaH264EncodeStatsV1 {
     uint32_t rc_buffer_capacity_bits;
     uint32_t rc_clamped_bits; /* saturates at UINT32_MAX */
     uint32_t rc_enabled;
+    /* Appended (the struct_size field covers these): the
+     * rate-control mode in effect (one of the
+     * RIN_MEDIA_H264_RC_* values; legacy whenever rc_enabled is
+     * 0), the resolved peak cap in bits per second (0 when the
+     * stream is uncapped: legacy mode, or CRF without
+     * max_bitrate), and the VBR controller's cumulative average
+     * error in bits (actual minus target, saturating; 0 outside
+     * VBR mode). In CRF mode with a cap and in VBR mode the
+     * rc_buffer_* fields describe the peak-rate VBV model; in
+     * uncapped CRF mode they are 0 because no buffer model
+     * runs. */
+    uint32_t rc_mode;
+    uint32_t rc_peak_bitrate;
+    int32_t rc_avg_error_bits;
 } RinMediaH264EncodeStatsV1;
 
 /* Encoder state. The reconstruction frame and per-block coefficient
@@ -243,6 +312,30 @@ typedef struct RinMediaH264EncoderV1 {
     int32_t mb_qp;
     int32_t mb_qp_chroma;
     int8_t* aq_offsets;
+    /* Appended: slice-30 rate-control mode state (zero in
+     * legacy fixed-QP operation). rc_mode is one of the
+     * RIN_MEDIA_H264_RC_* values; rc_enabled above is set for
+     * every mode except legacy-with-target-0. rc_peak_bitrate
+     * is the resolved peak cap (VBR default applied; 0 when
+     * uncapped). In VBR and capped-CRF operation rc_vbv_bits /
+     * rc_buffer_level describe the PEAK-rate buffer (filled at
+     * rc_peak_bitrate), while the VBR average is enforced by
+     * rc_avg_error, the cumulative (actual - target) bits the
+     * one-second-horizon correction repays. rc_x_slow_intra /
+     * rc_x_slow_inter are the CRF controller's per-type slow
+     * blends (0.05/0.95 per picture) of the base-QP bit cost
+     * defined in rinmedia_h264_encode.c -- the long-run
+     * anchors the CRF complexity adjustment measures each
+     * picture type's predicted cost against (per type, because
+     * an IDR costs 6-10x an inter picture at their base QPs,
+     * so no single anchor can serve both). */
+    uint32_t rc_mode;
+    uint32_t rc_crf_milli;
+    uint32_t rc_peak_bitrate;
+    uint32_t rc_pad30;
+    double rc_x_slow_intra;
+    double rc_x_slow_inter;
+    double rc_avg_error;
 } RinMediaH264EncoderV1;
 
 int rin_media_h264_encode_config_valid(

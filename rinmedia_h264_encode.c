@@ -2552,91 +2552,268 @@ static double h264_rc_predict(double x, int qp)
     return x * pow(2.0, -(double)qp / 6.0);
 }
 
-static int h264_rc_choose_qp(RinMediaH264EncoderV1* enc, int keyframe,
-                             int scene_cut)
+/* The per-type complexity estimates, seeded exactly as the
+ * controller has always seeded them (X at ~1.0 bit/pixel at
+ * QP 28 before any measurement; inter at intra / 6 before any
+ * inter measurement). */
+static void h264_rc_complexities(const RinMediaH264EncoderV1* enc,
+                                 double* xi_out, double* xp_out)
 {
-    double tpf = h264_rc_tpf(enc);
-    double cap = (double)enc->rc_vbv_bits;
-    double avail = enc->rc_buffer_level + tpf;
-    uint32_t gop = enc->idr_interval >= 2u ? enc->idr_interval : 1u;
     double xi = (enc->rc_x_valid & 1u) ? enc->rc_x_intra
                                        : h264_rc_seed_x(enc);
     double xp = (enc->rc_x_valid & 2u)
                     ? enc->rc_x_inter
                     : xi / 6.0; /* conservative end of the measured
                                  * 6-10x I:P complexity ratio */
-    double x_frame = keyframe ? xi : xp;
+    *xi_out = xi;
+    *xp_out = xp;
+}
+
+/* Equilibrium QP for a GOP whose average picture cost must
+ * equal `avg` bits: the constant-QP point of the GOP equation,
+ * with inter pictures priced 2 QP coarser than intra pictures.
+ * Both picture types solve the same equation, so the pair
+ * (q, q + 2) is consistent. The intra side uses the effective
+ * GOP length -- pictures since the last IDR, capped by the
+ * configured interval -- so a scene-cut storm (an IDR every
+ * picture) is priced as the all-intra stream it is, not as a
+ * 30-picture GOP. */
+static double h264_rc_equilibrium(const RinMediaH264EncoderV1* enc,
+                                  double avg, int keyframe)
+{
+    uint32_t gop = enc->idr_interval >= 2u ? enc->idr_interval : 1u;
+    double xi, xp;
+    h264_rc_complexities(enc, &xi, &xp);
+    if (gop == 1u) {
+        double x_frame = keyframe ? xi : xp;
+        return 6.0 * log2(x_frame / avg);
+    }
+    {
+        double g = (double)gop;
+        if (keyframe) {
+            uint32_t eff = enc->rc_idr_credit + 1u;
+            if (eff < gop) g = (double)eff;
+            return 6.0 * log2((xi + (g - 1.0) * xp * pow(2.0, -2.0 / 6.0)) /
+                              (g * avg));
+        }
+        return 6.0 * log2((xi * pow(2.0, 2.0 / 6.0) + (g - 1.0) * xp) /
+                          (g * avg)) +
+               2.0;
+    }
+}
+
+/* Shared tail of every controller: round, clamp against the
+ * previous picture's QP (+-3 inter, +-6 IDR, +-10 scene-cut
+ * IDR), clamp to [min_qp, max_qp], and -- when a buffer model
+ * runs (cap > 0) -- pass through the buffer guards, which
+ * override the step clamp. The underflow guard (never promise
+ * a picture the buffer cannot hold) runs in every buffered
+ * mode. The overflow guard (never leave the buffer fuller
+ * than capacity, i.e. spend up when the model would overflow)
+ * runs only where the buffer is a genuine decoder-buffer
+ * model whose fill rate is the rate being targeted -- legacy
+ * CBR alone. In VBR the buffer fills at the PEAK while
+ * spending targets the AVERAGE, and in capped CRF it fills
+ * at the cap while spending follows quality; in both it sits
+ * near full by design, and an overflow guard would force
+ * spending the mode never asked for (measured in VBR: +35%
+ * over the average target on the scene-change sequence; in
+ * capped CRF: a 200 kbit/s cap on a 96 kbit/s stream inflated
+ * it to 164 kbit/s). Both therefore run the underflow guard
+ * only: their buffers are one-sided burst credits, not
+ * decoder-buffer models. `avail` is the buffer level plus
+ * one frame interval of fill at the model's fill rate. */
+static int h264_rc_finish_qp(RinMediaH264EncoderV1* enc, double q,
+                             int keyframe, int scene_cut,
+                             double x_frame, double avail, double cap,
+                             int overflow_guard)
+{
+    int qp = (int)lround(q);
+    if (enc->rc_prev_qp >= 0) {
+        int lim = scene_cut ? 10 : keyframe ? 6 : 3;
+        if (qp > enc->rc_prev_qp + lim) qp = enc->rc_prev_qp + lim;
+        if (qp < enc->rc_prev_qp - lim) qp = enc->rc_prev_qp - lim;
+    }
+    if (qp < (int)enc->rc_min_qp) qp = (int)enc->rc_min_qp;
+    if (qp > (int)enc->rc_max_qp) qp = (int)enc->rc_max_qp;
+    if (cap > 0.0) {
+        while (qp < (int)enc->rc_max_qp &&
+               h264_rc_predict(x_frame, qp) > avail)
+            ++qp;
+        if (overflow_guard) {
+            while (qp > (int)enc->rc_min_qp &&
+                   avail - h264_rc_predict(x_frame, qp) > cap)
+                --qp;
+        }
+    }
+    return qp;
+}
+
+static int h264_rc_choose_qp(RinMediaH264EncoderV1* enc, int keyframe,
+                             int scene_cut)
+{
+    double tpf = h264_rc_tpf(enc);
+    double cap = (double)enc->rc_vbv_bits;
+    double avail = enc->rc_buffer_level + tpf;
+    double xi, xp;
+    double x_frame;
+    double avg, q;
+    h264_rc_complexities(enc, &xi, &xp);
+    x_frame = keyframe ? xi : xp;
     /* The equilibrium is solved against a buffer-corrected
      * average: the level's deviation from half capacity is repaid
      * at 35% per picture, so a surplus or deficit drains in a few
      * pictures instead of accumulating. This corrects the GOP
      * AVERAGE only; the distribution across the GOP stays the
      * QP-domain allocation, unlike a per-picture bit budget. */
-    double avg = tpf + (enc->rc_buffer_level - 0.5 * cap) * 0.35;
+    avg = tpf + (enc->rc_buffer_level - 0.5 * cap) * 0.35;
     if (avg < 0.25 * tpf) avg = 0.25 * tpf;
-    double q;
-    if (gop == 1u) {
-        q = 6.0 * log2(x_frame / avg);
-    } else {
-        /* Equilibrium QP: the constant-QP point at which the
-         * GOP's average picture cost equals one frame interval of
-         * target bits, with inter pictures priced 2 QP coarser
-         * than intra pictures. Both picture types solve the same
-         * equation, so the pair (q, q + 2) is consistent. The
-         * intra side uses the effective GOP length -- pictures
-         * since the last IDR, capped by the configured interval --
-         * so a scene-cut storm (an IDR every picture) is priced
-         * as the all-intra stream it is, not as a 30-picture GOP. */
-        double g = (double)gop;
-        if (keyframe) {
-            uint32_t eff = enc->rc_idr_credit + 1u;
-            if (eff < gop) g = (double)eff;
-            q = 6.0 * log2((xi + (g - 1.0) * xp * pow(2.0, -2.0 / 6.0)) /
-                           (g * avg));
-        } else {
-            q = 6.0 * log2((xi * pow(2.0, 2.0 / 6.0) + (g - 1.0) * xp) /
-                           (g * avg)) +
-                2.0;
-        }
-    }
-    {
-        int qp = (int)lround(q);
-        if (enc->rc_prev_qp >= 0) {
-            int lim = scene_cut ? 10 : keyframe ? 6 : 3;
-            if (qp > enc->rc_prev_qp + lim) qp = enc->rc_prev_qp + lim;
-            if (qp < enc->rc_prev_qp - lim) qp = enc->rc_prev_qp - lim;
-        }
-        if (qp < (int)enc->rc_min_qp) qp = (int)enc->rc_min_qp;
-        if (qp > (int)enc->rc_max_qp) qp = (int)enc->rc_max_qp;
-        /* Buffer guards override the step clamp: never promise a
-         * picture the buffer cannot hold, never leave it fuller
-         * than capacity. */
-        while (qp < (int)enc->rc_max_qp &&
-               h264_rc_predict(x_frame, qp) > avail)
-            ++qp;
-        while (qp > (int)enc->rc_min_qp &&
-               avail - h264_rc_predict(x_frame, qp) > cap)
-            --qp;
-        return qp;
-    }
+    q = h264_rc_equilibrium(enc, avg, keyframe);
+    return h264_rc_finish_qp(enc, q, keyframe, scene_cut, x_frame,
+                             avail, cap, 1);
 }
 
-static void h264_rc_update(RinMediaH264EncoderV1* enc, int keyframe,
-                           int scene_cut, uint32_t au_bytes, int qp_used)
+/* CRF and VBR controllers (slice 30)
+ *
+ * The mode field selects the controller; the legacy path above
+ * is untouched by either (its arithmetic is shared only through
+ * the equilibrium / finish helpers, which reproduce it exactly).
+ *
+ * CRF (constant quality): there is no bitrate target and, unless
+ * a peak cap is configured, no buffer at all. The picture QP is
+ *
+ *     qp = crf + (inter ? 2 : 0) - 6 * QCOMP * log2(b_pred / b_slow)
+ *
+ * where crf is the configured quality in QP units, the inter
+ * offset is the same +2 pricing the CBR equilibrium uses, and
+ * the last term is the complexity adjustment. The complexity
+ * signal is the picture's bit cost translated to the type's
+ * base QP (crf for intra, crf + 2 for inter): b = bits *
+ * 2^((qp_used - qp_base) / 6) is what the picture would have
+ * cost at the base quality. Each type keeps its own slow
+ * blend of it (0.05/0.95 per picture) as a long-run anchor:
+ * the anchors are per type because an IDR costs 6-10x an
+ * inter picture at their base QPs, so no single anchor can
+ * serve both (two earlier designs failed exactly there --
+ * one normalised inter complexity by the equilibrium's
+ * 2^(2/6) pricing factor, which is not the measured I:P
+ * complexity ratio, and one anchored both types to a single
+ * mixed blend; both oscillated the picture QP by +-5 on
+ * panning content at a measured -1.0 to -4.1 dB, and both
+ * were replaced before this slice landed). b_pred is the
+ * current picture's predicted base-QP cost from its type's
+ * (fast-blended) complexity estimate, and b_slow in the
+ * formula is that type's anchor. On stationary content
+ * b_pred == b_slow and the adjustment vanishes -- the mode
+ * is then exactly fixed-QP at the crf value with type
+ * offsets, and the bitrate floats with the content's
+ * complexity at that quality. When content gets harder
+ * than the stream's history (an action scene after a quiet
+ * one), the adjustment codes it finer -- clamped to +-6 QP
+ * -- until the slow anchor catches up; easier content is
+ * coded coarser by the same rule. QCOMP scales the
+ * response: measured at crf 28 over the slice-30 corpus,
+ * QCOMP 0 (no adjustment) / 0.5 / 1.0 gave pan 40.77 /
+ * 41.15 / 41.53 dB and the two-scene stream 37.33 / 39.25
+ * / 40.44 dB, so the landed value is 1.0: the emitted rate
+ * then tracks the complexity ratio itself, not just its
+ * square root.
+ * With a peak cap (max_bitrate), the CRF choice passes through
+ * the underflow buffer guard against a buffer filled at the
+ * peak rate with capacity vbv_buffer_bits (default one second
+ * of peak bits) -- one-sided, like VBR's (see
+ * h264_rc_finish_qp): the cap is a ceiling, never a spending
+ * target, and only underflow discards count in
+ * rc_clamped_bits.
+ *
+ * VBR (variable bitrate): target_bitrate is a long-run AVERAGE
+ * enforced on a one-second horizon, not per picture. The
+ * controller keeps rc_avg_error, the cumulative (actual -
+ * target) bits over the stream, and solves the same GOP
+ * equilibrium as CBR against avg = tpf - rc_avg_error /
+ * frame_rate, clamped to [tpf/4, peak per picture]: an
+ * overspent second is repaid over the next second, an
+ * underspent one is banked the same way. The peak is a VBV
+ * model filled at the peak rate with capacity vbv_buffer_bits
+ * (default one second of peak bits, i.e. two seconds of average
+ * at the default 2x peak): its guards bound every picture, and
+ * through the buffer every window, to what the peak rate can
+ * carry, while its size is what lets a complex segment burst
+ * above the average for about a second before the average
+ * correction and the draining buffer pull QP back up. The
+ * VBR buffer is one-sided: only its underflow guard runs and
+ * only underflow discards count in rc_clamped_bits (see
+ * h264_rc_finish_qp); it is a burst credit, not a
+ * decoder-buffer model, and no HRD-style claim is made for
+ * it. */
+#ifndef H264_RC_CRF_QCOMP
+#define H264_RC_CRF_QCOMP 1.0
+#endif
+
+static int h264_rc_choose_qp_crf(RinMediaH264EncoderV1* enc,
+                                 int keyframe, int scene_cut)
 {
-    double actual = (double)au_bytes * 8.0;
-    double cap = (double)enc->rc_vbv_bits;
-    double level = enc->rc_buffer_level + h264_rc_tpf(enc) - actual;
-    double xm;
-    if (level < 0.0) {
-        enc->rc_clamped_bits += (uint64_t)(-level + 0.5);
-        level = 0.0;
-    } else if (level > cap) {
-        enc->rc_clamped_bits += (uint64_t)(level - cap + 0.5);
-        level = cap;
+    double xi, xp, x_frame, adj = 0.0, q;
+    double base = (double)enc->rc_crf_milli / 1000.0;
+    int capped = enc->rc_peak_bitrate != 0u;
+    double avail = 0.0, cap = 0.0;
+    h264_rc_complexities(enc, &xi, &xp);
+    x_frame = keyframe ? xi : xp;
+    if (enc->rc_x_valid & (keyframe ? 1u : 2u)) {
+        /* Predicted base-QP bit cost of this picture: its
+         * type's complexity priced at the type's base QP,
+         * measured against the SAME type's slow anchor (an
+         * IDR costs 6-10x an inter picture at their base QPs,
+         * so the anchors are per type). */
+        double qp_base = base + (keyframe ? 0.0 : 2.0);
+        double b_pred = x_frame * pow(2.0, -qp_base / 6.0);
+        double slow = keyframe ? enc->rc_x_slow_intra
+                               : enc->rc_x_slow_inter;
+        adj = -6.0 * H264_RC_CRF_QCOMP * log2(b_pred / slow);
+        if (adj > 6.0) adj = 6.0;
+        if (adj < -6.0) adj = -6.0;
     }
-    enc->rc_buffer_level = level;
-    xm = actual * pow(2.0, (double)qp_used / 6.0);
+    q = base + (keyframe ? 0.0 : 2.0) + adj;
+    if (capped) {
+        cap = (double)enc->rc_vbv_bits;
+        avail = enc->rc_buffer_level +
+                (double)enc->rc_peak_bitrate /
+                    (double)enc->rc_frame_rate;
+    }
+    return h264_rc_finish_qp(enc, q, keyframe, scene_cut, x_frame,
+                             avail, cap, 0);
+}
+
+static int h264_rc_choose_qp_vbr(RinMediaH264EncoderV1* enc,
+                                 int keyframe, int scene_cut)
+{
+    double tpf = h264_rc_tpf(enc);
+    double peak_tpf = (double)enc->rc_peak_bitrate /
+                      (double)enc->rc_frame_rate;
+    double cap = (double)enc->rc_vbv_bits;
+    double avail = enc->rc_buffer_level + peak_tpf;
+    double xi, xp, x_frame, avg, q;
+    h264_rc_complexities(enc, &xi, &xp);
+    x_frame = keyframe ? xi : xp;
+    /* The average correction: the cumulative error repaid over
+     * a one-second horizon (frame_rate pictures). */
+    avg = tpf - enc->rc_avg_error / (double)enc->rc_frame_rate;
+    if (avg < 0.25 * tpf) avg = 0.25 * tpf;
+    if (avg > peak_tpf) avg = peak_tpf;
+    q = h264_rc_equilibrium(enc, avg, keyframe);
+    return h264_rc_finish_qp(enc, q, keyframe, scene_cut, x_frame,
+                             avail, cap, 0);
+}
+
+/* The complexity / bookkeeping half of the per-picture update,
+ * shared by all three controllers: per-type complexity from the
+ * measured picture (exponential blend 0.6/0.4, intra replaced
+ * outright after a scene cut), previous QP, IDR credit. */
+static void h264_rc_update_complexity(RinMediaH264EncoderV1* enc,
+                                      int keyframe, int scene_cut,
+                                      double actual, int qp_used)
+{
+    double xm = actual * pow(2.0, (double)qp_used / 6.0);
     if (keyframe) {
         if (scene_cut || !(enc->rc_x_valid & 1u))
             enc->rc_x_intra = xm;
@@ -2657,11 +2834,111 @@ static void h264_rc_update(RinMediaH264EncoderV1* enc, int keyframe,
         enc->rc_idr_credit++;
 }
 
+/* The peak-rate buffer half of the update for VBR and capped
+ * CRF: the level fills at the peak rate and drains by the
+ * actual picture, clamped to [0, capacity]. The model is
+ * one-sided in both modes (the cap is a ceiling, not a
+ * target): underflow discards (a picture overrunning the
+ * model) accumulate in rc_clamped_bits, as in the legacy
+ * model, but surplus the buffer cannot hold is not an
+ * overrun -- the buffer sits near full by design whenever
+ * the stream runs below its cap -- and is not counted. */
+static void h264_rc_update_peak_buffer(RinMediaH264EncoderV1* enc,
+                                       double actual)
+{
+    double cap = (double)enc->rc_vbv_bits;
+    double level = enc->rc_buffer_level +
+                   (double)enc->rc_peak_bitrate /
+                       (double)enc->rc_frame_rate -
+                   actual;
+    if (level < 0.0) {
+        enc->rc_clamped_bits += (uint64_t)(-level + 0.5);
+        level = 0.0;
+    } else if (level > cap) {
+        level = cap;
+    }
+    enc->rc_buffer_level = level;
+}
+
+static void h264_rc_update(RinMediaH264EncoderV1* enc, int keyframe,
+                           int scene_cut, uint32_t au_bytes, int qp_used)
+{
+    double actual = (double)au_bytes * 8.0;
+    double cap = (double)enc->rc_vbv_bits;
+    double level = enc->rc_buffer_level + h264_rc_tpf(enc) - actual;
+    if (level < 0.0) {
+        enc->rc_clamped_bits += (uint64_t)(-level + 0.5);
+        level = 0.0;
+    } else if (level > cap) {
+        enc->rc_clamped_bits += (uint64_t)(level - cap + 0.5);
+        level = cap;
+    }
+    enc->rc_buffer_level = level;
+    h264_rc_update_complexity(enc, keyframe, scene_cut, actual,
+                              qp_used);
+}
+
+static void h264_rc_update_crf(RinMediaH264EncoderV1* enc,
+                               int keyframe, int scene_cut,
+                               uint32_t au_bytes, int qp_used)
+{
+    double actual = (double)au_bytes * 8.0;
+    double base = (double)enc->rc_crf_milli / 1000.0;
+    double qp_base = base + (keyframe ? 0.0 : 2.0);
+    /* The picture's bit cost translated to its type's base QP:
+     * what it would have cost at the configured quality. */
+    double b = actual * pow(2.0, ((double)qp_used - qp_base) / 6.0);
+    {
+        double* slow = keyframe ? &enc->rc_x_slow_intra
+                                : &enc->rc_x_slow_inter;
+        /* rc_x_valid's per-type bits are still the pre-update
+         * ones here (the complexity update runs below), so they
+         * say whether this type has a slow anchor yet. */
+        if (!(enc->rc_x_valid & (keyframe ? 1u : 2u)))
+            *slow = b;
+        else
+            *slow = 0.05 * b + 0.95 * *slow;
+    }
+    if (enc->rc_peak_bitrate != 0u)
+        h264_rc_update_peak_buffer(enc, actual);
+    h264_rc_update_complexity(enc, keyframe, scene_cut, actual,
+                              qp_used);
+}
+
+static void h264_rc_update_vbr(RinMediaH264EncoderV1* enc,
+                               int keyframe, int scene_cut,
+                               uint32_t au_bytes, int qp_used)
+{
+    double actual = (double)au_bytes * 8.0;
+    enc->rc_avg_error += actual - h264_rc_tpf(enc);
+    h264_rc_update_peak_buffer(enc, actual);
+    h264_rc_update_complexity(enc, keyframe, scene_cut, actual,
+                              qp_used);
+}
+
+/* Shared config-validation halves for the rate-control modes:
+ * the VBV capacity, when given, is a sane size; the QP bounds
+ * are either both 0 (defaults) or a valid ordered pair. */
+static int h264_vbv_valid(const RinMediaH264EncodeConfigV1* config)
+{
+    return config->vbv_buffer_bits == 0u ||
+           (config->vbv_buffer_bits >= 8192u &&
+            config->vbv_buffer_bits < (1u << 31));
+}
+
+static int h264_qp_bounds_valid(
+    const RinMediaH264EncodeConfigV1* config)
+{
+    return (config->min_qp == 0u && config->max_qp == 0u) ||
+           (config->max_qp != 0u &&
+            config->max_qp <= RIN_MEDIA_H264_ENCODE_MAX_QP &&
+            config->min_qp <= config->max_qp);
+}
+
 /* Public API */
 int rin_media_h264_encode_config_valid(
     const RinMediaH264EncodeConfigV1* config)
 {
-    size_t i;
     if (config == NULL || config->struct_size != sizeof(*config) ||
         config->abi_version != RIN_MEDIA_H264_ENCODE_ABI_V1 ||
         config->reserved0 != 0u)
@@ -2680,27 +2957,73 @@ int rin_media_h264_encode_config_valid(
         return 0;
     /* Any IDR interval is meaningful: 0/1 = all-IDR, N >= 2 = P
      * pictures between IDRs (frame_num wraps at 16 either way). */
-    if (config->target_bitrate == 0u) {
-        /* Rate control off: its parameters must all be at their
-         * defaults so an off config is unambiguous. */
-        if (config->frame_rate != 0u || config->vbv_buffer_bits != 0u ||
-            config->min_qp != 0u || config->max_qp != 0u)
+    if (config->rc_mode > 2u)
+        return 0;
+    if (config->rc_mode == RIN_MEDIA_H264_RC_LEGACY) {
+        if (config->crf != 0u || config->max_bitrate != 0u)
             return 0;
-    } else {
+        if (config->target_bitrate == 0u) {
+            /* Rate control off: its parameters must all be at
+             * their defaults so an off config is unambiguous. */
+            if (config->frame_rate != 0u ||
+                config->vbv_buffer_bits != 0u ||
+                config->min_qp != 0u || config->max_qp != 0u)
+                return 0;
+        } else {
+            if (config->frame_rate == 0u ||
+                config->frame_rate > 1000u)
+                return 0;
+            if (!h264_vbv_valid(config) || !h264_qp_bounds_valid(config))
+                return 0;
+        }
+    } else if (config->rc_mode == RIN_MEDIA_H264_RC_CRF) {
+        /* CRF: a quality target, not a rate target. A bitrate
+         * target alongside it is a contradiction and fails here
+         * rather than one of the two being silently ignored. */
+        if (config->target_bitrate != 0u)
+            return 0;
+        if (config->crf < 1000u || config->crf > 51000u)
+            return 0;
+        if (config->max_bitrate == 0u) {
+            /* Uncapped: no time base exists, so the rate fields
+             * must be at their defaults, as in legacy-off. */
+            if (config->frame_rate != 0u ||
+                config->vbv_buffer_bits != 0u)
+                return 0;
+        } else {
+            if (config->frame_rate == 0u ||
+                config->frame_rate > 1000u)
+                return 0;
+            if (config->max_bitrate < 8192u ||
+                config->max_bitrate >= (1u << 31))
+                return 0;
+            if (!h264_vbv_valid(config))
+                return 0;
+        }
+        if (!h264_qp_bounds_valid(config))
+            return 0;
+    } else { /* RIN_MEDIA_H264_RC_VBR */
+        if (config->crf != 0u)
+            return 0;
+        /* The average target is the mode's defining input. */
+        if (config->target_bitrate == 0u)
+            return 0;
         if (config->frame_rate == 0u || config->frame_rate > 1000u)
             return 0;
-        if (config->vbv_buffer_bits != 0u &&
-            (config->vbv_buffer_bits < 8192u ||
-             config->vbv_buffer_bits >= (1u << 31)))
+        if (config->max_bitrate != 0u) {
+            /* A peak below the average can never be met and is
+             * a config error, not a constraint. */
+            if (config->max_bitrate < config->target_bitrate ||
+                config->max_bitrate >= (1u << 31))
+                return 0;
+        } else if (config->target_bitrate >= (1u << 30)) {
+            /* The default peak is twice the average and must
+             * stay inside the resolved field's range. */
             return 0;
-        if (!(config->min_qp == 0u && config->max_qp == 0u) &&
-            (config->max_qp == 0u ||
-             config->max_qp > RIN_MEDIA_H264_ENCODE_MAX_QP ||
-             config->min_qp > config->max_qp))
+        }
+        if (!h264_vbv_valid(config) || !h264_qp_bounds_valid(config))
             return 0;
     }
-    for (i = 0; i < sizeof(config->reserved2) / sizeof(uint32_t); ++i)
-        if (config->reserved2[i] != 0u) return 0;
     return 1;
 }
 
@@ -2765,13 +3088,36 @@ int rin_media_h264_encode_init(
     encoder->intra_mode = config->intra_mode;
     encoder->idr_interval = config->idr_interval;
     encoder->rc_prev_qp = -1;
-    if (config->target_bitrate != 0u) {
+    if (config->rc_mode != RIN_MEDIA_H264_RC_LEGACY ||
+        config->target_bitrate != 0u) {
         encoder->rc_enabled = 1u;
+        encoder->rc_mode = config->rc_mode;
+        encoder->rc_crf_milli = config->crf;
         encoder->rc_target_bitrate = config->target_bitrate;
         encoder->rc_frame_rate = config->frame_rate;
-        encoder->rc_vbv_bits = config->vbv_buffer_bits != 0u
-                                   ? config->vbv_buffer_bits
-                                   : config->target_bitrate;
+        /* Resolved peak: VBR defaults to twice the average; CRF
+         * takes the configured cap (0 = uncapped); legacy has
+         * no peak (its buffer fills at the target rate). */
+        encoder->rc_peak_bitrate =
+            config->rc_mode == RIN_MEDIA_H264_RC_VBR
+                ? (config->max_bitrate != 0u
+                       ? config->max_bitrate
+                       : 2u * config->target_bitrate)
+                : config->max_bitrate;
+        /* Resolved buffer capacity: legacy fills at the target
+         * (default one second of target bits); VBR and capped
+         * CRF fill at the peak (default one second of peak
+         * bits); uncapped CRF runs no buffer model at all. */
+        if (config->rc_mode == RIN_MEDIA_H264_RC_LEGACY)
+            encoder->rc_vbv_bits = config->vbv_buffer_bits != 0u
+                                       ? config->vbv_buffer_bits
+                                       : config->target_bitrate;
+        else if (encoder->rc_peak_bitrate != 0u)
+            encoder->rc_vbv_bits = config->vbv_buffer_bits != 0u
+                                       ? config->vbv_buffer_bits
+                                       : encoder->rc_peak_bitrate;
+        else
+            encoder->rc_vbv_bits = 0u;
         encoder->rc_min_qp = config->max_qp == 0u
                                  ? H264_RC_DEFAULT_MIN_QP
                                  : config->min_qp;
@@ -2789,7 +3135,11 @@ int rin_media_h264_encode_init(
          * computed by the same formula, so its slice_qp_delta
          * starts at (or near) zero. */
         {
-            int q0 = h264_rc_choose_qp(encoder, 1, 0);
+            int q0 = encoder->rc_mode == RIN_MEDIA_H264_RC_CRF
+                         ? h264_rc_choose_qp_crf(encoder, 1, 0)
+                         : encoder->rc_mode == RIN_MEDIA_H264_RC_VBR
+                               ? h264_rc_choose_qp_vbr(encoder, 1, 0)
+                               : h264_rc_choose_qp(encoder, 1, 0);
             if (q0 < (int)encoder->rc_min_qp) q0 = (int)encoder->rc_min_qp;
             if (q0 > (int)encoder->rc_max_qp) q0 = (int)encoder->rc_max_qp;
             encoder->rc_pic_init_qp = (uint32_t)q0;
@@ -2901,8 +3251,16 @@ int rin_media_h264_encode_frame(
             uint32_t saved_qpc = encoder->qp_chroma;
             int frame_qp = (int)encoder->qp;
             if (encoder->rc_enabled) {
-                frame_qp = h264_rc_choose_qp(encoder, keyframe,
-                                             scene_cut);
+                frame_qp = encoder->rc_mode == RIN_MEDIA_H264_RC_CRF
+                               ? h264_rc_choose_qp_crf(encoder,
+                                                       keyframe,
+                                                       scene_cut)
+                               : encoder->rc_mode ==
+                                         RIN_MEDIA_H264_RC_VBR
+                                     ? h264_rc_choose_qp_vbr(
+                                           encoder, keyframe, scene_cut)
+                                     : h264_rc_choose_qp(encoder, keyframe,
+                                                         scene_cut);
                 encoder->qp = (uint32_t)frame_qp;
                 encoder->qp_chroma = h264_chroma_qp[frame_qp];
             }
@@ -2964,9 +3322,17 @@ int rin_media_h264_encode_frame(
         encoder->force_keyframe = 0u; /* request consumed */
         encoder->stat_frame_bytes = (uint32_t)*bytes_written;
         encoder->stat_frame_qp = (uint32_t)frame_qp;
-        if (encoder->rc_enabled)
-            h264_rc_update(encoder, keyframe, scene_cut,
-                           (uint32_t)*bytes_written, frame_qp);
+        if (encoder->rc_enabled) {
+            if (encoder->rc_mode == RIN_MEDIA_H264_RC_CRF)
+                h264_rc_update_crf(encoder, keyframe, scene_cut,
+                                   (uint32_t)*bytes_written, frame_qp);
+            else if (encoder->rc_mode == RIN_MEDIA_H264_RC_VBR)
+                h264_rc_update_vbr(encoder, keyframe, scene_cut,
+                                   (uint32_t)*bytes_written, frame_qp);
+            else
+                h264_rc_update(encoder, keyframe, scene_cut,
+                               (uint32_t)*bytes_written, frame_qp);
+        }
         /* The picture just reconstructed becomes the reference for
          * the next one. */
         {
@@ -3029,6 +3395,9 @@ int rin_media_h264_encode_stats(const RinMediaH264EncoderV1* encoder,
     stats->rc_buffer_level_bits = 0;
     stats->rc_buffer_capacity_bits = 0;
     stats->rc_clamped_bits = 0;
+    stats->rc_mode = encoder->rc_mode;
+    stats->rc_peak_bitrate = encoder->rc_peak_bitrate;
+    stats->rc_avg_error_bits = 0;
     if (encoder->rc_enabled) {
         stats->rc_buffer_level_bits =
             (int32_t)encoder->rc_buffer_level;
@@ -3037,6 +3406,14 @@ int rin_media_h264_encode_stats(const RinMediaH264EncoderV1* encoder,
             encoder->rc_clamped_bits > 0xffffffffull
                 ? 0xffffffffu
                 : (uint32_t)encoder->rc_clamped_bits;
+        if (encoder->rc_mode == RIN_MEDIA_H264_RC_VBR) {
+            double e = encoder->rc_avg_error;
+            stats->rc_avg_error_bits =
+                e > 2147483647.0 ? INT32_MAX
+                                 : e < -2147483647.0
+                                       ? INT32_MIN
+                                       : (int32_t)e;
+        }
     }
     return RIN_MEDIA_H264_ENCODE_OK;
 }
