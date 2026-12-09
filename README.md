@@ -945,6 +945,121 @@ the pattern's short frames bypass the choice entirely
 (spectral decoded error against time-domain error at
 starved mono rates), a different slice from this one.
 
+Slice 29 (2026-12-09) closed that mono residual, and the
+diagnosis corrected the slice-28 framing of it: the
+metric's failure is not the spectral-to-time-domain
+mapping. Per-frame instrumentation of the pattern at
+32 kbit/s per channel mono (in-house decoder spectra
+dumped pre/post TNS synthesis, compared against the
+encoder's model reconstruction coefficient by
+coefficient) decomposes the 1.05 dB as follows. Short
+frames contribute nothing: the gate admits none on this
+signal (every short frame's gate offset is -30; zero
+short-frame TNS engagements in the encode). Allocation
+contributes nothing separable: both candidates are the
+allocations their own paths emit (forcing every choice
+frame unshaped in an oracle build reproduces the TNS-off
+stream byte-for-byte), and the shaped candidate's coded
+bands are in fact excellent (actual decoded error energy
+0.002 against the unshaped candidate's 0.017 on a steady
+frame). The whole loss is the choice metric's PNS charge
+on the 16 admitted long frames. On every one the old
+metric prefers the shaped candidate (spectral decoded
+error 7.83 against 9.51), but the shaped candidate
+substitutes PNS bands inside its TNS region, and
+decoded_error_long priced a PNS band at twice its
+original energy -- as if the decoder generated the noise
+in the original domain at the original energy. It does
+not: the decoder generates the band's noise in the
+transmitted (shaped) domain, at the transmitted noise
+value's energy 2^((nrg - 64) / 2) spread over the band,
+and the all-pole synthesis filter then amplifies it by
+its own power gain and rings it over the rest of the
+region. Measured on a steady frame against the in-house
+decoder's actual post-synthesis spectrum: total spectral
+error 17.87 where the metric said 7.83, decomposed as
+0.002 on coded bands, 5.92 on the PNS bands' own
+coefficients and 11.95 of synthesis ringing into the
+rest of the region, against PNS original energy of 2.94
+(a flat charge of 5.87 for a true PNS-attributable cost
+of about 15.9, 2.7 times the charge). The unshaped
+candidate's charge is honest (no filter; measured 10.28
+against the metric's 9.51). For coded bands the spectral
+metric tracks the time domain exactly as Parseval says
+it should; it was the noise term that lied. (Single-
+frame swaps do not isolate any of this: a swapped frame
+re-rolls every later frame's noise realisation, the
+decoder seeding its PNS noise from each access unit.)
+
+The fix prices the noise exactly, inside
+decoded_error_long only: on a channel carrying a TNS
+filter, a PNS band now charges the base error against
+the synthesised reconstruction over the band, plus, per
+coefficient, the transmitted noise energy per
+coefficient times the synthesis filter's impulse-
+response tail energy from that coefficient to the
+region end (1 outside the region, where the decoder
+applies no filter). The unshaped branch of the charge
+is untouched, so the unshaped candidate's error is
+bit-identical to before and every slice-28 outcome is
+preserved by construction; the intensity stage never
+sees a shaped candidate (it refuses TNS frames), so it
+is unaffected, and frame_error is deliberately not
+changed (it prices same-shaping comparisons inside
+candidate construction and is shared with the force-on
+path, whose output stays bit-identical). The corrected
+metric reads 12.56 against the unshaped 9.51 on the
+steady choice frames (frame 0: 3.16 against 2.60) and
+rejects the shaped candidate on all 16. Delay-
+compensated SNR against the reference decoder (48 kHz,
+frames 2+ of 32, automatic mode, before -> after):
+
+  pattern mono    32k: 14.51 -> 15.56   48k: 15.62 -> 15.84
+                  64k: 17.87 -> 17.87   96k: 21.69 -> 21.69
+                 128k: 24.94 -> 24.94
+  pattern stereo  48k: 21.74 -> 21.85; every other
+  standard-set value unchanged (pattern stereo 18.53 /
+  25.29 / 38.27 / 43.37 / 44.82 at 32k-288k, sine
+  53.77, pair 54.21, full-scale 55.98, dual mono 54.15,
+  centre 53.93, sweep 57.56, clicks 29.20 / 52.62,
+  noise -0.62 / 11.14).
+
+At 32 kbit/s per channel mono the automatic stream is
+byte-identical to the TNS-off stream, so it scores
+exactly its 15.56 dB and the residual is closed, not
+narrowed. Only three standard-set streams change bytes
+at all (pattern mono 32k and 48k, pattern stereo 48k;
+all improved); every other measured stream is byte-
+identical to the pre-slice encoder, and no golden hash
+changed. The encoder suite gained
+test_tns_pns_choice_pricing (15116 -> 15381 checks),
+pinning the mono 32k byte identity with TNS-off and the
+survival of the genuine shaped win at mono 64k; it
+fails 1 check against the pre-fix encoder. The
+bit-exactness matrix and the 7,912-frame external
+budget probe stay clean (0 over-budget frames), the
+AAC suites are ASan/UBSan clean, and repeated encodes
+are byte-identical. Encode time is unchanged on the
+standard corpus (0.998x) and within 1.02-1.08x on
+choice-heavy pattern encodes (3000 frames, CPU time):
+the added work is one impulse-response computation
+(region length x filter order) per shaped-candidate
+measurement. Two honest residuals remain. The corrected
+charge is the expectation over the decoder's noise
+realisation; a single decoder's draw scatters around it
+(the in-house decoder's steady-frame draw measured
+17.87 against the metric's 12.56 -- an unfavourable
+draw; the reference decoder's draw is the one the
+harness scores, and the corrected ranking holds with
+margin under both). And short frames still receive no
+finished-candidate comparison: on this corpus that
+costs nothing measurable (the gate admits no short
+frame on the pattern, and the click train's numbers
+are pinned to the gate, slice 16), so extending the
+comparison there remains unbuilt future work rather
+than a known loss. With this slice no known AAC
+quality residual remains on the standard set.
+
 Slice 21 (2026-12-08) added frame-level rate control to
 the H.264 encoder, its last fixed-parameter mode:
 `target_bitrate` (with `frame_rate`) in the encode config
