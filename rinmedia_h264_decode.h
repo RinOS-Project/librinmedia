@@ -12,8 +12,10 @@ extern "C" {
 #define RIN_MEDIA_H264_DECODE_ABI_V1 1u
 /* Original H.264 decoder for the subset the RinOS media stack
  * consumes and produces (see rinmedia_h264_encode.h): Baseline-family
- * profiles with CAVLC entropy coding, 8-bit 4:2:0, frame pictures
- * only (frame_mbs_only_flag = 1), one slice per picture, and the
+ * profiles with CAVLC entropy coding and Main profile with CABAC
+ * entropy coding (entropy_coding_mode_flag = 1, any
+ * cabac_init_idc), 8-bit 4:2:0, frame pictures only
+ * (frame_mbs_only_flag = 1), one slice per picture, and the
  * macroblock shapes I_16x16, I_4x4, P_L0_16x16 and P_Skip with a
  * single active L0 reference (the most recent reference picture).
  * Inverse quantisation, the integer transforms, intra prediction,
@@ -24,9 +26,10 @@ extern "C" {
  *
  * Explicit unsupported boundaries (a typed
  * RIN_MEDIA_H264_DECODE_UNSUPPORTED, never a silent approximation):
- * CABAC, B/SP/SI slices, I_PCM macroblocks, sub-16x16 inter
+ * B/SP/SI slices, I_PCM macroblocks, sub-16x16 inter
  * partitions (P_L0_16x8 / 8x16 / 8x8 / 8x8ref0), multiple active L0
- * references, reference-list reordering, weighted prediction,
+ * references (a coded ref_idx other than 0), reference-list
+ * reordering, weighted prediction,
  * 8x8 transform (transform_8x8_mode_flag), scaling matrices,
  * slice groups (FMO), redundant pictures, interlaced / field /
  * MBAFF pictures, chroma formats other than 4:2:0, bit depths other

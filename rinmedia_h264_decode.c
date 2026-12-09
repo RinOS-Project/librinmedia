@@ -1,12 +1,16 @@
 /* SPDX-License-Identifier: MIT */
 /* Original H.264 decoder: see rinmedia_h264_decode.h for the
  * supported subset and the explicit unsupported boundaries. Written
- * from the structure of ITU-T H.264 (bitstream syntax, CAVLC,
- * inverse quantisation and transforms, intra prediction, motion
- * compensation, reference management and the deblocking filter);
- * the only borrowed material is the standard's normative constant
- * tables. No third-party decoder code was copied. */
+ * from the structure of ITU-T H.264 (bitstream syntax, CAVLC and
+ * CABAC entropy coding, inverse quantisation and transforms, intra
+ * prediction, motion compensation, reference management and the
+ * deblocking filter); the only borrowed material is the standard's
+ * normative constant tables (including the CABAC context
+ * initialisation and arithmetic tables in rinmedia_h264_cabac.h,
+ * shared with the encoder). No third-party decoder code was
+ * copied. */
 #include "rinmedia_h264_decode.h"
+#include "rinmedia_h264_cabac.h"
 
 #include <string.h>
 
@@ -424,6 +428,14 @@ typedef struct H264Layout {
     size_t nz_luma_off;   /* uint8[max_blk] */
     size_t i4_modes_off;  /* uint8[max_blk] */
     size_t nz_chroma_off; /* uint8[2 * max_cblk] */
+    /* CABAC per-macroblock syntax records (clause 9.3.3.1.1
+     * neighbour derivations); written for every macroblock of a
+     * CABAC picture, unused by the CAVLC path. */
+    size_t cab_cbp_off;     /* uint8[max_mb] */
+    size_t cab_flags_off;   /* uint8[max_mb] */
+    size_t cab_cmode_off;   /* uint8[max_mb] */
+    size_t cab_qpdelta_off; /* int8[max_mb] */
+    size_t cab_mvd_off;     /* int16[max_mb * 2] */
     size_t total;
     uint32_t max_mb;
     uint32_t max_blk;   /* 4x4 luma blocks at max geometry */
@@ -460,6 +472,17 @@ static void h264_layout_compute(uint32_t max_width, uint32_t max_height,
     off += l->max_blk;
     l->nz_chroma_off = off;
     off += 2u * l->max_cblk;
+    l->cab_cbp_off = off;
+    off += l->max_mb;
+    l->cab_flags_off = off;
+    off += l->max_mb;
+    l->cab_cmode_off = off;
+    off += l->max_mb;
+    l->cab_qpdelta_off = off;
+    off += l->max_mb;
+    off = h264_align4(off);
+    l->cab_mvd_off = off;
+    off += sizeof(int16_t) * 2u * l->max_mb;
     l->total = off;
 }
 
@@ -1075,7 +1098,13 @@ typedef struct H264Pic {
     uint8_t* nz_luma;   /* per 4x4 luma block: TotalCoeffs */
     uint8_t* nz_chroma; /* per component per 4x4 chroma block */
     uint8_t* i4_modes;  /* per 4x4 luma block: mode, 0xff = not I4 */
-    int qp;             /* current macroblock's luma QP */
+    /* CABAC syntax records per macroblock (see H264Layout). */
+    uint8_t* cab_cbp;     /* CodedBlockPatternLuma | chroma << 4 */
+    uint8_t* cab_flags;   /* H264_DCAB_FLAG_* */
+    uint8_t* cab_cmode;   /* intra_chroma_pred_mode (intra MBs) */
+    int8_t* cab_qpdelta;  /* coded mb_qp_delta, 0 when none */
+    int16_t* cab_mvd;     /* per macroblock: mvd_l0 x, y */
+    int qp;               /* current macroblock's luma QP */
 } H264Pic;
 
 static int h264_blk_idx(int bx, int by)
@@ -2090,6 +2119,1071 @@ static int h264_decode_mb_i(H264Pic* p, H264Bits* b, int mbx, int mby)
 }
 
 /* ------------------------------------------------------------------ */
+/* CABAC decoding (ITU-T H.264 clause 9.3): the arithmetic engine
+ * of clause 9.3.3.2 and the syntax readers for exactly the
+ * macroblock subset the CAVLC path accepts (I_NxN, I_16x16,
+ * P_L0_16x16, P_Skip; single reference; no 8x8 transform). The
+ * prediction, reconstruction, motion compensation and deblocking
+ * code is shared with the CAVLC path; only the entropy layer and
+ * the macroblock syntax walk are duplicated, so the CAVLC path is
+ * untouched. Per-macroblock syntax records in the picture context
+ * (cab_cbp / cab_flags / cab_cmode / cab_qpdelta / cab_mvd) feed
+ * the clause 9.3.3.1.1 neighbour derivations, mirroring the
+ * encoder's records bit for bit in meaning. */
+
+#define H264_DCAB_FLAG_SKIP 0x01u
+#define H264_DCAB_FLAG_INTRA 0x02u
+#define H264_DCAB_FLAG_I16 0x04u
+#define H264_DCAB_FLAG_QPD 0x08u
+#define H264_DCAB_FLAG_DC 0x10u
+#define H264_DCAB_FLAG_CDC0 0x20u
+#define H264_DCAB_FLAG_CDC1 0x40u
+
+typedef struct H264CabacDec {
+    const uint8_t* data;
+    size_t size;
+    size_t pos;     /* next raw byte to consume */
+    int zero_run;   /* consecutive emitted 0x00 bytes */
+    int overrun;
+    uint32_t bitbuf;
+    int bitcount;
+    uint32_t range;  /* codIRange */
+    uint32_t offset; /* codIOffset */
+    uint8_t pstate[276];
+    uint8_t mps[276];
+    int mb_width;
+    int mb_height;
+    /* The current macroblock's coded block patterns, filled in as
+     * its syntax is read (the coded_block_pattern derivation reads
+     * the already-read bins of the current macroblock). */
+    int cur_cbp_luma;
+    int cur_cbp_chroma;
+} H264CabacDec;
+
+/* Consume one RBSP byte (emulation prevention removed), mirroring
+ * hb_byte; -1 at the end of the span. */
+static int cabd_byte(H264CabacDec* d)
+{
+    for (;;) {
+        uint8_t v;
+        if (d->pos >= d->size) return -1;
+        v = d->data[d->pos++];
+        if (d->zero_run >= 2 && v == 0x03u) {
+            d->zero_run = 0;
+            continue;
+        }
+        d->zero_run = v == 0u ? d->zero_run + 1 : 0;
+        return v;
+    }
+}
+
+static int cabd_bit(H264CabacDec* d)
+{
+    int bit;
+    if (d->bitcount == 0) {
+        int byte = cabd_byte(d);
+        if (byte < 0) {
+            d->overrun = 1;
+            return 0;
+        }
+        d->bitbuf = (uint32_t)byte;
+        d->bitcount = 8;
+    }
+    bit = (int)((d->bitbuf >> (d->bitcount - 1)) & 1u);
+    d->bitcount--;
+    return bit;
+}
+
+static void cabd_renorm(H264CabacDec* d)
+{
+    while (d->range < 256u) {
+        d->range <<= 1;
+        d->offset = (d->offset << 1) | (uint32_t)cabd_bit(d);
+    }
+}
+
+/* DecodeDecision (clause 9.3.3.2.1) for ctxIdx 0..275. */
+static int cabd_bin(H264CabacDec* d, int ctx)
+{
+    uint32_t lps =
+        rin_cabac_range_lps[d->pstate[ctx]][(d->range >> 6) & 3u];
+    int bin;
+    d->range -= lps;
+    if (d->offset >= d->range) {
+        bin = 1 - (int)d->mps[ctx];
+        d->offset -= d->range;
+        d->range = lps;
+        if (d->pstate[ctx] == 0u) d->mps[ctx] ^= 1u;
+        d->pstate[ctx] = rin_cabac_trans_lps[d->pstate[ctx]];
+    } else {
+        bin = (int)d->mps[ctx];
+        d->pstate[ctx] = rin_cabac_trans_mps[d->pstate[ctx]];
+    }
+    cabd_renorm(d);
+    return bin;
+}
+
+/* DecodeBypass (clause 9.3.3.2.3). */
+static int cabd_bypass(H264CabacDec* d)
+{
+    int bin;
+    d->offset = (d->offset << 1) | (uint32_t)cabd_bit(d);
+    if (d->offset >= d->range) {
+        bin = 1;
+        d->offset -= d->range;
+    } else {
+        bin = 0;
+    }
+    return bin;
+}
+
+/* DecodeTerminate (clause 9.3.3.2.4) on the fixed ctxIdx 276. */
+static int cabd_terminate(H264CabacDec* d)
+{
+    d->range -= 2u;
+    if (d->offset >= d->range) return 1;
+    cabd_renorm(d);
+    return 0;
+}
+
+/* Initialise the engine from the post-header reader state: the
+ * header reader's pending partial byte (if any) is finished by
+ * the cabac_alignment_one_bit padding, so the arithmetic data
+ * starts at the next byte boundary, which is where the byte
+ * reader continues. Contexts initialise per clause 9.3.1.1. */
+static void cabd_init_slice(H264CabacDec* d, const H264Bits* b,
+                            int is_p, int cabac_init_idc, int slice_qp,
+                            int mb_width, int mb_height)
+{
+    int i;
+    memset(d, 0, sizeof(*d));
+    d->data = b->data;
+    d->size = b->size;
+    d->pos = b->pos;
+    d->zero_run = b->zero_run;
+    d->range = 510u;
+    d->offset = 0;
+    for (i = 0; i < 9; ++i)
+        d->offset = (d->offset << 1) | (uint32_t)cabd_bit(d);
+    d->mb_width = mb_width;
+    d->mb_height = mb_height;
+    {
+        int qp = slice_qp < 0 ? 0 : (slice_qp > 51 ? 51 : slice_qp);
+        for (i = 0; i < 276; ++i) {
+            int m, n, pre;
+            if (is_p) {
+                const int8_t (*tab)[2] =
+                    cabac_init_idc == 0
+                        ? rin_cabac_init_p0
+                        : cabac_init_idc == 1
+                              ? rin_cabac_init_p1
+                              : rin_cabac_init_p2;
+                m = tab[i][0];
+                n = tab[i][1];
+            } else {
+                m = rin_cabac_init_i[i][0];
+                n = rin_cabac_init_i[i][1];
+            }
+            pre = ((m * qp) >> 4) + n;
+            pre = pre < 1 ? 1 : (pre > 126 ? 126 : pre);
+            if (pre <= 63) {
+                d->pstate[i] = (uint8_t)(63 - pre);
+                d->mps[i] = 0;
+            } else {
+                d->pstate[i] = (uint8_t)(pre - 64);
+                d->mps[i] = 1;
+            }
+        }
+    }
+}
+
+/* ---- neighbour derivations (clause 9.3.3.1.1) on the decoder's
+ * per-macroblock records ---- */
+
+/* mb_type condition (9.3.3.1.1.3): 0 for an unavailable or I_NxN
+ * neighbour, else 1. */
+static int cabd_mbtype_cond(const H264Pic* p, int mbx, int mby)
+{
+    int ca = 0, cb = 0;
+    if (mbx > 0) {
+        uint8_t f = p->cab_flags[mby * p->mb_width + mbx - 1];
+        ca = ((f & H264_DCAB_FLAG_INTRA) != 0u &&
+              (f & H264_DCAB_FLAG_I16) == 0u)
+                 ? 0
+                 : 1;
+    }
+    if (mby > 0) {
+        uint8_t f = p->cab_flags[(mby - 1) * p->mb_width + mbx];
+        cb = ((f & H264_DCAB_FLAG_INTRA) != 0u &&
+              (f & H264_DCAB_FLAG_I16) == 0u)
+                 ? 0
+                 : 1;
+    }
+    return ca + cb;
+}
+
+/* mb_skip_flag (9.3.3.1.1.1). */
+static int cabd_dec_skip_flag(H264CabacDec* d, const H264Pic* p,
+                              int mbx, int mby)
+{
+    int ca = 0, cb = 0;
+    if (mbx > 0)
+        ca = (p->cab_flags[mby * p->mb_width + mbx - 1] &
+              H264_DCAB_FLAG_SKIP) != 0u
+                 ? 0
+                 : 1;
+    if (mby > 0)
+        cb = (p->cab_flags[(mby - 1) * p->mb_width + mbx] &
+              H264_DCAB_FLAG_SKIP) != 0u
+                 ? 0
+                 : 1;
+    return cabd_bin(d, 11 + ca + cb);
+}
+
+/* mb_type for I slices (Table 9-36). Returns 0 = I_NxN,
+ * 1 = I_16x16 (outputs set), 2 = I_PCM. */
+static int cabd_dec_mb_type_i(H264CabacDec* d, const H264Pic* p,
+                              int mbx, int mby, int* i16_mode,
+                              int* cbp_luma15, int* cbp_chroma)
+{
+    int inc = cabd_mbtype_cond(p, mbx, mby);
+    if (cabd_bin(d, 3 + inc) == 0) return 0;
+    if (cabd_terminate(d) != 0) return 2;
+    *cbp_luma15 = cabd_bin(d, 6);
+    if (cabd_bin(d, 7) != 0) {
+        *cbp_chroma = cabd_bin(d, 8) != 0 ? 2 : 1;
+    } else {
+        /* Table 9-41: with bin 3 == 0 the pred-mode bins move to
+         * ctxIdx 9 and 10. */
+        *cbp_chroma = 0;
+    }
+    {
+        /* The pred-mode bins are most-significant-bit first; the
+         * two reads are sequenced explicitly -- combining them in
+         * one expression would leave their order unspecified. */
+        int hi = cabd_bin(d, 9);
+        int lo = cabd_bin(d, 10);
+        *i16_mode = (hi << 1) | lo;
+    }
+    return 1;
+}
+
+/* mb_type for P slices (Table 9-37). Returns 0 = P_L0_16x16,
+ * 1 = I_NxN, 2 = I_16x16 (outputs set), 3 = sub-16x16 inter
+ * (unsupported), 4 = I_PCM (unsupported). */
+static int cabd_dec_mb_type_p(H264CabacDec* d, const H264Pic* p,
+                              int mbx, int mby, int* i16_mode,
+                              int* cbp_luma15, int* cbp_chroma)
+{
+    if (cabd_bin(d, 14) == 0) {
+        if (cabd_bin(d, 15) != 0) return 3;      /* 011 / 010 */
+        if (cabd_bin(d, 16) != 0) return 3;     /* 001 */
+        return 0;                               /* 000 */
+    }
+    /* Intra: suffix per Table 9-36 at ctxIdxOffset 17. */
+    if (cabd_bin(d, 17) == 0) return 1;
+    if (cabd_terminate(d) != 0) return 4;
+    *cbp_luma15 = cabd_bin(d, 18);
+    if (cabd_bin(d, 19) != 0) {
+        *cbp_chroma = cabd_bin(d, 19) != 0 ? 2 : 1;
+    } else {
+        *cbp_chroma = 0;
+    }
+    {
+        /* Sequenced explicitly, as in the I-slice reader: the
+         * first bin is the pred mode's high bit. */
+        int hi = cabd_bin(d, 20);
+        int lo = cabd_bin(d, 20);
+        *i16_mode = (hi << 1) | lo;
+    }
+    return 2;
+}
+
+/* prev_intra4x4_pred_mode_flag / rem_intra4x4_pred_mode: the flag
+ * at ctxIdx 68, the 3-bit remainder at ctxIdx 69 (all three bins,
+ * least significant bit first). */
+static int cabd_dec_i4_mode(H264CabacDec* d, int mpm)
+{
+    int rem;
+    if (cabd_bin(d, 68) != 0) return mpm;
+    /* The three remainder bins are least-significant-bit first
+     * and MUST be read in that order: keep the reads in separate
+     * statements, because the evaluation order of operands in a
+     * single expression is unspecified and each read advances
+     * the arithmetic decoder. */
+    rem = cabd_bin(d, 69);
+    rem |= cabd_bin(d, 69) << 1;
+    rem |= cabd_bin(d, 69) << 2;
+    return rem < mpm ? rem : rem + 1;
+}
+
+/* intra_chroma_pred_mode: TU cMax=3 at ctxIdxOffset 64 (bin 0
+ * condition per 9.3.3.1.1.8, bins 1..2 at ctxIdx 67). */
+static int cabd_dec_chroma_mode(H264CabacDec* d, const H264Pic* p,
+                                int mbx, int mby)
+{
+    int ca = 0, cb = 0;
+    if (mbx > 0) {
+        int ni = mby * p->mb_width + mbx - 1;
+        if ((p->cab_flags[ni] & H264_DCAB_FLAG_INTRA) != 0u &&
+            p->cab_cmode[ni] != 0u)
+            ca = 1;
+    }
+    if (mby > 0) {
+        int ni = (mby - 1) * p->mb_width + mbx;
+        if ((p->cab_flags[ni] & H264_DCAB_FLAG_INTRA) != 0u &&
+            p->cab_cmode[ni] != 0u)
+            cb = 1;
+    }
+    if (cabd_bin(d, 64 + ca + cb) == 0) return 0;
+    if (cabd_bin(d, 67) == 0) return 1;
+    return cabd_bin(d, 67) == 0 ? 2 : 3;
+}
+
+/* coded_block_pattern condition for one luma bin (9.3.3.1.1.4):
+ * the neighbours are 8x8 luma blocks (clause 6.4.11.2). */
+static int cabd_cbp_luma_cond(H264CabacDec* d, const H264Pic* p,
+                              int mbx, int mby, int k, int is_b)
+{
+    int bx = k & 1, by = k >> 1;
+    if (!is_b) { /* A: block (bx-1, by) */
+        if (bx == 1) /* the current MB's own prior bin */
+            return (d->cur_cbp_luma >> (k - 1)) & 1 ? 0 : 1;
+        if (mbx == 0) return 0;
+        {
+            int ni = mby * p->mb_width + mbx - 1;
+            if ((p->cab_flags[ni] & H264_DCAB_FLAG_SKIP) == 0u &&
+                ((p->cab_cbp[ni] >> (by * 2 + 1)) & 1) != 0)
+                return 0;
+            return 1;
+        }
+    }
+    /* B: block (bx, by-1) */
+    if (by == 1)
+        return (d->cur_cbp_luma >> (k - 2)) & 1 ? 0 : 1;
+    if (mby == 0) return 0;
+    {
+        int ni = (mby - 1) * p->mb_width + mbx;
+        if ((p->cab_flags[ni] & H264_DCAB_FLAG_SKIP) == 0u &&
+            ((p->cab_cbp[ni] >> (2 + bx)) & 1) != 0)
+            return 0;
+        return 1;
+    }
+}
+
+/* coded_block_pattern chroma condition (9.3.3.1.1.4) for bin
+ * binidx (0 or 1) of the chroma suffix. */
+static int cabd_cbp_chroma_cond(const H264Pic* p, int mbx, int mby,
+                                int binidx)
+{
+    int ca = 0, cb = 0;
+    if (mbx > 0) {
+        int ni = mby * p->mb_width + mbx - 1;
+        int chroma = (p->cab_cbp[ni] >> 4) & 3;
+        if ((p->cab_flags[ni] & H264_DCAB_FLAG_SKIP) == 0u &&
+            (binidx == 0 ? chroma != 0 : chroma == 2))
+            ca = 1;
+    }
+    if (mby > 0) {
+        int ni = (mby - 1) * p->mb_width + mbx;
+        int chroma = (p->cab_cbp[ni] >> 4) & 3;
+        if ((p->cab_flags[ni] & H264_DCAB_FLAG_SKIP) == 0u &&
+            (binidx == 0 ? chroma != 0 : chroma == 2))
+            cb = 1;
+    }
+    return ca + 2 * cb;
+}
+
+/* coded_block_pattern (clause 9.3.2.6): the four luma bins at
+ * ctxIdxOffset 73 (bin k is bit k of CodedBlockPatternLuma), then
+ * the chroma TU at ctxIdxOffset 77. */
+static void cabd_dec_cbp(H264CabacDec* d, const H264Pic* p, int mbx,
+                         int mby, int* cbp_luma, int* cbp_chroma)
+{
+    int k, luma = 0;
+    d->cur_cbp_luma = 0;
+    for (k = 0; k < 4; ++k) {
+        int inc = cabd_cbp_luma_cond(d, p, mbx, mby, k, 0) +
+                  2 * cabd_cbp_luma_cond(d, p, mbx, mby, k, 1);
+        if (cabd_bin(d, 73 + inc) != 0) {
+            luma |= 1 << k;
+            d->cur_cbp_luma = luma;
+        }
+    }
+    *cbp_luma = luma;
+    if (cabd_bin(d, 77 + cabd_cbp_chroma_cond(p, mbx, mby, 0)) == 0) {
+        *cbp_chroma = 0;
+    } else {
+        *cbp_chroma =
+            cabd_bin(d, 77 + 4 + cabd_cbp_chroma_cond(p, mbx, mby, 1)) !=
+                    0
+                ? 2
+                : 1;
+    }
+    d->cur_cbp_chroma = *cbp_chroma;
+}
+
+/* mb_qp_delta (clause 9.3.2.7): the U binarization of the
+ * se-mapped value at ctxIdxOffset 60; bin 0's condition is
+ * 9.3.3.1.1.5. Returns the delta (range-checked by the caller). */
+static int cabd_dec_qp_delta(H264CabacDec* d, const H264Pic* p,
+                             int mb_idx)
+{
+    int inc = 0, ones = 0, v;
+    if (mb_idx > 0) {
+        int pi = mb_idx - 1;
+        uint8_t pf = p->cab_flags[pi];
+        if ((pf & H264_DCAB_FLAG_SKIP) == 0u &&
+            (((pf & H264_DCAB_FLAG_I16) != 0u) ||
+             (p->cab_cbp[pi] & 0x3fu) != 0u) &&
+            p->cab_qpdelta[pi] != 0)
+            inc = 1;
+    }
+    for (;;) {
+        int ctx = ones == 0 ? 60 + inc : (ones == 1 ? 62 : 63);
+        if (cabd_bin(d, ctx) == 0) break;
+        if (++ones > 51) {
+            d->overrun = 1;
+            return 0;
+        }
+    }
+    v = ones;
+    return (v & 1) != 0 ? (v + 1) / 2 : -(v / 2);
+}
+
+/* ref_idx_l0 (U binarization, ctxIdxOffset 54). In every stream
+ * this decoder can have accepted up to the current macroblock,
+ * all neighbours carry ref_idx 0, so the 9.3.3.1.1.6 condition
+ * terms are all 0 (unavailable / skip / intra neighbours give 0,
+ * and refIdxZeroFlag is 1 for every decoded neighbour); bin 0
+ * therefore always uses ctxIdx 54. */
+static int cabd_dec_ref_idx(H264CabacDec* d)
+{
+    int ones = 0;
+    for (;;) {
+        int ctx = ones == 0 ? 54 : (ones == 1 ? 58 : 59);
+        if (cabd_bin(d, ctx) == 0) break;
+        if (++ones > 32) {
+            d->overrun = 1;
+            return 0;
+        }
+    }
+    return ones;
+}
+
+/* mvd component (UEG3, clause 9.3.2.3): TU prefix with uCoff 9 at
+ * ctxIdxOffset 40 (x) / 47 (y), EG3 suffix and sign in bypass.
+ * The prefix bin 0 condition is 9.3.3.1.1.7. */
+static int cabd_dec_mvd(H264CabacDec* d, const H264Pic* p, int mbx,
+                        int mby, int comp)
+{
+    const int off = comp == 0 ? 40 : 47;
+    int aa = 0, ab = 0, inc, ones = 0, a;
+    if (mbx > 0) {
+        int ni = mby * p->mb_width + mbx - 1;
+        if (p->mb_kind[ni] == 1u) {
+            int v = p->cab_mvd[ni * 2 + comp];
+            aa = v < 0 ? -v : v;
+        }
+    }
+    if (mby > 0) {
+        int ni = (mby - 1) * p->mb_width + mbx;
+        if (p->mb_kind[ni] == 1u) {
+            int v = p->cab_mvd[ni * 2 + comp];
+            ab = v < 0 ? -v : v;
+        }
+    }
+    inc = (aa > 32 || ab > 32 || aa + ab > 32)
+              ? 2
+              : (aa + ab > 2 ? 1 : 0);
+    /* The prefix is the TU binarization of min(9, abs): nine ones
+     * are complete in themselves (no terminating zero follows;
+     * the EG3 suffix comes next). */
+    for (;;) {
+        int ctx;
+        if (ones == 9) break;
+        ctx = off + (ones == 0   ? inc
+                     : ones == 1 ? 3
+                     : ones == 2 ? 4
+                     : ones == 3 ? 5
+                                 : 6);
+        if (cabd_bin(d, ctx) == 0) break;
+        ones++;
+    }
+    a = ones;
+    if (ones == 9) {
+        /* EG3 suffix for (abs - 9), bypass bins. */
+        int k = 3, s = 0;
+        for (;;) {
+            if (cabd_bypass(d) != 0) {
+                s += 1 << k;
+                if (++k > 24) {
+                    d->overrun = 1;
+                    return 0;
+                }
+            } else {
+                int j, val = 0;
+                for (j = 0; j < k; ++j)
+                    val = (val << 1) | cabd_bypass(d);
+                s += val;
+                break;
+            }
+        }
+        a = 9 + s;
+    }
+    if (a != 0 && cabd_bypass(d) != 0) a = -a;
+    return a;
+}
+
+/* ---- residual_block_cabac (clause 7.3.5.3.3) ---- */
+
+static const int8_t cabd_cat_off_cbf[5] = {0, 4, 8, 12, 16};
+static const int8_t cabd_cat_off_sig[5] = {0, 15, 29, 44, 47};
+static const int8_t cabd_cat_off_level[5] = {0, 10, 20, 30, 39};
+
+/* coded_block_flag condition for the macroblock-granularity
+ * categories 0 (Intra_16x16 DC) and 3 (chroma DC): the
+ * neighbour's stored coded flag for its corresponding DC block,
+ * or cur_intra when the neighbour macroblock is unavailable
+ * (9.3.3.1.1.9). A neighbour that never had the block (not
+ * Intra_16x16 for cat 0, CodedBlockPatternChroma == 0 for cat 3)
+ * has the flag clear, which is the unavailable case of the
+ * clause. */
+static int cabd_cbf_cond_dc(const H264Pic* p, int mbx, int mby,
+                            int is_b, int cur_intra, uint8_t flag_bit)
+{
+    int nx = is_b ? mbx : mbx - 1;
+    int ny = is_b ? mby - 1 : mby;
+    if (nx < 0 || ny < 0) return cur_intra;
+    return (p->cab_flags[ny * p->mb_width + nx] & flag_bit) != 0u
+               ? 1
+               : 0;
+}
+
+/* coded_block_flag context for categories 1/2 (4x4 luma blocks,
+ * clause 6.4.11.4 neighbours) and 4 (4x4 chroma blocks, clause
+ * 6.4.11.5), per 9.3.3.1.1.9. */
+static int cabd_cbf_ctx_blocks(const H264Pic* p, int cat, int mbx,
+                               int mby, int bx, int by, int comp,
+                               int cur_intra)
+{
+    int ca, cb;
+    if (cat == 4) {
+        const int cgw = p->mb_width * 2;
+        const size_t plane =
+            (size_t)comp * (size_t)(p->mb_width * 2 * p->mb_height * 2);
+        const int gx = mbx * 2 + bx, gy = mby * 2 + by;
+        if (bx > 0)
+            ca = p->nz_chroma[plane + gy * cgw + gx - 1] > 0;
+        else if (mbx == 0)
+            ca = cur_intra;
+        else {
+            int ni = mby * p->mb_width + mbx - 1;
+            if ((p->cab_flags[ni] & H264_DCAB_FLAG_SKIP) != 0u ||
+                ((p->cab_cbp[ni] >> 4) & 3) != 2)
+                ca = 0;
+            else
+                ca = p->nz_chroma[plane + gy * cgw + (mbx - 1) * 2 + 1] >
+                     0;
+        }
+        if (by > 0)
+            cb = p->nz_chroma[plane + (gy - 1) * cgw + gx] > 0;
+        else if (mby == 0)
+            cb = cur_intra;
+        else {
+            int ni = (mby - 1) * p->mb_width + mbx;
+            if ((p->cab_flags[ni] & H264_DCAB_FLAG_SKIP) != 0u ||
+                ((p->cab_cbp[ni] >> 4) & 3) != 2)
+                cb = 0;
+            else
+                cb = p->nz_chroma[plane + ((mby - 1) * 2 + 1) * cgw + gx] >
+                     0;
+        }
+    } else {
+        const int gw = p->mb_width * 4;
+        const int gx = mbx * 4 + bx, gy = mby * 4 + by;
+        if (bx > 0)
+            ca = p->nz_luma[gy * gw + gx - 1] > 0;
+        else if (mbx == 0)
+            ca = cur_intra;
+        else {
+            int ni = mby * p->mb_width + mbx - 1;
+            if ((p->cab_flags[ni] & H264_DCAB_FLAG_SKIP) != 0u ||
+                ((p->cab_cbp[ni] >> ((by >> 1) * 2 + 1)) & 1) == 0)
+                ca = 0;
+            else
+                ca = p->nz_luma[gy * gw + (mbx - 1) * 4 + 3] > 0;
+        }
+        if (by > 0)
+            cb = p->nz_luma[(gy - 1) * gw + gx] > 0;
+        else if (mby == 0)
+            cb = cur_intra;
+        else {
+            int ni = (mby - 1) * p->mb_width + mbx;
+            if ((p->cab_flags[ni] & H264_DCAB_FLAG_SKIP) != 0u ||
+                ((p->cab_cbp[ni] >> (2 + (bx >> 1))) & 1) == 0)
+                cb = 0;
+            else
+                cb = p->nz_luma[((mby - 1) * 4 + 3) * gw + gx] > 0;
+        }
+    }
+    return 85 + cabd_cat_off_cbf[cat] + ca + 2 * cb;
+}
+
+/* Read one residual block in CABAC form, filling scan_out in scan
+ * order at scan_start (the same contract as h264_cavlc_block) and
+ * reporting the coded_block_flag. (bx, by) is the block position
+ * within the macroblock for categories 1/2 (4x4 luma grid) and 4
+ * (2x2 chroma grid); comp selects the chroma component for
+ * categories 3/4. */
+static int cabd_dec_block(H264Pic* p, H264CabacDec* d, int cat,
+                          int mbx, int mby, int bx, int by, int comp,
+                          int cur_intra, int32_t* scan, int scan_start,
+                          int* total, int* coded_flag)
+{
+    static const int8_t max_coeffs[5] = {16, 15, 16, 4, 15};
+    const int maxc = max_coeffs[cat];
+    int ctx, flag, i;
+    if (cat == 0 || cat == 3) {
+        uint8_t bit = cat == 0 ? H264_DCAB_FLAG_DC
+                               : (comp == 0 ? H264_DCAB_FLAG_CDC0
+                                            : H264_DCAB_FLAG_CDC1);
+        int ca = cabd_cbf_cond_dc(p, mbx, mby, 0, cur_intra, bit);
+        int cb = cabd_cbf_cond_dc(p, mbx, mby, 1, cur_intra, bit);
+        ctx = 85 + cabd_cat_off_cbf[cat] + ca + 2 * cb;
+    } else {
+        ctx = cabd_cbf_ctx_blocks(p, cat, mbx, mby, bx, by, comp,
+                                  cur_intra);
+    }
+    flag = cabd_bin(d, ctx);
+    *coded_flag = flag;
+    *total = 0;
+    if (flag == 0) return RIN_MEDIA_H264_DECODE_OK;
+    {
+        int sig_idx[16];
+        int nsig = 0, num_coeff = maxc, ngt1 = 0, neq1 = 0, s;
+        int hit_last = 0;
+        for (i = 0; i < num_coeff - 1; ++i) {
+            int inc = cat == 3 ? (i < 2 ? i : 2) : i;
+            int sctx = 105 + cabd_cat_off_sig[cat] + inc;
+            if (cabd_bin(d, sctx) != 0) {
+                int lctx = 166 + cabd_cat_off_sig[cat] + inc;
+                sig_idx[nsig++] = i;
+                if (cabd_bin(d, lctx) != 0) {
+                    num_coeff = i + 1;
+                    hit_last = 1;
+                    break;
+                }
+            }
+        }
+        if (!hit_last)
+            sig_idx[nsig++] = num_coeff - 1;
+        for (s = nsig - 1; s >= 0; --s) {
+            int pos = sig_idx[s];
+            int ones = 0, v, coeff;
+            for (;;) {
+                int lctx;
+                if (ones == 14) break;
+                if (ones == 0)
+                    lctx = 227 + cabd_cat_off_level[cat] +
+                           (ngt1 != 0
+                                ? 0
+                                : (1 + neq1 < 4 ? 1 + neq1 : 4));
+                else
+                    lctx = 227 + cabd_cat_off_level[cat] + 5 +
+                           (ngt1 < 4 - (cat == 3 ? 1 : 0)
+                                ? ngt1
+                                : 4 - (cat == 3 ? 1 : 0));
+                if (cabd_bin(d, lctx) == 0) break;
+                ones++;
+            }
+            v = ones;
+            if (ones == 14) {
+                int k = 0, acc = 0;
+                for (;;) {
+                    if (cabd_bypass(d) != 0) {
+                        acc += 1 << k;
+                        if (++k > 24) {
+                            d->overrun = 1;
+                            return RIN_MEDIA_H264_DECODE_CORRUPT;
+                        }
+                    } else {
+                        int j, val = 0;
+                        for (j = 0; j < k; ++j)
+                            val = (val << 1) | cabd_bypass(d);
+                        acc += val;
+                        break;
+                    }
+                }
+                v = 14 + acc;
+            }
+            coeff = v + 1;
+            if (cabd_bypass(d) != 0) coeff = -coeff;
+            scan[scan_start + pos] = coeff;
+            if (coeff > 1 || coeff < -1)
+                ngt1++;
+            else
+                neq1++;
+            (*total)++;
+        }
+    }
+    return RIN_MEDIA_H264_DECODE_OK;
+}
+
+/* Apply a CABAC-read mb_qp_delta: same validation and QP update
+ * as h264_apply_qp_delta, plus the syntax record. */
+static int cabd_apply_qp_delta(H264Pic* p, H264CabacDec* d, int mb_idx)
+{
+    int delta = cabd_dec_qp_delta(d, p, mb_idx);
+    int q;
+    if (d->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
+    if (delta < -26 || delta > 25) return RIN_MEDIA_H264_DECODE_CORRUPT;
+    q = (p->qp + delta + 52) % 52;
+    p->qp = q;
+    p->mb_qp[mb_idx] = (uint8_t)q;
+    p->cab_qpdelta[mb_idx] = (int8_t)delta;
+    p->cab_flags[mb_idx] |= H264_DCAB_FLAG_QPD;
+    return RIN_MEDIA_H264_DECODE_OK;
+}
+
+/* CABAC form of h264_residual_chroma; also records the chroma DC
+ * coded flags. cur_intra is the current macroblock's intra flag
+ * for the coded_block_flag derivations. */
+static int h264_residual_chroma_cabac(H264Pic* p, H264CabacDec* d,
+                                      int mbx, int mby, int cbp_chroma,
+                                      int cur_intra,
+                                      const uint8_t* pred_u,
+                                      const uint8_t* pred_v)
+{
+    const int gw = p->mb_width * 2;
+    const int mb_idx = mby * p->mb_width + mbx;
+    int32_t dc_final[2][4];
+    int comp, blk;
+    if (cbp_chroma == 0) {
+        int y;
+        for (y = 0; y < 8; ++y) {
+            memcpy(&p->cur_u[(mby * 8 + y) * p->cstride + mbx * 8],
+                   &pred_u[y * 8], 8);
+            memcpy(&p->cur_v[(mby * 8 + y) * p->cstride + mbx * 8],
+                   &pred_v[y * 8], 8);
+        }
+        for (comp = 0; comp < 2; ++comp)
+            for (blk = 0; blk < 4; ++blk)
+                p->nz_chroma[comp * p->mb_width * 2 * p->mb_height * 2 +
+                             (mby * 2 + (blk >> 1)) * gw + mbx * 2 +
+                             (blk & 1)] = 0;
+        return RIN_MEDIA_H264_DECODE_OK;
+    }
+    for (comp = 0; comp < 2; ++comp) {
+        int32_t scan[16];
+        int32_t dcdq[4];
+        int total = 0, i, rc, cflag = 0;
+        int cqp = h264_chroma_qp_of(p, p->qp, comp);
+        for (i = 0; i < 16; ++i) scan[i] = 0;
+        rc = cabd_dec_block(p, d, 3, mbx, mby, 0, 0, comp, cur_intra,
+                            scan, 0, &total, &cflag);
+        if (rc != RIN_MEDIA_H264_DECODE_OK) return rc;
+        if (cflag)
+            p->cab_flags[mb_idx] |= comp == 0 ? H264_DCAB_FLAG_CDC0
+                                              : H264_DCAB_FLAG_CDC1;
+        for (i = 0; i < 4; ++i) dcdq[i] = h264_dequant(scan[i], cqp, 0);
+        {
+            int32_t a = dcdq[0], bb = dcdq[1], c = dcdq[2], dd = dcdq[3];
+            dc_final[comp][0] = h264_asr(a + bb + c + dd + 1, 1);
+            dc_final[comp][1] = h264_asr(a - bb + c - dd + 1, 1);
+            dc_final[comp][2] = h264_asr(a + bb - c - dd + 1, 1);
+            dc_final[comp][3] = h264_asr(a - bb - c + dd + 1, 1);
+        }
+    }
+    for (comp = 0; comp < 2; ++comp) {
+        const uint8_t* pred = comp == 0 ? pred_u : pred_v;
+        uint8_t* plane = comp == 0 ? p->cur_u : p->cur_v;
+        int cqp = h264_chroma_qp_of(p, p->qp, comp);
+        for (blk = 0; blk < 4; ++blk) {
+            int bx = blk & 1, by = blk >> 1;
+            int gx = mbx * 2 + bx, gy = mby * 2 + by;
+            int32_t scan[16];
+            int32_t dq[16];
+            int total = 0, i, rc = RIN_MEDIA_H264_DECODE_OK, cf = 0;
+            for (i = 0; i < 16; ++i) scan[i] = 0;
+            if (cbp_chroma == 2) {
+                rc = cabd_dec_block(p, d, 4, mbx, mby, bx, by, comp,
+                                    cur_intra, scan, 1, &total, &cf);
+                if (rc != RIN_MEDIA_H264_DECODE_OK) return rc;
+            }
+            for (i = 0; i < 16; ++i) dq[i] = 0;
+            for (i = 1; i < 16; ++i) {
+                int pos = h264_zigzag[i];
+                dq[pos] = h264_dequant(scan[i], cqp,
+                                       h264_cat(pos & 3, pos >> 2));
+            }
+            dq[0] = dc_final[comp][blk];
+            h264_recon_add(&pred[by * 4 * 8 + bx * 4], 8, dq,
+                           &plane[(mby * 8 + by * 4) * p->cstride +
+                                  mbx * 8 + bx * 4],
+                           p->cstride);
+            p->nz_chroma[comp * p->mb_width * 2 * p->mb_height * 2 +
+                         gy * gw + gx] = (uint8_t)total;
+        }
+    }
+    return RIN_MEDIA_H264_DECODE_OK;
+}
+
+/* CABAC form of h264_residual_luma_inter. */
+static int h264_residual_luma_inter_cabac(H264Pic* p, H264CabacDec* d,
+                                          int mbx, int mby, int cbp_luma,
+                                          const uint8_t* pred)
+{
+    const int gw = p->mb_width * 4;
+    int blk;
+    for (blk = 0; blk < 16; ++blk) {
+        int bx = h264_blk_bx(blk), by = h264_blk_by(blk);
+        int gx = mbx * 4 + bx, gy = mby * 4 + by;
+        int total = 0;
+        if ((cbp_luma >> ((by >> 1) * 2 + (bx >> 1))) & 1) {
+            int32_t scan[16];
+            int32_t dq[16];
+            int i, rc, cf = 0;
+            for (i = 0; i < 16; ++i) scan[i] = 0;
+            rc = cabd_dec_block(p, d, 2, mbx, mby, bx, by, 0, 0, scan,
+                                0, &total, &cf);
+            if (rc != RIN_MEDIA_H264_DECODE_OK) return rc;
+            h264_dq_block(scan, p->qp, NULL, dq);
+            h264_recon_add(&pred[by * 4 * 16 + bx * 4], 16, dq,
+                           &p->cur_y[(mby * 16 + by * 4) * p->stride +
+                                     mbx * 16 + bx * 4],
+                           p->stride);
+        } else {
+            int y;
+            for (y = 0; y < 4; ++y)
+                memcpy(&p->cur_y[(mby * 16 + by * 4 + y) * p->stride +
+                                 mbx * 16 + bx * 4],
+                       &pred[(by * 4 + y) * 16 + bx * 4], 4);
+        }
+        p->nz_luma[gy * gw + gx] = (uint8_t)total;
+    }
+    return RIN_MEDIA_H264_DECODE_OK;
+}
+
+/* CABAC form of h264_decode_mb_intra: same prediction and
+ * reconstruction flow, CABAC syntax source. */
+static int h264_decode_mb_intra_cabac(H264Pic* p, H264CabacDec* d,
+                                      int mbx, int mby, int is_i16,
+                                      int i16_pred_mode,
+                                      int cbp_luma_i16,
+                                      int cbp_chroma_i16)
+{
+    const int mb_idx = mby * p->mb_width + mbx;
+    const int gw = p->mb_width * 4;
+    uint8_t pred[256];
+    uint8_t pred_u[64], pred_v[64];
+    int cbp_luma, cbp_chroma, chroma_mode, rc;
+    int top_ok = mby > 0 && h264_neighbour_intra_ok(p, mbx, mby - 1);
+    int left_ok = mbx > 0 && h264_neighbour_intra_ok(p, mbx - 1, mby);
+    p->mb_kind[mb_idx] = 0;
+    p->mb_refpic[mb_idx] = -1;
+    p->cab_flags[mb_idx] |= H264_DCAB_FLAG_INTRA;
+    if (is_i16) p->cab_flags[mb_idx] |= H264_DCAB_FLAG_I16;
+    h264_store_mv(p, mbx, mby, 0, 0);
+    if (!is_i16) {
+        int blk;
+        for (blk = 0; blk < 16; ++blk) {
+            int bx = h264_blk_bx(blk), by = h264_blk_by(blk);
+            int gx = mbx * 4 + bx, gy = mby * 4 + by;
+            int mpm = h264_i4_mpm(p, gx, gy);
+            int mode = cabd_dec_i4_mode(d, mpm);
+            if (d->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
+            p->i4_modes[gy * gw + gx] = (uint8_t)mode;
+        }
+    }
+    chroma_mode = cabd_dec_chroma_mode(d, p, mbx, mby);
+    if (d->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
+    p->cab_cmode[mb_idx] = (uint8_t)chroma_mode;
+    if (!is_i16) {
+        cabd_dec_cbp(d, p, mbx, mby, &cbp_luma, &cbp_chroma);
+        if (d->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
+    } else {
+        cbp_luma = cbp_luma_i16;
+        cbp_chroma = cbp_chroma_i16;
+        d->cur_cbp_luma = cbp_luma;
+        d->cur_cbp_chroma = cbp_chroma;
+    }
+    p->cab_cbp[mb_idx] =
+        (uint8_t)(cbp_luma | (cbp_chroma << 4));
+    if (is_i16 || cbp_luma != 0 || cbp_chroma != 0) {
+        rc = cabd_apply_qp_delta(p, d, mb_idx);
+        if (rc != RIN_MEDIA_H264_DECODE_OK) return rc;
+    } else {
+        p->mb_qp[mb_idx] = (uint8_t)p->qp;
+    }
+    h264_pred8_chroma(p->cur_u, p->cstride, mbx * 8, mby * 8, top_ok,
+                      left_ok, chroma_mode, pred_u);
+    h264_pred8_chroma(p->cur_v, p->cstride, mbx * 8, mby * 8, top_ok,
+                      left_ok, chroma_mode, pred_v);
+    if (!is_i16) {
+        int blk;
+        for (blk = 0; blk < 16; ++blk) {
+            int bx = h264_blk_bx(blk), by = h264_blk_by(blk);
+            int gx = mbx * 4 + bx, gy = mby * 4 + by;
+            uint8_t pred4[16];
+            int total = 0;
+            h264_pred4(p, mbx * 16 + bx * 4, mby * 16 + by * 4,
+                       p->i4_modes[gy * gw + gx], pred4);
+            if ((cbp_luma >> ((by >> 1) * 2 + (bx >> 1))) & 1) {
+                int32_t scan[16];
+                int32_t dq[16];
+                int i, cf = 0;
+                for (i = 0; i < 16; ++i) scan[i] = 0;
+                rc = cabd_dec_block(p, d, 2, mbx, mby, bx, by, 0, 1,
+                                    scan, 0, &total, &cf);
+                if (rc != RIN_MEDIA_H264_DECODE_OK) return rc;
+                h264_dq_block(scan, p->qp, NULL, dq);
+                h264_recon_add(pred4, 4, dq,
+                               &p->cur_y[(mby * 16 + by * 4) * p->stride +
+                                         mbx * 16 + bx * 4],
+                               p->stride);
+            } else {
+                int y;
+                for (y = 0; y < 4; ++y)
+                    memcpy(&p->cur_y[(mby * 16 + by * 4 + y) * p->stride +
+                                     mbx * 16 + bx * 4],
+                           &pred4[y * 4], 4);
+            }
+            p->nz_luma[gy * gw + gx] = (uint8_t)total;
+        }
+    } else {
+        int32_t dc_final[16];
+        int blk, i;
+        h264_pred16(p->cur_y, p->stride, mbx * 16, mby * 16, top_ok,
+                    left_ok, i16_pred_mode, pred);
+        {
+            int32_t scan[16];
+            int32_t dcdq[16];
+            int total = 0, cflag = 0;
+            for (i = 0; i < 16; ++i) scan[i] = 0;
+            rc = cabd_dec_block(p, d, 0, mbx, mby, 0, 0, 0, 1, scan, 0,
+                                &total, &cflag);
+            if (rc != RIN_MEDIA_H264_DECODE_OK) return rc;
+            if (cflag) p->cab_flags[mb_idx] |= H264_DCAB_FLAG_DC;
+            for (blk = 0; blk < 16; ++blk) {
+                int s = h264_inv_zigzag[blk];
+                dcdq[blk] = h264_dequant(scan[s], p->qp, 0);
+            }
+            h264_hadamard4(dcdq);
+            for (blk = 0; blk < 16; ++blk)
+                dc_final[blk] = h264_asr(dcdq[blk] + 2, 2);
+        }
+        for (blk = 0; blk < 16; ++blk) {
+            int bx = h264_blk_bx(blk), by = h264_blk_by(blk);
+            int gx = mbx * 4 + bx, gy = mby * 4 + by;
+            int total = 0;
+            if ((cbp_luma >> ((by >> 1) * 2 + (bx >> 1))) & 1) {
+                int32_t scan[16];
+                int32_t dq[16];
+                int cf = 0;
+                for (i = 0; i < 16; ++i) scan[i] = 0;
+                rc = cabd_dec_block(p, d, 1, mbx, mby, bx, by, 0, 1,
+                                    scan, 1, &total, &cf);
+                if (rc != RIN_MEDIA_H264_DECODE_OK) return rc;
+                for (i = 0; i < 16; ++i) dq[i] = 0;
+                for (i = 1; i < 16; ++i) {
+                    int pos = h264_zigzag[i];
+                    dq[pos] = h264_dequant(scan[i], p->qp,
+                                           h264_cat(pos & 3, pos >> 2));
+                }
+                dq[0] = dc_final[by * 4 + bx];
+                h264_recon_add(&pred[by * 4 * 16 + bx * 4], 16, dq,
+                               &p->cur_y[(mby * 16 + by * 4) * p->stride +
+                                         mbx * 16 + bx * 4],
+                               p->stride);
+            } else {
+                int32_t dq[16];
+                for (i = 0; i < 16; ++i) dq[i] = 0;
+                dq[0] = dc_final[by * 4 + bx];
+                h264_recon_add(&pred[by * 4 * 16 + bx * 4], 16, dq,
+                               &p->cur_y[(mby * 16 + by * 4) * p->stride +
+                                         mbx * 16 + bx * 4],
+                               p->stride);
+            }
+            p->nz_luma[gy * gw + gx] = (uint8_t)total;
+        }
+    }
+    return h264_residual_chroma_cabac(p, d, mbx, mby, cbp_chroma, 1,
+                                      pred_u, pred_v);
+}
+
+/* Decode one macroblock of a CABAC P slice (skip handled by the
+ * caller). */
+static int h264_decode_mb_p_cabac(H264Pic* p, H264CabacDec* d, int mbx,
+                                  int mby, int num_ref_l0)
+{
+    const int mb_idx = mby * p->mb_width + mbx;
+    int i16_mode = 0, cbp15 = 0, cbpc = 0, rc;
+    int kind = cabd_dec_mb_type_p(d, p, mbx, mby, &i16_mode, &cbp15,
+                                  &cbpc);
+    if (d->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
+    if (kind == 0) { /* P_L0_16x16 */
+        uint8_t pred[256], pred_u[64], pred_v[64];
+        int cbp_luma, cbp_chroma, mvx, mvy, mvd_x, mvd_y;
+        if (num_ref_l0 > 1) {
+            int ref_idx = cabd_dec_ref_idx(d);
+            if (d->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
+            if (ref_idx != 0) return RIN_MEDIA_H264_DECODE_UNSUPPORTED;
+        }
+        mvd_x = cabd_dec_mvd(d, p, mbx, mby, 0);
+        mvd_y = cabd_dec_mvd(d, p, mbx, mby, 1);
+        if (d->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
+        h264_mvp(p, mbx, mby, &mvx, &mvy);
+        mvx += mvd_x;
+        mvy += mvd_y;
+        if (mvx < -(1 << 18) || mvx > (1 << 18) || mvy < -(1 << 18) ||
+            mvy > (1 << 18))
+            return RIN_MEDIA_H264_DECODE_CORRUPT;
+        cabd_dec_cbp(d, p, mbx, mby, &cbp_luma, &cbp_chroma);
+        if (d->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
+        p->cab_cbp[mb_idx] = (uint8_t)(cbp_luma | (cbp_chroma << 4));
+        p->cab_mvd[mb_idx * 2] = (int16_t)mvd_x;
+        p->cab_mvd[mb_idx * 2 + 1] = (int16_t)mvd_y;
+        if (cbp_luma != 0 || cbp_chroma != 0) {
+            rc = cabd_apply_qp_delta(p, d, mb_idx);
+            if (rc != RIN_MEDIA_H264_DECODE_OK) return rc;
+        } else {
+            p->mb_qp[mb_idx] = (uint8_t)p->qp;
+        }
+        p->mb_kind[mb_idx] = 1;
+        p->mb_refpic[mb_idx] = p->ref_pic_id;
+        h264_store_mv(p, mbx, mby, mvx, mvy);
+        h264_mc_mb(p, mbx, mby, mvx, mvy, pred, pred_u, pred_v);
+        rc = h264_residual_luma_inter_cabac(p, d, mbx, mby, cbp_luma,
+                                            pred);
+        if (rc != RIN_MEDIA_H264_DECODE_OK) return rc;
+        return h264_residual_chroma_cabac(p, d, mbx, mby, cbp_chroma, 0,
+                                          pred_u, pred_v);
+    }
+    if (kind == 3 || kind == 4)
+        return RIN_MEDIA_H264_DECODE_UNSUPPORTED;
+    if (kind == 1)
+        return h264_decode_mb_intra_cabac(p, d, mbx, mby, 0, 0, 0, 0);
+    return h264_decode_mb_intra_cabac(p, d, mbx, mby, 1, i16_mode,
+                                      cbp15 ? 15 : 0, cbpc);
+}
+
+/* Decode a CABAC I-slice macroblock. */
+static int h264_decode_mb_i_cabac(H264Pic* p, H264CabacDec* d, int mbx,
+                                  int mby)
+{
+    int i16_mode = 0, cbp15 = 0, cbpc = 0;
+    int kind = cabd_dec_mb_type_i(d, p, mbx, mby, &i16_mode, &cbp15,
+                                  &cbpc);
+    if (d->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
+    if (kind == 2) return RIN_MEDIA_H264_DECODE_UNSUPPORTED; /* I_PCM */
+    if (kind == 0)
+        return h264_decode_mb_intra_cabac(p, d, mbx, mby, 0, 0, 0, 0);
+    return h264_decode_mb_intra_cabac(p, d, mbx, mby, 1, i16_mode,
+                                      cbp15 ? 15 : 0, cbpc);
+}
+
+/* ------------------------------------------------------------------ */
 /* Slice header, decoded picture buffer, and the access-unit
  * driver. */
 
@@ -2110,6 +3204,7 @@ typedef struct H264SliceInfo {
     int disable_deblock;
     int32_t alpha_offset_div2;
     int32_t beta_offset_div2;
+    int cabac_init_idc; /* P slices with CABAC; 0 otherwise */
     int idr_long_term;
     int adaptive_marking;
     int mmco_count;
@@ -2142,7 +3237,7 @@ static int h264_parse_slice_header(RinMediaH264DecoderV1* dec,
     if (!sps->valid) return RIN_MEDIA_H264_DECODE_CORRUPT;
     sh->pps = pps;
     sh->sps = sps;
-    if (pps->cabac != 0u || pps->transform_8x8_mode != 0u)
+    if (pps->transform_8x8_mode != 0u)
         return RIN_MEDIA_H264_DECODE_UNSUPPORTED;
     sh->frame_num = hb_u(b, (int)sps->log2_max_frame_num);
     if (sh->is_idr) {
@@ -2217,6 +3312,13 @@ static int h264_parse_slice_header(RinMediaH264DecoderV1* dec,
         }
     }
     if (b->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
+    if (pps->cabac != 0u && sh->is_p) {
+        /* cabac_init_idc sits between dec_ref_pic_marking and
+         * slice_qp_delta for non-I CABAC slices (clause 7.3.3). */
+        uint32_t idc = hb_ue(b);
+        if (b->overrun || idc > 2u) return RIN_MEDIA_H264_DECODE_CORRUPT;
+        sh->cabac_init_idc = (int)idc;
+    }
     {
         int32_t delta = hb_se(b);
         int qp;
@@ -2753,6 +3855,16 @@ static int h264_decode_picture(RinMediaH264DecoderV1* dec, H264Bits* b,
            2u * layout.max_cblk);
     memset((uint8_t*)dec->scratch + layout.i4_modes_off, 0xff,
            layout.max_blk);
+    memset((uint8_t*)dec->scratch + layout.cab_cbp_off, 0,
+           layout.max_mb);
+    memset((uint8_t*)dec->scratch + layout.cab_flags_off, 0,
+           layout.max_mb);
+    memset((uint8_t*)dec->scratch + layout.cab_cmode_off, 0,
+           layout.max_mb);
+    memset((uint8_t*)dec->scratch + layout.cab_qpdelta_off, 0,
+           layout.max_mb);
+    memset((uint8_t*)dec->scratch + layout.cab_mvd_off, 0,
+           layout.max_mb * 2u * sizeof(int16_t));
     memset(&pic, 0, sizeof(pic));
     pic.dec = dec;
     pic.sps = sps;
@@ -2786,8 +3898,52 @@ static int h264_decode_picture(RinMediaH264DecoderV1* dec, H264Bits* b,
     pic.nz_luma = (uint8_t*)dec->scratch + layout.nz_luma_off;
     pic.nz_chroma = (uint8_t*)dec->scratch + layout.nz_chroma_off;
     pic.i4_modes = (uint8_t*)dec->scratch + layout.i4_modes_off;
+    pic.cab_cbp = (uint8_t*)dec->scratch + layout.cab_cbp_off;
+    pic.cab_flags = (uint8_t*)dec->scratch + layout.cab_flags_off;
+    pic.cab_cmode = (uint8_t*)dec->scratch + layout.cab_cmode_off;
+    pic.cab_qpdelta = (int8_t*)dec->scratch + layout.cab_qpdelta_off;
+    pic.cab_mvd = (int16_t*)((uint8_t*)dec->scratch + layout.cab_mvd_off);
     pic.qp = sh->slice_qp;
-    {
+    if (sh->pps->cabac != 0u) {
+        /* CABAC slice data: mb_skip_flag (P slices) replaces
+         * mb_skip_run, and end_of_slice_flag is read after every
+         * macroblock; the flag must be set exactly at the last
+         * macroblock of the picture (this decoder accepts one
+         * slice per picture). */
+        H264CabacDec cd;
+        int total_mbs = pic.mb_width * pic.mb_height;
+        int addr;
+        cabd_init_slice(&cd, b, sh->is_p, sh->cabac_init_idc,
+                        sh->slice_qp, pic.mb_width, pic.mb_height);
+        for (addr = 0; addr < total_mbs && rc == RIN_MEDIA_H264_DECODE_OK;
+             ++addr) {
+            int eos;
+            mbx = addr % pic.mb_width;
+            mby = addr / pic.mb_width;
+            if (sh->is_p &&
+                cabd_dec_skip_flag(&cd, &pic, mbx, mby) != 0) {
+                pic.cab_flags[addr] |= H264_DCAB_FLAG_SKIP;
+                rc = h264_decode_mb_skip(&pic, mbx, mby);
+            } else if (sh->is_p) {
+                rc = h264_decode_mb_p_cabac(&pic, &cd, mbx, mby,
+                                            sh->num_ref_l0);
+            } else {
+                rc = h264_decode_mb_i_cabac(&pic, &cd, mbx, mby);
+            }
+            if (rc != RIN_MEDIA_H264_DECODE_OK) break;
+            if (cd.overrun) {
+                rc = RIN_MEDIA_H264_DECODE_CORRUPT;
+                break;
+            }
+            eos = cabd_terminate(&cd);
+            if (cd.overrun ||
+                eos != (addr == total_mbs - 1 ? 1 : 0)) {
+                rc = RIN_MEDIA_H264_DECODE_CORRUPT;
+                break;
+            }
+        }
+        if (rc != RIN_MEDIA_H264_DECODE_OK) return rc;
+    } else {
         int total_mbs = pic.mb_width * pic.mb_height;
         int addr = 0;
         /* mb_skip_run counts the skipped macroblocks that precede
