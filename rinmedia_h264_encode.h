@@ -10,8 +10,11 @@ extern "C" {
 #endif
 
 #define RIN_MEDIA_H264_ENCODE_ABI_V1 1u
-/* Constrained encoder subset: Baseline profile, 8-bit 4:2:0, frame
- * dimensions that are multiples of 16, CAVLC entropy coding. IDR
+/* Constrained encoder subset: 8-bit 4:2:0, frame dimensions
+ * that are multiples of 16, CAVLC entropy coding with Baseline
+ * profile by default, or CABAC entropy coding with Main profile
+ * when entropy_mode selects it (see the RIN_MEDIA_H264_ENTROPY_*
+ * values; the coded syntax subset is the same either way). IDR
  * pictures choose per macroblock between Intra_16x16 and Intra_4x4
  * (see intra_mode below). An optional macroblock-level adaptive
  * quantization (see aq_strength below) offsets each macroblock's
@@ -24,7 +27,7 @@ extern "C" {
  * eighth-pel chroma compensation, median motion vector prediction,
  * sliding-window reference marking, and a scene-cut rule that
  * forces an IDR when the mean absolute luma difference against the
- * reference exceeds 32. CABAC, multiple references, sub-16x16 inter
+ * reference exceeds 32. Multiple references, sub-16x16 inter
  * partitions and interlaced content are explicit unsupported
  * boundaries of this subset, not silently approximated features.
  * Deblocking is disabled in every slice
@@ -40,6 +43,30 @@ enum {
     RIN_MEDIA_H264_ENCODE_UNSUPPORTED = -3,
     RIN_MEDIA_H264_ENCODE_OUTPUT_TOO_SMALL = -4,
     RIN_MEDIA_H264_ENCODE_LIMIT = -5
+};
+
+/* Values for RinMediaH264EncodeConfigV1.entropy_mode. */
+enum {
+    /* CAVLC entropy coding, Baseline profile: the original
+     * subset. Every previously valid config carries this value
+     * (the field is appended; see entropy_mode below), and its
+     * output is bit-identical to the pre-CABAC encoder in every
+     * mode (fixed-QP, CBR, VBR, CRF, with or without AQ). */
+    RIN_MEDIA_H264_ENTROPY_CAVLC = 0,
+    /* CABAC entropy coding (ITU-T H.264 clause 9.3), Main
+     * profile: the SPS carries profile_idc 77 and the PPS
+     * entropy_coding_mode_flag 1. The coded syntax is exactly
+     * the syntax the CAVLC path emits (same macroblock types,
+     * partitions, single reference, no B pictures), entropy-coded
+     * with the standard's context modelling: mb_type, mb_skip_flag,
+     * coded_block_pattern, mb_qp_delta, mvd, the Intra_4x4 mode
+     * fields, intra_chroma_pred_mode and the residual coefficient
+     * syntax for the 4x4 luma/chroma blocks and the 16x16 /
+     * chroma DC blocks. cabac_init_idc is fixed at 0 for P
+     * slices. Rate control and AQ compose unchanged (the
+     * controllers read emitted bits; the mb_qp_delta values are
+     * the same values, entropy-coded differently). */
+    RIN_MEDIA_H264_ENTROPY_CABAC = 1
 };
 
 /* Values for RinMediaH264EncodeConfigV1.rc_mode. */
@@ -176,6 +203,17 @@ typedef struct RinMediaH264EncodeConfigV1 {
      * target_bitrate (a cap below the average is a config
      * error, not a constraint the controller could meet). */
     uint32_t max_bitrate;
+    /* Appended entropy-coding selection (the struct_size field
+     * covers it): one of the RIN_MEDIA_H264_ENTROPY_* values.
+     * Configs written against the pre-CABAC header fail the
+     * struct_size check, exactly as with every appended field
+     * before this one; callers set the field explicitly. 0
+     * (CAVLC) keeps Baseline profile and bit-identical output;
+     * 1 (CABAC) switches the stream to Main profile with CABAC
+     * entropy coding of the same syntax subset. Any other value
+     * is invalid. The selection is orthogonal to rate control,
+     * AQ and the intra policy. */
+    uint32_t entropy_mode;
 } RinMediaH264EncodeConfigV1;
 
 /* Per-stream statistics of the most recent successfully encoded
@@ -336,6 +374,25 @@ typedef struct RinMediaH264EncoderV1 {
     double rc_x_slow_intra;
     double rc_x_slow_inter;
     double rc_avg_error;
+    /* Appended: CABAC state (all zero / NULL when CAVLC is
+     * selected). entropy_mode is the resolved selection from the
+     * config. The remaining pointers address the per-macroblock
+     * CABAC neighbour-context arrays in the scratch, present only
+     * in CABAC mode (see the scratch layout in
+     * rinmedia_h264_encode.c): the coded block patterns, the
+     * per-macroblock syntax flags the context derivation reads
+     * (skip / intra / Intra_16x16 / qp-delta presence / DC coded
+     * flags), the intra chroma prediction modes, the carried
+     * mb_qp_delta values and the motion vector differences of
+     * the macroblocks already committed in the current picture.
+     * Like the other per-picture arrays they are rewritten by
+     * every committed macroblock and read only for neighbours. */
+    uint32_t entropy_mode;
+    uint8_t* cab_cbp;     /* per MB: luma bits 0..3, chroma 4..5 */
+    uint8_t* cab_flags;   /* per MB: H264_CAB_FLAG_* bits */
+    uint8_t* cab_cmode;   /* per MB: intra_chroma_pred_mode */
+    int8_t* cab_qpdelta;  /* per MB: mb_qp_delta when present */
+    int16_t* cab_mvd;     /* per MB: mvd x, y (quarter-pel) */
 } RinMediaH264EncoderV1;
 
 int rin_media_h264_encode_config_valid(
