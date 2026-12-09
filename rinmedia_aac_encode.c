@@ -4553,6 +4553,43 @@ static int encode_raw(RinMediaAacEncoderV1* enc, const int16_t* pcm,
              * fallback against the refinement's accounting
              * drift; the root fix made both unnecessary.) */
             take_a = err_s < err_u;
+            if (take_a && enc->reservoir_bits == 0u) {
+                /* Empty-reservoir guard (slice 28): with the
+                 * reservoir empty the frame is funded by its
+                 * average share alone, and bits the unshaped
+                 * candidate leaves unspent are the only funding
+                 * the next frames can bank. A shaped win that
+                 * costs more bits than the unshaped candidate
+                 * must therefore be overwhelming -- at least
+                 * 6 dB of decoded error -- before it may spend
+                 * that bank. Measured on the sawtooth pattern
+                 * at 64 kbit/s per channel stereo: frame 1's
+                 * shaped candidate wins locally (error 2.06
+                 * against 4.76) but spends 2647 bits against
+                 * the unshaped candidate's 1473; the drained
+                 * reservoir then funds the next long frame at
+                 * 5070 bits instead of 6238, and that frame's
+                 * decoded error rises 6.8-fold (its allocation
+                 * sits on a band-dropping cliff), for a net
+                 * 0.39 dB loss against the TNS-off stream,
+                 * whose frames are byte-identical to the
+                 * automatic stream from frame 5 on. At
+                 * 96 kbit/s per channel the same first-frame
+                 * shape (1.24 against 4.76, 4056 against 1473
+                 * bits) costs 0.33 dB the same way. Genuine
+                 * shaped wins at an empty reservoir clear the
+                 * 6 dB bar (the mono pattern at 128 kbit/s per
+                 * channel: 0.89 against 8.23); the steady-state
+                 * shaped wins on this signal family at 32/48
+                 * kbit/s per channel run with a non-empty
+                 * reservoir and are untouched. */
+                size_t bits_s = frame_bits(enc, plans_a,
+                                           max_sfb_a, &ms_a);
+                size_t bits_u = frame_bits(enc, plans, max_sfb,
+                                           &ms);
+                if (bits_s > bits_u && !(err_s * 4.0 < err_u))
+                    take_a = 0;
+            }
             if (take_a) {
                 /* The shaped candidate wins: restore its
                  * finished state (its TNS plans in tns[] were
