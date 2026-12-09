@@ -850,6 +850,101 @@ emits the full AAC-LC toolset; what remains is quality
 work (the pattern's residual gap is the allocation model,
 as slice 15 already concluded), not missing tools.
 
+Slice 28 (2026-12-09) closed the pattern's 64 kbit/s per
+channel stereo residual, and the diagnosis refined the
+slice-17 story. Per-frame instrumentation of the automatic
+encode (48 kHz stereo, 64 kbit/s per channel) shows the
+steady state is not the problem: from frame 5 on, the
+automatic and TNS-off streams are byte-identical, and every
+steady choice frame already picks the unshaped candidate.
+The whole gap is a startup transient. Frame 1's shaped
+candidate wins locally (decoded error 2.06 against 4.76)
+but spends 2647 bits where the unshaped candidate spends
+1473 -- the unshaped first frame cannot spend more at any
+budget, its allocation is offset-floored, so the 1174-bit
+difference is exactly the bank the reservoir would have
+carried. The next long frame is then funded at 5070 bits
+instead of 6238, and that frame's decoded error rises
+6.8-fold (time-domain error energy 6.41M against 0.94M:
+its allocation sits on a band-dropping cliff). Per-frame
+error attribution over the measured window: frame 3
++5.47M, frame 1 -3.08M (the shaped win is real), frame 2
++0.26M, zero beyond frame 5 -- and the standard harness
+window (frames 2+ of 32) excludes frame 1, so the win does
+not even count in the headline number while its cost does.
+Forcing only the first choice to the unshaped candidate
+(an oracle build, not shipped) recovers the full gap at
+both 64 and 96 kbit/s per channel. Frame-local rate-
+distortion pricing cannot make this call: the same
+exchange rate is a good trade where the shaped win repeats
+every frame (32/48 kbit/s per channel, where the automatic
+stream beats TNS-off by 2.2-3.9 dB) and a bad one at the
+first frame, and no margin or lambda fitted to the frame's
+own numbers separates the two without also flipping a
+protected win.
+
+The shipped fix is a guard at the choice point, not a
+pricing change: when the reservoir is empty, a shaped
+candidate that costs more bits than the unshaped candidate
+is kept only if its decoded error is at least 6 dB lower
+(err_s * 4 < err_u). An empty reservoir is the encoder's
+bit-poorest state -- the frame is funded by its average
+share alone and unspent bits are the only funding later
+frames can bank -- so that is where an overspending win
+must be overwhelming. Genuine shaped wins clear the bar
+(the mono pattern at 128 kbit/s per channel: 0.89 against
+8.23); steady-state wins run with a non-empty reservoir
+and keep the pure decoded-error comparison, and TNS off /
+force-on never reach the choice, so their output is
+bit-identical. No public config change. Delay-compensated
+SNR against the reference decoder (48 kHz, frames 2+ of
+32, automatic mode, before -> after):
+
+  pattern stereo  32k: 18.48 -> 18.53    48k: 21.74 -> 21.74
+                  64k: 24.92 -> 25.29    96k: 37.94 -> 38.27
+                 128k: 43.37 -> 43.37   288k: 44.82 -> 44.82
+  pattern mono    32k: 14.51 -> 14.51    48k: 15.62 -> 15.62
+                  64k: 17.87 -> 17.87    96k: 21.69 -> 21.69
+                 128k: 24.94 -> 24.94
+
+At 64 and 96 kbit/s per channel stereo the automatic
+stream is now byte-identical to the TNS-off stream over
+the 32 harness frames (the guard removes the one shaped
+frame; every later frame already chose unshaped), so both
+reach exactly the TNS-off scores (25.31 / 38.27 in the
+slice-17 harness run; 25.29 in this slice's rerun, a
+harness-window rounding difference, with the automatic
+and off streams measured through the same window here).
+The rest of the standard table is unchanged and, except
+for the three pattern stereo streams above, every
+standard-set stream is byte-identical to the pre-slice
+encoder (sine 53.77, tone pair 54.21, full-scale 55.98,
+dual mono 54.15, centre 53.93, sweep 57.56, clicks 29.20 /
+52.62, noise -0.62 / 11.14). No golden hash changed: the
+suite's pinned hashes are all TNS-off configurations. The
+encoder suite gained test_tns_reservoir_guard, pinning
+the first frame's byte equality with TNS-off at
+64 kbit/s per channel stereo (340 -> 187 bytes), the
+survival of the genuine mono win, and the full-stream
+byte identity with TNS-off at 64 and 96 kbit/s per
+channel in the default config; it fails 5 checks against
+the pre-fix encoder. The bit-exactness matrix and the
+7,912-frame external budget probe both stay clean (0
+over-budget frames), and encode time is unchanged within
+noise (the guard costs one frame_bits call on
+empty-reservoir choice frames). One residual stands,
+with a corrected diagnosis: the mono pattern at
+32 kbit/s per channel still trails its TNS-off score
+(14.51 against 15.56), but NOT by this mechanism -- the
+automatic and off streams there spend near-identical
+bytes per frame throughout, so there is no reservoir
+story; the shaped frames themselves decode worse in the
+time domain despite lower spectral decoded error, and
+the pattern's short frames bypass the choice entirely
+(the gate decides). That is a choice-metric problem
+(spectral decoded error against time-domain error at
+starved mono rates), a different slice from this one.
+
 Slice 21 (2026-12-08) added frame-level rate control to
 the H.264 encoder, its last fixed-parameter mode:
 `target_bitrate` (with `frame_rate`) in the encode config
