@@ -36,6 +36,12 @@ extern "C" {
 #define RIN_MEDIA_H264_ENCODE_MAX_WIDTH 1920u
 #define RIN_MEDIA_H264_ENCODE_MAX_HEIGHT 1088u
 #define RIN_MEDIA_H264_ENCODE_MAX_QP 51u
+/* Largest supported rate-control lookahead, in frames (see
+ * lookahead_frames in the config). 60 frames is two seconds at
+ * 30 fps; the scratch cost is (lookahead_frames + 2) source
+ * frames, so the bound also caps the caller's memory exposure
+ * (about 190 MB at 1920x1088 -- callers opt in explicitly). */
+#define RIN_MEDIA_H264_ENCODE_MAX_LOOKAHEAD_FRAMES 60u
 
 enum {
     RIN_MEDIA_H264_ENCODE_OK = 0,
@@ -131,7 +137,8 @@ typedef struct RinMediaH264EncodeConfigV1 {
      * output is bit-identical to the pre-rate-control encoder.
      * Nonzero enables the frame-level rate control documented in
      * rinmedia_h264_encode.c (VBV-style buffer model, per-frame QP
-     * carried by slice_qp_delta; frame-level only, no lookahead.
+     * carried by slice_qp_delta; frame-level, with the optional
+     * multi-frame planning of the lookahead_frames field below.
      * In VBR mode (rc_mode below) this field is the long-run
      * average rather than a per-second target; in CRF mode it
      * must be 0.
@@ -214,6 +221,30 @@ typedef struct RinMediaH264EncodeConfigV1 {
      * is invalid. The selection is orthogonal to rate control,
      * AQ and the intra policy. */
     uint32_t entropy_mode;
+    /* Appended rate-control lookahead, in frames (the
+     * struct_size field covers it). 0 (the default, and what
+     * every pre-slice-32 config carries) disables lookahead:
+     * the controllers stay causal and the output is
+     * bit-identical to the pre-lookahead encoder in every mode
+     * and entropy setting. A value N in [1,
+     * RIN_MEDIA_H264_ENCODE_MAX_LOOKAHEAD_FRAMES] makes the
+     * encoder queue up to N source frames before emitting: each
+     * rin_media_h264_encode_frame call copies its frame into the
+     * queue, and once the queue holds N + 1 frames the oldest is
+     * encoded with knowledge of the N that follow it (a cheap
+     * source-domain analysis estimates each queued frame's cost;
+     * see the lookahead section of rinmedia_h264_encode.c).
+     * Calls that only queue return success with
+     * *bytes_written == 0; rin_media_h264_encode_flush drains
+     * the queue at end of stream. The delay is exactly N frames.
+     * Lookahead is a rate-control feature: it requires an active
+     * controller (legacy CBR, VBR, or CRF -- a fixed-QP config
+     * with lookahead_frames != 0 is invalid, because there is no
+     * QP decision for the planner to make), and values above
+     * the maximum are invalid. The scratch grows by
+     * (lookahead_frames + 2) source frames plus a few dozen
+     * bytes per queued frame of analysis records. */
+    uint32_t lookahead_frames;
 } RinMediaH264EncodeConfigV1;
 
 /* Per-stream statistics of the most recent successfully encoded
@@ -393,6 +424,33 @@ typedef struct RinMediaH264EncoderV1 {
     uint8_t* cab_cmode;   /* per MB: intra_chroma_pred_mode */
     int8_t* cab_qpdelta;  /* per MB: mb_qp_delta when present */
     int16_t* cab_mvd;     /* per MB: mvd x, y (quarter-pel) */
+    /* Appended: rate-control lookahead state (all zero / NULL
+     * when lookahead_frames is 0). The ring holds
+     * la_frames + 1 packed source frames awaiting emission,
+     * oldest first from la_head; la_count are queued. la_prev
+     * is the most recently emitted source frame, kept so the
+     * analysis of the next queued frame can chain against it
+     * after a full drain. The per-slot analysis records
+     * (la_proxy_intra / la_proxy_inter / la_cut) are the
+     * estimator's raw costs and predicted scene cut for each
+     * queued frame. la_cal_intra / la_cal_inter calibrate the
+     * raw costs into the controllers' complexity units from
+     * measured pictures (per type, la_cal_valid bits); until a
+     * type is calibrated the planner falls back to the causal
+     * complexity estimate for that type. */
+    uint32_t la_frames;     /* configured lookahead (0 = off) */
+    uint32_t la_head;       /* ring slot of the oldest queued */
+    uint32_t la_count;      /* frames queued, not yet emitted */
+    uint32_t la_prev_valid; /* la_prev holds a real frame */
+    uint8_t* la_ring;       /* (la_frames + 1) packed frames */
+    uint8_t* la_prev;       /* last emitted source frame */
+    double* la_proxy_intra; /* per slot: intra cost estimate */
+    double* la_proxy_inter; /* per slot: inter cost estimate */
+    uint8_t* la_cut;        /* per slot: predicted scene cut */
+    double la_cal_intra;    /* X units per intra proxy unit */
+    double la_cal_inter;    /* X units per inter proxy unit */
+    uint32_t la_cal_valid;  /* bit 0: intra, bit 1: inter */
+    uint32_t la_pad;
 } RinMediaH264EncoderV1;
 
 int rin_media_h264_encode_config_valid(
@@ -409,7 +467,16 @@ int rin_media_h264_encode_init(
     size_t scratch_bytes);
 
 /* Encode one caller-owned planar 4:2:0 frame (three planes with explicit
- * strides) as one Annex B access unit. With an IDR interval of 0 or 1
+ * strides) as one Annex B access unit. When lookahead is enabled
+ * (config lookahead_frames > 0) the call instead queues a copy of
+ * the frame and returns success with *bytes_written == 0 until the
+ * queue holds lookahead_frames + 1 frames; from then on each call
+ * emits the oldest queued frame's access unit, so output lags
+ * input by exactly lookahead_frames frames and the queued tail
+ * must be drained with rin_media_h264_encode_flush. The output
+ * span is failure-atomic in both paths: a too-small span queues
+ * nothing and emits nothing, and the caller may retry the same
+ * call with a larger span. With an IDR interval of 0 or 1
  * every access unit is SPS + PPS + one IDR slice and every picture is
  * a keyframe (the original subset, bit-identical). With an interval
  * N >= 2 the first access unit and every Nth are IDR (with SPS/PPS);
@@ -424,6 +491,24 @@ int rin_media_h264_encode_frame(
     size_t stride_y, const uint8_t* plane_u, size_t stride_u,
     const uint8_t* plane_v, size_t stride_v, uint8_t* output,
     size_t output_capacity, size_t* bytes_written);
+
+/* Emit one queued picture when lookahead is enabled. Each call
+ * encodes the oldest queued frame into the output span (the same
+ * failure-atomic contract as rin_media_h264_encode_frame: a
+ * too-small span emits nothing and the frame stays queued) and
+ * returns success with *bytes_written > 0; when nothing is
+ * queued -- the stream is drained, or lookahead is disabled and
+ * nothing is ever queued -- it returns success with
+ * *bytes_written == 0. Callers drain at end of stream by calling
+ * until *bytes_written == 0; pictures come out in input order,
+ * exactly one per call, so the drained tail is the input's last
+ * lookahead_frames frames in order. Flushing a partially drained
+ * encoder and then feeding more frames is legal: the queue just
+ * refills. */
+int rin_media_h264_encode_flush(RinMediaH264EncoderV1* encoder,
+                                uint8_t* output,
+                                size_t output_capacity,
+                                size_t* bytes_written);
 
 /* Whether the most recent successfully encoded picture was an IDR
  * (a keyframe a muxer must flag as a sync sample). 0 before the

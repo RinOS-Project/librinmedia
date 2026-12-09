@@ -3539,8 +3539,12 @@ static void h264_write_slice_header_p(RinMediaH264EncoderV1* enc,
  * as slice_qp_delta against the stream-fixed pic_init_qp. Rate
  * control changes only QP choice; reconstruction rules are
  * untouched, so decoder output still equals the encoder's
- * reconstruction bit-for-bit. There is no lookahead in this
- * model. Macroblock-level adaptive quantization (the AQ section)
+ * reconstruction bit-for-bit. The controllers in this section
+ * are the causal ones; the optional lookahead planner (the
+ * slice-32 section further down) replaces only the QP choice
+ * when lookahead_frames is configured, reusing this section's
+ * equilibrium, finish and update machinery. Macroblock-level
+ * adaptive quantization (the AQ section)
  * is a separate, orthogonal layer: it redistributes quantization
  * between macroblocks around the picture QP this controller
  * picks, with offsets recentred to be neutral in the 2^(QP/6)
@@ -3821,6 +3825,179 @@ static int h264_rc_choose_qp_vbr(RinMediaH264EncoderV1* enc,
                              avail, cap, 0);
 }
 
+/* Rate-control lookahead (slice 32)
+ *
+ * With lookahead_frames N > 0 the encoder queues source frames
+ * (see the queue section after the picture encoder) and each
+ * picture is encoded only when N later frames are known. A
+ * cheap source-domain analysis (the estimator, with the queue
+ * machinery below) records two raw costs and a predicted scene
+ * cut per queued frame; this planner turns them into the head
+ * frame's QP.
+ *
+ * Calibration: a raw cost is not in the controllers' units, so
+ * each picture type keeps a calibration factor (X units per
+ * raw unit) blended 50/50 from every measured picture of that
+ * type, its step clamped to a factor of 4 so one outlier
+ * cannot swing it. Until a type has a measured picture, every
+ * queued frame of that type is priced at the causal complexity
+ * estimate -- the planner then differs from the causal
+ * controller only by averaging the budget over the window,
+ * which is the conservative start.
+ *
+ * Planning (CBR and VBR): the window's pictures are priced
+ * with the same type pricing as the equilibrium (inter at
+ * +2 QP), and the base QP q* solves
+ *
+ *     sum_j  X_j * 2^(-(q* + off_j)/6)  =  W * avg
+ *
+ * in closed form (the left side is 2^(-q/6) times a constant),
+ * where avg is exactly the causal controller's per-picture
+ * average for the mode (buffer-corrected for CBR, the
+ * one-second-horizon average for VBR) and W is the number of
+ * queued pictures, head included. Each picture's share of the
+ * horizon budget is therefore proportional to its estimated
+ * complexity: a scene cut visible in the window is funded out
+ * of the whole window (the pre-cut pictures tighten by their
+ * share) instead of being discovered after it drained the
+ * buffer, and near-stationary complexity (noise) is allocated
+ * almost evenly instead of being chased picture by picture.
+ * The head's QP then passes through the same finish as every
+ * controller -- step clamps against the previous picture, the
+ * QP bounds, and the buffer guards with the head's own
+ * estimated cost -- so the guards stay authoritative over the
+ * plan: when they disagree, the guard wins and the difference
+ * lands in rc_clamped_bits exactly as in causal operation.
+ * During a flush drain the window shrinks below N + 1; the
+ * solve simply runs over what remains, degenerating to
+ * pricing the last picture at the per-picture average with
+ * its own estimate.
+ *
+ * CRF: there is no budget to distribute, so the planner only
+ * replaces the causal complexity prediction for the head
+ * picture with the picture's own calibrated estimate (the
+ * slow anchors, the QCOMP response and the +-6 clamp are
+ * unchanged). Whether that substitution earns its keep is a
+ * measurement question; see the README's slice-32 section. */
+
+/* The calibrated complexity estimate of one queued frame, in
+ * X units (bits * 2^(qp/6)). The additive floor stands for the
+ * per-picture costs no energy proxy can see (headers, the
+ * minimum syntax of an almost-empty picture) and keeps the
+ * estimate positive for the solver's logarithm. */
+static double h264_la_x(const RinMediaH264EncoderV1* enc,
+                        uint32_t slot, int intra)
+{
+    double xi, xp, x;
+    if (intra) {
+        if (enc->la_cal_valid & 1u) {
+            x = enc->la_cal_intra * enc->la_proxy_intra[slot];
+        } else {
+            h264_rc_complexities(enc, &xi, &xp);
+            x = xi;
+        }
+    } else {
+        if (enc->la_cal_valid & 2u) {
+            x = enc->la_cal_inter * enc->la_proxy_inter[slot];
+        } else {
+            h264_rc_complexities(enc, &xi, &xp);
+            x = xp;
+        }
+    }
+    return x + 2048.0;
+}
+
+static int h264_rc_choose_qp_la(RinMediaH264EncoderV1* enc,
+                                int keyframe, int scene_cut)
+{
+    uint32_t slots = enc->la_frames + 1u;
+    int w = (int)enc->la_count; /* queued frames, head included */
+    double s = 0.0, x_head = 0.0;
+    int j;
+    for (j = 0; j < w; ++j) {
+        uint32_t slot = (enc->la_head + (uint32_t)j) % slots;
+        int idr;
+        double x;
+        if (j == 0) {
+            /* The head's type is the picture encoder's real
+             * decision (interval, the reconstruction-based cut
+             * rule, a caller's keyframe request), already made. */
+            idr = keyframe;
+        } else if (enc->idr_interval < 2u) {
+            idr = 1;
+        } else {
+            /* Later frames are predicted: the interval rule on
+             * their absolute picture index, or the estimator's
+             * source-domain cut flag. The interval phase is
+             * absolute (pic_count), as in the causal rule, so a
+             * predicted cut does not shift later IDRs. */
+            uint32_t idx = enc->pic_count + (uint32_t)j;
+            idr = (idx % enc->idr_interval) == 0u ||
+                  enc->la_cut[slot] != 0u;
+        }
+        x = h264_la_x(enc, slot, idr);
+        if (j == 0) x_head = x;
+        s += idr ? x : x * pow(2.0, -2.0 / 6.0);
+    }
+    if (enc->rc_mode == RIN_MEDIA_H264_RC_CRF) {
+        double base = (double)enc->rc_crf_milli / 1000.0;
+        double adj = 0.0, q;
+        double avail = 0.0, cap = 0.0;
+        if (enc->la_cal_valid & (keyframe ? 1u : 2u)) {
+            /* The head's own estimated cost at its type's base
+             * QP, against the same type's slow anchor -- the
+             * causal formula with the prediction replaced by
+             * the measurement-based estimate. */
+            double qp_base = base + (keyframe ? 0.0 : 2.0);
+            double b_pred = x_head * pow(2.0, -qp_base / 6.0);
+            double slow = keyframe ? enc->rc_x_slow_intra
+                                   : enc->rc_x_slow_inter;
+            adj = -6.0 * H264_RC_CRF_QCOMP * log2(b_pred / slow);
+            if (adj > 6.0) adj = 6.0;
+            if (adj < -6.0) adj = -6.0;
+        }
+        q = base + (keyframe ? 0.0 : 2.0) + adj;
+        if (enc->rc_peak_bitrate != 0u) {
+            cap = (double)enc->rc_vbv_bits;
+            avail = enc->rc_buffer_level +
+                    (double)enc->rc_peak_bitrate /
+                        (double)enc->rc_frame_rate;
+        }
+        return h264_rc_finish_qp(enc, q, keyframe, scene_cut,
+                                 x_head, avail, cap, 0);
+    }
+    {
+        double avg, avail, cap, q;
+        int overflow_guard;
+        if (enc->rc_mode == RIN_MEDIA_H264_RC_VBR) {
+            double tpf = h264_rc_tpf(enc);
+            double peak_tpf = (double)enc->rc_peak_bitrate /
+                              (double)enc->rc_frame_rate;
+            avg = tpf - enc->rc_avg_error /
+                            (double)enc->rc_frame_rate;
+            if (avg < 0.25 * tpf) avg = 0.25 * tpf;
+            if (avg > peak_tpf) avg = peak_tpf;
+            avail = enc->rc_buffer_level + peak_tpf;
+            cap = (double)enc->rc_vbv_bits;
+            overflow_guard = 0;
+        } else {
+            double tpf = h264_rc_tpf(enc);
+            avg = tpf + (enc->rc_buffer_level -
+                         0.5 * (double)enc->rc_vbv_bits) *
+                            0.35;
+            if (avg < 0.25 * tpf) avg = 0.25 * tpf;
+            avail = enc->rc_buffer_level + tpf;
+            cap = (double)enc->rc_vbv_bits;
+            overflow_guard = 1;
+        }
+        q = 6.0 * log2(s / (avg * (double)w)) +
+            (keyframe ? 0.0 : 2.0);
+        return h264_rc_finish_qp(enc, q, keyframe, scene_cut,
+                                 x_head, avail, cap,
+                                 overflow_guard);
+    }
+}
+
 /* The complexity / bookkeeping half of the per-picture update,
  * shared by all three controllers: per-type complexity from the
  * measured picture (exponential blend 0.6/0.4, intra replaced
@@ -3971,6 +4148,19 @@ int rin_media_h264_encode_config_valid(
      * every other knob. */
     if (config->entropy_mode > 1u)
         return 0;
+    /* Lookahead: bounded, and a rate-control feature. With no
+     * active controller (legacy mode at a fixed QP) there is no
+     * QP decision for the planner to make, so the combination
+     * is invalid rather than silently queueing frames for no
+     * benefit. (The per-mode checks below validate the rest of
+     * each mode's field combinations independently.) */
+    if (config->lookahead_frames >
+        RIN_MEDIA_H264_ENCODE_MAX_LOOKAHEAD_FRAMES)
+        return 0;
+    if (config->lookahead_frames != 0u &&
+        config->rc_mode == RIN_MEDIA_H264_RC_LEGACY &&
+        config->target_bitrate == 0u)
+        return 0;
     /* AQ strength is a per-mille value in [0, 2000]; it is
      * independent of rate control (it applies in both modes). */
     if (config->aq_strength > 2000u)
@@ -4057,7 +4247,12 @@ int rin_media_h264_encode_config_valid(
  * per macroblock of neighbour-context state (coded block pattern,
  * syntax flags, intra chroma mode, mb_qp_delta, and the 2 x int16
  * motion vector difference); a CAVLC config sizes its scratch
- * exactly as before CABAC existed. */
+ * exactly as before CABAC existed. Lookahead appends an 8-byte
+ * alignment pad, (lookahead_frames + 2) whole source frames
+ * (the queue ring plus the last emitted frame kept as the
+ * analysis reference), and per queued frame two doubles and a
+ * byte of analysis records; a config with lookahead_frames == 0
+ * sizes its scratch exactly as before lookahead existed. */
 static size_t h264_scratch_layout(const RinMediaH264EncodeConfigV1* config,
                                   size_t* frame_bytes, size_t* nz_l,
                                   size_t* nz_c, size_t* mb_count)
@@ -4068,11 +4263,20 @@ static size_t h264_scratch_layout(const RinMediaH264EncodeConfigV1* config,
     *nz_l = (size_t)(config->width / 4u) * (config->height / 4u);
     *nz_c = 2u * (size_t)(config->width / 8u) * (config->height / 8u);
     *mb_count = (size_t)(config->width / 16u) * (config->height / 16u);
-    return 2u * *frame_bytes + 2u * *nz_l + *nz_c + *mb_count * 4u +
-           *mb_count + (config->aq_strength != 0u ? *mb_count : 0u) +
-           (config->entropy_mode == RIN_MEDIA_H264_ENTROPY_CABAC
-                ? *mb_count * 8u
-                : 0u);
+    {
+        size_t total =
+            2u * *frame_bytes + 2u * *nz_l + *nz_c + *mb_count * 4u +
+            *mb_count + (config->aq_strength != 0u ? *mb_count : 0u) +
+            (config->entropy_mode == RIN_MEDIA_H264_ENTROPY_CABAC
+                 ? *mb_count * 8u
+                 : 0u);
+        if (config->lookahead_frames != 0u) {
+            size_t slots = (size_t)config->lookahead_frames + 1u;
+            total += 7u + (slots + 1u) * *frame_bytes +
+                     slots * (2u * sizeof(double) + 1u);
+        }
+        return total;
+    }
 }
 
 size_t rin_media_h264_encode_scratch_size(
@@ -4206,32 +4410,40 @@ int rin_media_h264_encode_init(
         encoder->cab_cmode = p + 2u * mbc;
         encoder->cab_qpdelta = (int8_t*)(void*)(p + 3u * mbc);
         encoder->cab_mvd = (int16_t*)(void*)(p + 4u * mbc);
+        p += mbc * 8u;
+    }
+    encoder->la_frames = config->lookahead_frames;
+    if (config->lookahead_frames != 0u) {
+        size_t slots = (size_t)config->lookahead_frames + 1u;
+        /* The analysis records hold doubles; align the section
+         * (the layout reserved up to 7 pad bytes for this). */
+        p = (uint8_t*)(void*)(((uintptr_t)p + 7u) & ~(uintptr_t)7u);
+        encoder->la_ring = p;
+        p += slots * fb;
+        encoder->la_prev = p;
+        p += fb;
+        encoder->la_proxy_intra = (double*)(void*)p;
+        p += slots * sizeof(double);
+        encoder->la_proxy_inter = (double*)(void*)p;
+        p += slots * sizeof(double);
+        encoder->la_cut = p;
+        p += slots;
     }
     return RIN_MEDIA_H264_ENCODE_OK;
 }
 
-int rin_media_h264_encode_frame(
-    RinMediaH264EncoderV1* encoder, const uint8_t* plane_y,
-    size_t stride_y, const uint8_t* plane_u, size_t stride_u,
-    const uint8_t* plane_v, size_t stride_v, uint8_t* output,
-    size_t output_capacity, size_t* bytes_written)
+/* Encode one picture (the frame is caller-described planes;
+ * queued lookahead frames arrive packed) as one access unit.
+ * This is the whole pre-slice-32 encode_frame body: the public
+ * entry points below either call it directly (lookahead off)
+ * or drive it from the frame queue (lookahead on). */
+static int h264_encode_picture(RinMediaH264EncoderV1* encoder,
+                               const H264Frame* frame,
+                               uint8_t* output,
+                               size_t output_capacity,
+                               size_t* bytes_written)
 {
-    H264Frame frame;
     int pass;
-    if (bytes_written != NULL) *bytes_written = 0;
-    if (encoder == NULL || encoder->ready == 0u || plane_y == NULL ||
-        plane_u == NULL || plane_v == NULL || bytes_written == NULL ||
-        stride_y < encoder->width || stride_u < encoder->width / 2u ||
-        stride_v < encoder->width / 2u)
-        return RIN_MEDIA_H264_ENCODE_INVALID;
-    if (output == NULL && output_capacity != 0u)
-        return RIN_MEDIA_H264_ENCODE_INVALID;
-    frame.y = plane_y;
-    frame.stride_y = stride_y;
-    frame.u = plane_u;
-    frame.stride_u = stride_u;
-    frame.v = plane_v;
-    frame.stride_v = stride_v;
     /* Pass 0 counts the exact access-unit size without touching the
      * caller's buffer; pass 1 stores it. Both passes read the same
      * reference planes and rebuild the same reconstruction, so they
@@ -4257,7 +4469,7 @@ int rin_media_h264_encode_frame(
                 uint32_t x, y;
                 for (y = 0; y < encoder->height; ++y)
                     for (x = 0; x < encoder->width; ++x) {
-                        int d = (int)plane_y[y * stride_y + x] -
+                        int d = (int)frame->y[y * frame->stride_y + x] -
                                 (int)encoder->ref_y[y * encoder->width + x];
                         sad += (uint64_t)(d < 0 ? -d : d);
                     }
@@ -4287,16 +4499,21 @@ int rin_media_h264_encode_frame(
             uint32_t saved_qpc = encoder->qp_chroma;
             int frame_qp = (int)encoder->qp;
             if (encoder->rc_enabled) {
-                frame_qp = encoder->rc_mode == RIN_MEDIA_H264_RC_CRF
-                               ? h264_rc_choose_qp_crf(encoder,
-                                                       keyframe,
-                                                       scene_cut)
-                               : encoder->rc_mode ==
-                                         RIN_MEDIA_H264_RC_VBR
-                                     ? h264_rc_choose_qp_vbr(
-                                           encoder, keyframe, scene_cut)
-                                     : h264_rc_choose_qp(encoder, keyframe,
-                                                         scene_cut);
+                frame_qp =
+                    encoder->la_frames != 0u
+                        ? h264_rc_choose_qp_la(encoder, keyframe,
+                                               scene_cut)
+                        : encoder->rc_mode == RIN_MEDIA_H264_RC_CRF
+                              ? h264_rc_choose_qp_crf(encoder,
+                                                      keyframe,
+                                                      scene_cut)
+                              : encoder->rc_mode ==
+                                        RIN_MEDIA_H264_RC_VBR
+                                    ? h264_rc_choose_qp_vbr(
+                                          encoder, keyframe, scene_cut)
+                                    : h264_rc_choose_qp(encoder,
+                                                        keyframe,
+                                                        scene_cut);
                 encoder->qp = (uint32_t)frame_qp;
                 encoder->qp_chroma = h264_chroma_qp[frame_qp];
             }
@@ -4304,7 +4521,7 @@ int rin_media_h264_encode_frame(
          * the source and the configured strength) is computed once,
          * before both passes. */
         if (encoder->aq_offsets != NULL)
-            h264_aq_compute_offsets(encoder, &frame);
+            h264_aq_compute_offsets(encoder, frame);
         for (pass = 0; pass < 2; ++pass) {
             H264Writer w;
             H264CabacEnc cab;
@@ -4342,7 +4559,7 @@ int rin_media_h264_encode_frame(
                 for (mby = 0; mby < encoder->mb_height; ++mby)
                     for (mbx = 0; mbx < encoder->mb_width; ++mbx) {
                         qp_chain = h264_encode_mb_intra(
-                            encoder, &w, cabp, &frame, (int)mbx,
+                            encoder, &w, cabp, frame, (int)mbx,
                             (int)mby, 0, qp_chain, 1);
                         if (cabp != NULL)
                             cab_terminate(cabp,
@@ -4362,7 +4579,7 @@ int rin_media_h264_encode_frame(
                 for (mby = 0; mby < encoder->mb_height; ++mby)
                     for (mbx = 0; mbx < encoder->mb_width; ++mbx)
                         qp_chain = h264_encode_mb_p(
-                            encoder, &w, cabp, &frame, (int)mbx,
+                            encoder, &w, cabp, frame, (int)mbx,
                             (int)mby, &skip_run, qp_chain);
                 if (cabp == NULL && skip_run != 0u)
                     hw_ue(&w, skip_run); /* trailing skipped MBs */
@@ -4428,6 +4645,359 @@ int rin_media_h264_encode_frame(
         return RIN_MEDIA_H264_ENCODE_OUTPUT_TOO_SMALL;
         }
     }
+}
+
+/* Lookahead frame queue and source analysis (slice 32)
+ *
+ * The estimator prices a queued frame without encoding it,
+ * from the source alone:
+ *
+ * - Intra cost: the sum, over every 4x4 block of every plane,
+ *   of the absolute Hadamard AC coefficients (the DC term
+ *   excluded -- a flat block is free however bright it is).
+ *   This is the texture energy an intra picture must spend
+ *   bits describing, in the transform domain the encoder
+ *   itself codes in.
+ * - Inter cost: per macroblock, a small integer-pel diamond
+ *   search (steps 8/4/2/1) against the previous SOURCE frame
+ *   (the lookahead has no future reconstructions; the previous
+ *   source is the standard stand-in) gives a motion vector;
+ *   the macroblock is priced at the Hadamard energy of its
+ *   residual at that vector (all coefficients, DC included --
+ *   residual DC is real inter cost), capped by the
+ *   macroblock's own intra cost, since the encoder can always
+ *   fall back to coding it intra. Chroma is priced by its
+ *   zero-motion residual energy. A frame with no predecessor
+ *   is priced as intra.
+ * - Predicted cut: the encoder's own rule (mean absolute luma
+ *   difference against the reference above 32) applied to
+ *   source frames instead of the reconstruction.
+ *
+ * On noise the per-frame costs come out near-equal -- the
+ * estimator is deliberately honest about that: it cannot rank
+ * one noise frame against another, and the planner's response
+ * (spread the budget evenly) is exactly the behaviour the
+ * causal controller lacks there. The analysis is
+ * O(pixels * search taps): measured against full encodes in
+ * the slice-32 harness (see README), and its memory is the
+ * queue itself, accounted in the scratch layout. */
+
+/* Hadamard energy of one 4x4 block: absolute coefficient sum
+ * with (with_dc == 0) or without the DC term. */
+static double h264_la_block_energy(const uint8_t* p, size_t stride,
+                                   int with_dc)
+{
+    int32_t b[16];
+    double s = 0.0;
+    int x, y, i;
+    for (y = 0; y < 4; ++y)
+        for (x = 0; x < 4; ++x)
+            b[y * 4 + x] = (int32_t)p[(size_t)y * stride + (size_t)x];
+    h264_hadamard4(b);
+    for (i = with_dc ? 0 : 1; i < 16; ++i)
+        s += fabs((double)b[i]);
+    return s;
+}
+
+/* Residual Hadamard energy of one 4x4 block (all coefficients). */
+static double h264_la_res_energy(const uint8_t* cur, size_t cs,
+                                 const uint8_t* ref, size_t rs)
+{
+    int32_t b[16];
+    double s = 0.0;
+    int x, y, i;
+    for (y = 0; y < 4; ++y)
+        for (x = 0; x < 4; ++x)
+            b[y * 4 + x] =
+                (int32_t)cur[(size_t)y * cs + (size_t)x] -
+                (int32_t)ref[(size_t)y * rs + (size_t)x];
+    h264_hadamard4(b);
+    for (i = 0; i < 16; ++i) s += fabs((double)b[i]);
+    return s;
+}
+
+static double h264_la_intra_cost(const RinMediaH264EncoderV1* enc,
+                                 const uint8_t* y, const uint8_t* u,
+                                 const uint8_t* v)
+{
+    uint32_t w = enc->width, h = enc->height;
+    double s = 0.0;
+    uint32_t bx, by;
+    int c;
+    for (by = 0; by < h; by += 4u)
+        for (bx = 0; bx < w; bx += 4u)
+            s += h264_la_block_energy(y + (size_t)by * w + bx, w,
+                                      0);
+    for (c = 0; c < 2; ++c) {
+        const uint8_t* p = c == 0 ? u : v;
+        uint32_t cw = w / 2u, ch = h / 2u;
+        for (by = 0; by < ch; by += 4u)
+            for (bx = 0; bx < cw; bx += 4u)
+                s += h264_la_block_energy(
+                    p + (size_t)by * cw + bx, cw, 0);
+    }
+    return s;
+}
+
+static uint32_t h264_la_sad16(const uint8_t* a, size_t as,
+                              const uint8_t* b, size_t bs)
+{
+    uint32_t s = 0;
+    int x, y;
+    for (y = 0; y < 16; ++y) {
+        const uint8_t* ar = a + (size_t)y * as;
+        const uint8_t* br = b + (size_t)y * bs;
+        for (x = 0; x < 16; ++x) {
+            int d = (int)ar[x] - (int)br[x];
+            s += (uint32_t)(d < 0 ? -d : d);
+        }
+    }
+    return s;
+}
+
+/* Analyse one packed queued frame against its packed
+ * predecessor (NULL for the stream's first frame) and record
+ * the results in the slot's analysis record. */
+static void h264_la_analyse(RinMediaH264EncoderV1* enc,
+                            uint32_t slot, const uint8_t* y,
+                            const uint8_t* u, const uint8_t* v,
+                            const uint8_t* py, const uint8_t* pu,
+                            const uint8_t* pv)
+{
+    uint32_t w = enc->width, h = enc->height;
+    double intra = h264_la_intra_cost(enc, y, u, v);
+    enc->la_proxy_intra[slot] = intra;
+    if (py == NULL) {
+        enc->la_proxy_inter[slot] = intra;
+        enc->la_cut[slot] = 1u;
+        return;
+    }
+    {
+        double inter = 0.0;
+        uint64_t zmv_sad = 0;
+        uint32_t mbx, mby;
+        int c;
+        for (mby = 0; mby < enc->mb_height; ++mby) {
+            for (mbx = 0; mbx < enc->mb_width; ++mbx) {
+                int x0 = (int)mbx * 16, y0 = (int)mby * 16;
+                const uint8_t* cur = y + (size_t)y0 * w + (size_t)x0;
+                const uint8_t* ref = py + (size_t)y0 * w + (size_t)x0;
+                int bdx = 0, bdy = 0;
+                uint32_t bsad = h264_la_sad16(cur, w, ref, w);
+                double mb_intra = 0.0, mb_res = 0.0;
+                int step, d;
+                zmv_sad += bsad;
+                /* Diamond refinement at steps 8/4/2/1. */
+                for (step = 8; step >= 1; step >>= 1) {
+                    static const int8_t dirs[4][2] = {
+                        {1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+                    for (d = 0; d < 4; ++d) {
+                        int nx = bdx + dirs[d][0] * step;
+                        int ny = bdy + dirs[d][1] * step;
+                        uint32_t s;
+                        if (x0 + nx < 0 || y0 + ny < 0 ||
+                            x0 + nx + 16 > (int)w ||
+                            y0 + ny + 16 > (int)h)
+                            continue;
+                        s = h264_la_sad16(
+                            cur, w,
+                            py + (size_t)(y0 + ny) * w +
+                                (size_t)(x0 + nx),
+                            w);
+                        if (s < bsad) {
+                            bsad = s;
+                            bdx = nx;
+                            bdy = ny;
+                        }
+                    }
+                }
+                {
+                    int sx, sy;
+                    for (sy = 0; sy < 4; ++sy)
+                        for (sx = 0; sx < 4; ++sx) {
+                            const uint8_t* cb =
+                                cur + (size_t)(sy * 4) * w +
+                                (size_t)(sx * 4);
+                            const uint8_t* rb =
+                                py + (size_t)(y0 + bdy + sy * 4) *
+                                         w +
+                                (size_t)(x0 + bdx + sx * 4);
+                            mb_intra += h264_la_block_energy(
+                                cb, w, 0);
+                            mb_res += h264_la_res_energy(cb, w, rb,
+                                                         w);
+                        }
+                }
+                inter += mb_res < mb_intra ? mb_res : mb_intra;
+            }
+        }
+        /* Chroma at zero motion (chroma follows luma motion in
+         * the real coder; zero-motion residual energy is the
+         * estimator's stand-in). */
+        for (c = 0; c < 2; ++c) {
+            const uint8_t* cp = c == 0 ? u : v;
+            const uint8_t* pp = c == 0 ? pu : pv;
+            uint32_t cw = w / 2u, ch = h / 2u, bx, by;
+            for (by = 0; by < ch; by += 4u)
+                for (bx = 0; bx < cw; bx += 4u)
+                    inter += h264_la_res_energy(
+                        cp + (size_t)by * cw + bx, cw,
+                        pp + (size_t)by * cw + bx, cw);
+        }
+        enc->la_proxy_inter[slot] = inter;
+        enc->la_cut[slot] =
+            zmv_sad > 32ull * (uint64_t)w * (uint64_t)h ? 1u : 0u;
+    }
+}
+
+/* Emit the oldest queued frame. On success the frame leaves
+ * the queue, the calibration learns from it, and it becomes
+ * the analysis reference for whatever is queued next after a
+ * drain. On failure nothing has moved (the picture encoder is
+ * failure-atomic and the queue bookkeeping runs only after
+ * it succeeds). */
+static int h264_la_emit(RinMediaH264EncoderV1* enc,
+                        uint8_t* output, size_t output_capacity,
+                        size_t* bytes_written)
+{
+    uint32_t slots = enc->la_frames + 1u;
+    uint32_t slot = enc->la_head;
+    size_t y = (size_t)enc->width * enc->height;
+    size_t c = y / 4u, fb = y + 2u * c;
+    const uint8_t* base = enc->la_ring + (size_t)slot * fb;
+    H264Frame frame;
+    int rc;
+    frame.y = base;
+    frame.stride_y = enc->width;
+    frame.u = base + y;
+    frame.stride_u = enc->width / 2u;
+    frame.v = base + y + c;
+    frame.stride_v = enc->width / 2u;
+    rc = h264_encode_picture(enc, &frame, output, output_capacity,
+                             bytes_written);
+    if (rc != RIN_MEDIA_H264_ENCODE_OK) return rc;
+    {
+        int keyframe = enc->last_keyframe != 0u;
+        double proxy = keyframe ? enc->la_proxy_intra[slot]
+                                : enc->la_proxy_inter[slot];
+        if (proxy >= 16.0) {
+            double xm = (double)enc->stat_frame_bytes * 8.0 *
+                        pow(2.0, (double)enc->stat_frame_qp / 6.0);
+            double ratio = xm / proxy;
+            double* cal = keyframe ? &enc->la_cal_intra
+                                   : &enc->la_cal_inter;
+            uint32_t bit = keyframe ? 1u : 2u;
+            if (enc->la_cal_valid & bit) {
+                if (ratio < *cal * 0.25) ratio = *cal * 0.25;
+                if (ratio > *cal * 4.0) ratio = *cal * 4.0;
+                *cal = 0.5 * *cal + 0.5 * ratio;
+            } else {
+                *cal = ratio;
+            }
+            enc->la_cal_valid |= bit;
+        }
+    }
+    memcpy(enc->la_prev, base, fb);
+    enc->la_prev_valid = 1u;
+    enc->la_head = (slot + 1u) % slots;
+    enc->la_count--;
+    return RIN_MEDIA_H264_ENCODE_OK;
+}
+
+/* Queue one frame (packed copy + analysis); emit the oldest
+ * frame when the queue thereby exceeds the lookahead. A failed
+ * emission rolls the queue back to its pre-call state, so the
+ * call is failure-atomic as a whole. */
+static int h264_la_push(RinMediaH264EncoderV1* enc,
+                        const H264Frame* frame, uint8_t* output,
+                        size_t output_capacity,
+                        size_t* bytes_written)
+{
+    uint32_t slots = enc->la_frames + 1u;
+    uint32_t slot = (enc->la_head + enc->la_count) % slots;
+    size_t w = enc->width, h = enc->height;
+    size_t y = w * h, c = y / 4u, fb = y + 2u * c;
+    uint8_t* dst = enc->la_ring + (size_t)slot * fb;
+    const uint8_t *py = NULL, *pu = NULL, *pv = NULL;
+    uint32_t row;
+    for (row = 0; row < h; ++row)
+        memcpy(dst + row * w, frame->y + row * frame->stride_y, w);
+    for (row = 0; row < h / 2u; ++row) {
+        memcpy(dst + y + row * (w / 2u),
+               frame->u + row * frame->stride_u, w / 2u);
+        memcpy(dst + y + c + row * (w / 2u),
+               frame->v + row * frame->stride_v, w / 2u);
+    }
+    if (enc->la_count > 0u) {
+        uint32_t ps = (enc->la_head + enc->la_count - 1u) % slots;
+        const uint8_t* b = enc->la_ring + (size_t)ps * fb;
+        py = b;
+        pu = b + y;
+        pv = b + y + c;
+    } else if (enc->la_prev_valid) {
+        py = enc->la_prev;
+        pu = py + y;
+        pv = py + y + c;
+    }
+    h264_la_analyse(enc, slot, dst, dst + y, dst + y + c, py, pu,
+                    pv);
+    enc->la_count++;
+    if (enc->la_count > enc->la_frames) {
+        int rc = h264_la_emit(enc, output, output_capacity,
+                              bytes_written);
+        if (rc != RIN_MEDIA_H264_ENCODE_OK) {
+            enc->la_count--;
+            return rc;
+        }
+        return RIN_MEDIA_H264_ENCODE_OK;
+    }
+    *bytes_written = 0;
+    return RIN_MEDIA_H264_ENCODE_OK;
+}
+
+int rin_media_h264_encode_frame(
+    RinMediaH264EncoderV1* encoder, const uint8_t* plane_y,
+    size_t stride_y, const uint8_t* plane_u, size_t stride_u,
+    const uint8_t* plane_v, size_t stride_v, uint8_t* output,
+    size_t output_capacity, size_t* bytes_written)
+{
+    H264Frame frame;
+    if (bytes_written != NULL) *bytes_written = 0;
+    if (encoder == NULL || encoder->ready == 0u || plane_y == NULL ||
+        plane_u == NULL || plane_v == NULL || bytes_written == NULL ||
+        stride_y < encoder->width || stride_u < encoder->width / 2u ||
+        stride_v < encoder->width / 2u)
+        return RIN_MEDIA_H264_ENCODE_INVALID;
+    if (output == NULL && output_capacity != 0u)
+        return RIN_MEDIA_H264_ENCODE_INVALID;
+    frame.y = plane_y;
+    frame.stride_y = stride_y;
+    frame.u = plane_u;
+    frame.stride_u = stride_u;
+    frame.v = plane_v;
+    frame.stride_v = stride_v;
+    if (encoder->la_frames != 0u)
+        return h264_la_push(encoder, &frame, output,
+                            output_capacity, bytes_written);
+    return h264_encode_picture(encoder, &frame, output,
+                               output_capacity, bytes_written);
+}
+
+int rin_media_h264_encode_flush(RinMediaH264EncoderV1* encoder,
+                                uint8_t* output,
+                                size_t output_capacity,
+                                size_t* bytes_written)
+{
+    if (bytes_written != NULL) *bytes_written = 0;
+    if (encoder == NULL || encoder->ready == 0u ||
+        bytes_written == NULL)
+        return RIN_MEDIA_H264_ENCODE_INVALID;
+    if (output == NULL && output_capacity != 0u)
+        return RIN_MEDIA_H264_ENCODE_INVALID;
+    if (encoder->la_frames == 0u || encoder->la_count == 0u)
+        return RIN_MEDIA_H264_ENCODE_OK;
+    return h264_la_emit(encoder, output, output_capacity,
+                        bytes_written);
 }
 
 int rin_media_h264_encode_last_frame_keyframe(
