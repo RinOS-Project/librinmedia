@@ -1497,6 +1497,84 @@ static void test_tns_reservoir_guard(void)
     }
 }
 
+static void test_tns_pns_choice_pricing(void)
+{
+    static uint8_t auto_bytes[32 * 8192];
+    static uint8_t off_bytes[32 * 8192];
+
+    /* Slice 29: the automatic choice's PNS charge on a shaped
+     * candidate. On the sawtooth pattern at 32 kbit/s per
+     * channel mono, the shaped candidate substitutes PNS
+     * bands inside its TNS region; the old charge priced that
+     * noise at twice the bands' original energy, but the
+     * decoder generates the noise in the shaped domain and
+     * the synthesis filter amplifies it (measured true cost
+     * about 2.7 times the charge), so the choice kept the
+     * shaped candidate on every admitted frame and lost
+     * 1.05 dB to the TNS-off stream (reference-decoder SNR,
+     * delay-compensated, frames 2+ of 32: 14.51 against
+     * 15.56). With the synthesis-spread charge the automatic
+     * stream is byte-identical to the TNS-off stream over
+     * 32 frames and scores exactly its 15.56 dB. This test
+     * fails against the pre-fix encoder, whose automatic
+     * stream differs from the off stream here. */
+    {
+        TestEncoder te_auto, te_off;
+        size_t la, lo;
+        RinMediaAacEncodeConfigV1 cfg =
+            make_config(48000u, 1u, 32000u);
+        size_t need;
+        cfg.tns_mode = RIN_MEDIA_AAC_TNS_OFF;
+        need = rin_media_aac_encode_scratch_size(&cfg);
+        memset(&te_off, 0, sizeof te_off);
+        te_off.scratch = (uint8_t*)malloc(need != 0u ? need : 1u);
+        CHECK(te_off.scratch != NULL);
+        CHECK(rin_media_aac_encode_init(&te_off.enc, &cfg,
+                                        te_off.scratch, need) == 0);
+        CHECK(test_encoder_init(&te_auto, 48000u, 1u, 32000u) == 0);
+        la = capture_stream(&te_auto, 7, 1u, 48000u, 32,
+                            auto_bytes, NULL);
+        lo = capture_stream(&te_off, 7, 1u, 48000u, 32,
+                            off_bytes, NULL);
+        CHECK(la == lo);
+        CHECK(memcmp(auto_bytes, off_bytes, la) == 0);
+        free(te_auto.scratch);
+        free(te_off.scratch);
+    }
+
+    /* The correction prices the shaped candidate honestly, it
+     * does not disable it: at 64 kbit/s per channel mono the
+     * shaped candidate's coded-band advantage is genuine and
+     * the automatic stream still takes shaped frames (it
+     * differs from the TNS-off stream) and still beats it
+     * externally (17.87 against 14.78 dB before the fix, and
+     * unchanged by it, as the full-table re-measurement in
+     * the slice-29 README note records). */
+    {
+        TestEncoder te_auto, te_off;
+        size_t la, lo;
+        RinMediaAacEncodeConfigV1 cfg =
+            make_config(48000u, 1u, 64000u);
+        size_t need;
+        cfg.tns_mode = RIN_MEDIA_AAC_TNS_OFF;
+        need = rin_media_aac_encode_scratch_size(&cfg);
+        memset(&te_off, 0, sizeof te_off);
+        te_off.scratch = (uint8_t*)malloc(need != 0u ? need : 1u);
+        CHECK(te_off.scratch != NULL);
+        CHECK(rin_media_aac_encode_init(&te_off.enc, &cfg,
+                                        te_off.scratch, need) == 0);
+        CHECK(test_encoder_init(&te_auto, 48000u, 1u, 64000u) == 0);
+        la = capture_stream(&te_auto, 7, 1u, 48000u, 32,
+                            auto_bytes, NULL);
+        lo = capture_stream(&te_off, 7, 1u, 48000u, 32,
+                            off_bytes, NULL);
+        CHECK(la != lo || memcmp(auto_bytes, off_bytes,
+                                 la < lo ? la : lo) != 0);
+        free(te_auto.scratch);
+        free(te_off.scratch);
+    }
+}
+
 static void test_bit_exactness(void)
 {
     static const int kinds_a[] = { 1, 4, 7, 8, 10, 11 };
@@ -1858,6 +1936,7 @@ int main(int argc, char** argv)
     test_reservoir();
     test_tns();
     test_tns_reservoir_guard();
+    test_tns_pns_choice_pricing();
     test_ms();
     test_pns();
     test_intensity();
