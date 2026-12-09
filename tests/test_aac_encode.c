@@ -1367,6 +1367,136 @@ static void budget_run_i(uint32_t rate, uint32_t channels,
     free(te.scratch);
 }
 
+/* ---- Empty-reservoir TNS choice guard (slice 28) ---- */
+
+/* Encode the first `frames` frames of one harness signal with
+ * an already-initialised encoder, capturing the raw bytes and
+ * the first frame's length. */
+static size_t capture_stream(TestEncoder* te, int kind,
+                             uint32_t channels, uint32_t rate,
+                             int frames, uint8_t* out_all,
+                             size_t* first_len)
+{
+    size_t total = 0u;
+    int i;
+    for (i = 0; i < frames; ++i) {
+        int16_t frame[2048];
+        uint8_t out[8192];
+        size_t w = 0u;
+        fill_pcm(frame, kind, channels, rate, (long)i * 1024, 1024);
+        CHECK(rin_media_aac_encode_frame(&te->enc, frame, out,
+                                         sizeof out, &w) == 0);
+        CHECK(w > 0u);
+        if (i == 0 && first_len != NULL) *first_len = w;
+        memcpy(out_all + total, out, w);
+        total += w;
+    }
+    return total;
+}
+
+static void test_tns_reservoir_guard(void)
+{
+    static uint8_t auto_bytes[32 * 8192];
+    static uint8_t off_bytes[32 * 8192];
+
+    /* The guard's direct effect, under the TNS-test config
+     * (M/S, PNS and intensity held off): on the sawtooth
+     * pattern at 64 kbit/s per channel stereo, the first frame
+     * used to take the shaped candidate (340 bytes against the
+     * unshaped candidate's 187, a local decoded-error win of
+     * 2.06 against 4.76 that spends the bits the next long
+     * frame needs). With the guard the automatic first frame
+     * is byte-identical to the TNS-off first frame. (The full
+     * streams still differ from frame 2 on: the later choice
+     * frames run with a non-empty reservoir and keep their
+     * pure decoded-error comparison.) */
+    {
+        TestEncoder te_auto, te_off;
+        size_t fa = 0u, fo = 0u, la, lo;
+        CHECK(test_encoder_init_tns(&te_auto, 48000u, 2u, 64000u,
+                                    0u, RIN_MEDIA_AAC_TNS_AUTO) == 0);
+        CHECK(test_encoder_init_tns(&te_off, 48000u, 2u, 64000u,
+                                    0u, RIN_MEDIA_AAC_TNS_OFF) == 0);
+        la = capture_stream(&te_auto, 7, 2u, 48000u, 32,
+                            auto_bytes, &fa);
+        lo = capture_stream(&te_off, 7, 2u, 48000u, 32,
+                            off_bytes, &fo);
+        CHECK(fa == fo);
+        CHECK(fa > 0u && memcmp(auto_bytes, off_bytes, fa) == 0);
+        (void)la;
+        (void)lo;
+        free(te_auto.scratch);
+        free(te_off.scratch);
+    }
+
+    /* A genuine empty-reservoir shaped win clears the 6 dB
+     * bar and is kept: the mono pattern at 128 kbit/s per
+     * channel (first-frame decoded errors 0.89 shaped against
+     * 8.23 unshaped in the full-pipeline measure) still opens
+     * with a shaped frame, so its first frame differs from
+     * the TNS-off stream's. */
+    {
+        TestEncoder te_auto, te_off;
+        size_t fa = 0u, fo = 0u;
+        CHECK(test_encoder_init_tns(&te_auto, 48000u, 1u, 128000u,
+                                    0u, RIN_MEDIA_AAC_TNS_AUTO) == 0);
+        CHECK(test_encoder_init_tns(&te_off, 48000u, 1u, 128000u,
+                                    0u, RIN_MEDIA_AAC_TNS_OFF) == 0);
+        (void)capture_stream(&te_auto, 7, 1u, 48000u, 4,
+                             auto_bytes, &fa);
+        (void)capture_stream(&te_off, 7, 1u, 48000u, 4,
+                             off_bytes, &fo);
+        CHECK(fa != fo || memcmp(auto_bytes, off_bytes,
+                                 fa < fo ? fa : fo) != 0);
+        free(te_auto.scratch);
+        free(te_off.scratch);
+    }
+
+    /* The headline pin, in the default full-tool config: on
+     * the pattern at 64 and at 96 kbit/s per channel stereo
+     * the automatic stream is now byte-identical to the
+     * TNS-off stream over 32 frames -- the guard removes the
+     * one shaped frame the old choice took, and every later
+     * frame already chose the unshaped candidate, so the
+     * trajectories coincide. This is the in-suite form of the
+     * external reference-decoder measurement (delay-compensated
+     * SNR, frames 2+ of 32): pattern stereo 64 kbit/s per
+     * channel 24.92 -> 25.29 dB and 96 kbit/s per channel
+     * 37.94 -> 38.27 dB, in both cases exactly the TNS-off
+     * score; 32 kbit/s per channel stereo also improves
+     * (18.48 -> 18.53) and its stream still differs from off,
+     * as the steady shaped wins there are kept. */
+    {
+        static const uint32_t rates[2] = { 64000u, 96000u };
+        int r;
+        for (r = 0; r < 2; ++r) {
+            TestEncoder te_auto, te_off;
+            size_t la, lo;
+            RinMediaAacEncodeConfigV1 cfg =
+                make_config(48000u, 2u, rates[r]);
+            size_t need;
+            cfg.tns_mode = RIN_MEDIA_AAC_TNS_OFF;
+            need = rin_media_aac_encode_scratch_size(&cfg);
+            memset(&te_off, 0, sizeof te_off);
+            te_off.scratch = (uint8_t*)malloc(need != 0u ? need : 1u);
+            CHECK(te_off.scratch != NULL);
+            CHECK(rin_media_aac_encode_init(&te_off.enc, &cfg,
+                                            te_off.scratch,
+                                            need) == 0);
+            CHECK(test_encoder_init(&te_auto, 48000u, 2u,
+                                    rates[r]) == 0);
+            la = capture_stream(&te_auto, 7, 2u, 48000u, 32,
+                                auto_bytes, NULL);
+            lo = capture_stream(&te_off, 7, 2u, 48000u, 32,
+                                off_bytes, NULL);
+            CHECK(la == lo);
+            CHECK(memcmp(auto_bytes, off_bytes, la) == 0);
+            free(te_auto.scratch);
+            free(te_off.scratch);
+        }
+    }
+}
+
 static void test_bit_exactness(void)
 {
     static const int kinds_a[] = { 1, 4, 7, 8, 10, 11 };
@@ -1727,6 +1857,7 @@ int main(int argc, char** argv)
     test_window_switching();
     test_reservoir();
     test_tns();
+    test_tns_reservoir_guard();
     test_ms();
     test_pns();
     test_intensity();
