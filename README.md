@@ -242,9 +242,10 @@ search over +/-16 pixels, median motion vector prediction, and a
 scene-cut rule (mean absolute luma difference against the
 reference above 32) that forces an IDR; intra macroblocks remain
 available inside P pictures and win the same rate-distortion
-comparison when inter prediction is poor. CABAC, multiple
+comparison when inter prediction is poor. Multiple
 references, sub-16x16 inter partitions, and interlaced content are
-outside this subset and are not approximated. Measured at QP 28 on
+outside this subset and are not approximated. Entropy coding is
+CAVLC by default; slice 31 (below) adds an optional CABAC mode. Measured at QP 28 on
 a 128x96 smooth fractional-pan sequence: a 6-picture GOP totals
 2876 bytes against 10869 bytes all-IDR (26%) at 42.2 dB luma PSNR
 (all-IDR: 41.7 dB), a 30-picture GOP shows no drift (first P
@@ -307,7 +308,8 @@ at a QP whose dequantised values are all even.
 `rinmedia_h264_decode.h` provides an original, allocation-free H.264
 decoder for the same subset the encoder emits, widened to the
 Baseline-family streams other encoders produce inside that subset:
-CAVLC entropy coding, 8-bit 4:2:0, frame pictures, one slice per
+CAVLC and (since slice 31) CABAC entropy coding, 8-bit 4:2:0,
+frame pictures, one slice per
 picture, macroblocks I_16x16, I_4x4, P_L0_16x16 and P_Skip with a
 single active L0 reference, and the standard's in-loop deblocking
 filter (streams that disable it, as the encoder emits, skip
@@ -315,7 +317,7 @@ filtering; any other stream is filtered). SPS/PPS arrive in-band in
 Annex B access units or ahead of time from an avcC record via
 `rin_media_h264_decode_configure_avcc()`. Output is the visible
 (cropped) picture as packed I420 in a caller-owned span; all state
-lives in caller-owned scratch. CABAC, B/SP/SI slices, I_PCM,
+lives in caller-owned scratch. B/SP/SI slices, I_PCM,
 sub-16x16 inter partitions, multiple active references, reference
 reordering, weighted prediction, 8x8 transform, scaling matrices,
 FMO, redundant pictures, interlaced/field/MBAFF content, non-4:2:0
@@ -1378,6 +1380,129 @@ the in-house decoder. Both modes are deterministic and
 failure-atomic, asserted in the new test_h264_rcmodes
 suite (106 checks) alongside the validation matrix.
 There is still no lookahead in any mode.
+
+Slice 31 (2026-12-09) added CABAC entropy coding to both
+the encoder and the decoder, selected by a new appended
+`entropy_mode` config field (`RIN_MEDIA_H264_ENTROPY_CAVLC`
+= 0, the default, and `RIN_MEDIA_H264_ENTROPY_CABAC` = 1;
+values above 1 fail config validation). Because the field
+is appended under the struct_size rule, a config built
+against a pre-slice-31 header is rejected by size rather
+than silently re-interpreted; every previously valid
+config selects CAVLC and its output is bit-identical --
+the shipped goldens and the ratectl / aq / rcmodes suites
+did not move. In CABAC mode the PPS carries
+entropy_coding_mode_flag = 1 and the SPS signals Main
+profile (profile_idc 77; CAVLC keeps Baseline 66); level
+and the remaining parameter-set fields are unchanged. The
+MP4 muxer carries CABAC streams unchanged (the avcC
+record is built from the new SPS/PPS; the mux test below
+verifies profile byte 77 and sample-exact decode of the
+muxed stream).
+
+The encoder engine is an original binary arithmetic coder
+with the standard's context modelling for exactly the
+syntax this encoder emits: mb_type (I and P slices,
+including the fixed context 276 bin), mb_skip_flag,
+coded_block_pattern, mb_qp_delta, ref_idx (single
+reference: the value is always 0, its context derivation
+still runs), mvd, the intra prediction mode syntax, and
+the residual syntax (coded_block_flag,
+significant_coeff_flag, last_significant_coeff_flag,
+coeff_abs_level_minus1 with its UEG0 prefix in contexts
+and bypass suffix, bypass coeff_sign_flag) for the
+block categories the CAVLC writer structures: Intra16x16
+DC and AC, luma 4x4, chroma DC, chroma AC. Contexts are
+initialised from slice type, cabac_init_idc (the encoder
+writes 0 in P slices; I slices carry none) and SliceQPY
+per the standard's tables; the tables are shared with the
+decoder through `rinmedia_h264_cabac.h`. P_Skip remains
+implicit. Rate-distortion trials run the CABAC engine
+against a counting writer and clone the engine state, so
+mode decisions price CABAC bits exactly, and the
+two-pass frame writer replays the same decisions
+byte-exactly. Slice data ends with the standard's
+terminate bin and arithmetic flush; no trailing-bits
+helper runs in CABAC mode.
+
+Measured gains at matched fixed QP (30 pictures, 128x96,
+in-house decode; scene-change runs 60 pictures so the cut
+is inside the span): at QP 28, low-motion 17.4%, pan
+22.2%, scene-change 23.1%, noise 8.1%, all-intra 32.8%;
+at QP 36, low-motion 4.9%, pan 25.9%, scene-change
+28.7%, noise 11.4%, all-intra 27.4%. The ordering is the
+expected one: intra-heavy content gains most (headers and
+prediction modes dominate), noise least (its coefficient
+bits are already near-incompressible). At matched bits on
+pan (CABAC QP 28, 3,688 bytes, 42.36 dB; the closest CAVLC
+encode 3,593 bytes), the CAVLC stream reaches only
+31.42 dB. The rate controllers compose unchanged -- they
+read emitted bits: CBR in CABAC mode lands -1.3% /
+-1.3% / -1.5% on the slice-21 feasible targets (the CAVLC
+bar was -2.3% worst) and the infeasible noise target
+degrades with the clamped-bits counter as evidence
+(947,627 bits), VBR lands -5.3% on the scene-change
+stream, and CRF keeps its content spread (noise costs
+78x the low-motion stream at crf 28). AQ composes too:
+the mb_qp_delta values are the same syntax chain, only
+entropy-coded differently, and the suite asserts
+decoder-output == encoder-reconstruction on every frame
+of the AQ runs, including the slice-26 chain-stress
+content at full strength.
+
+The decoder accepts Main profile with
+entropy_coding_mode_flag = 1 for the same feature subset
+as CAVLC: its CABAC engine mirrors the encoder's context
+model (all three cabac_init_idc tables, since external
+streams may use any), and the macroblock walk duplicates
+the CAVLC walk so the CAVLC code path is literally
+untouched. Conformance, all on this host against FFmpeg
+8.1.2: (a) in-house CABAC streams across QP 20-44, GOP
+structures, forced intra modes, all-intra, AQ on/off and
+CBR/VBR/CRF modes decode three-way identical (encoder
+reconstruction == in-house decode == FFmpeg decode) --
+17 streams in the development matrix plus every stream
+the new suite writes out; (b) libx264 CABAC streams
+constrained to the subset (Main, cabac=1, ref=1, no
+B-frames, partitions i16x16/i4x4/p16x16, deblocking on)
+decode byte-identical in-house vs FFmpeg, 8/8 across four
+contents and two QPs; (c) truncations of a small CABAC
+stream at every byte fail with typed errors only, and a
+single-bit-flip sweep over a slice NAL (328 flips, 16
+legitimately still decodable -- flush/padding and benign
+coefficient bits) returns defined statuses only, ASan/
+UBSan clean. The sanitizer run earned its keep: its first
+pass showed reconstruction mismatches no plain build
+produced, traced to three decoder spots that combined
+several arithmetic-bin reads in one expression
+(rem_intra4x4_pred_mode and the Intra_16x16 pred-mode
+bins of mb_type in I and P slices) -- the C standard
+leaves operand evaluation order unspecified, and the
+instrumented build read the bins in a different order,
+permuting the bits while consuming the same number of
+them. The reads are now sequenced in separate statements,
+and the sanitizer build agrees with the plain builds and
+FFmpeg on every stream above. The refusals that remain are the decoder's
+pre-existing subset boundaries, unchanged: B/SP/SI
+slices, I_PCM, sub-16x16 inter partitions, multiple
+active references or a nonzero ref_idx, reference
+reordering, weighted prediction, 8x8 transform / High
+profile field extensions, scaling matrices, FMO,
+redundant pictures, interlaced/field/MBAFF content,
+non-4:2:0 chroma, non-8-bit depths, and more than one
+slice per picture all stop with typed UNSUPPORTED (a
+CABAC stream using any of them is refused at the same
+point a CAVLC one is). One arithmetic-decoding caveat is
+documented rather than hidden: a truncation that happens
+to leave an in-range garbage picture within the bit
+budget is indistinguishable from a valid stream for any
+arithmetic decoder (FFmpeg behaves the same); the
+end_of_slice discipline still rejects every truncation
+that cuts the arithmetic code word itself. The new
+test_h264_cabac suite (549 checks) covers the validation
+matrix, signalling, the round-trip matrix with per-frame
+reconstruction equality, the gain table, the RC
+composition, the MP4 path, and the fuzz-lite sweep.
 
 `rinmedia_mp4_mux.h` provides an original MP4
 (ISO-BMFF) writer for a single H.264 video track, pairing with the
