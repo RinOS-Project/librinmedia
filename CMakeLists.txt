@@ -37,6 +37,9 @@ if(BUILD_TESTING)
     target_link_libraries(test_h264_aq PRIVATE rinmedia)
     add_test(NAME h264_aq COMMAND test_h264_aq
              ${CMAKE_CURRENT_BINARY_DIR})
+    add_executable(test_h264_rcmodes tests/test_h264_rcmodes.c)
+    target_link_libraries(test_h264_rcmodes PRIVATE rinmedia)
+    add_test(NAME h264_rcmodes COMMAND test_h264_rcmodes)
     add_executable(test_h264_decode tests/test_h264_decode.c)
     target_link_libraries(test_h264_decode PRIVATE rinmedia)
     add_test(NAME h264_decode COMMAND test_h264_decode

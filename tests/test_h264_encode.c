@@ -82,7 +82,10 @@ int main(void)
     cfg = make_config(1936, 64, 28); /* beyond the subset limit */
     CHECK(rin_media_h264_encode_config_valid(&cfg) == 0);
     cfg = make_config(64, 64, 28);
-    cfg.reserved2[0] = 1; /* reserved fields must be zero */
+    cfg.rc_mode = 3; /* not a rate-control mode (the slot was a
+                      * must-be-zero reserved field before
+                      * slice 30; the mode matrix itself is
+                      * covered by test_h264_rcmodes) */
     CHECK(rin_media_h264_encode_config_valid(&cfg) == 0);
     /* Rate-control parameters are all-or-nothing: a bitrate
      * without a frame rate is invalid, as are RC parameters with
