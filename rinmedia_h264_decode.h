@@ -11,33 +11,52 @@ extern "C" {
 
 #define RIN_MEDIA_H264_DECODE_ABI_V1 1u
 /* Original H.264 decoder for the subset the RinOS media stack
- * consumes and produces (see rinmedia_h264_encode.h): Baseline-family
- * profiles with CAVLC entropy coding and Main profile with CABAC
- * entropy coding (entropy_coding_mode_flag = 1, any
- * cabac_init_idc), 8-bit 4:2:0, frame pictures only
- * (frame_mbs_only_flag = 1), one slice per picture, and the
- * macroblock shapes I_16x16, I_4x4, P_L0_16x16 and P_Skip with a
- * single active L0 reference (the most recent reference picture).
- * Inverse quantisation, the integer transforms, intra prediction,
- * quarter-pel luma / eighth-pel chroma motion compensation and the
- * in-loop deblocking filter follow ITU-T H.264 exactly, so decoded
- * pictures are bit-identical to any conformant decoder's output for
- * streams inside the subset.
+ * consumes and produces (see rinmedia_h264_encode.h): CAVLC and
+ * CABAC entropy coding (any cabac_init_idc), 8-bit 4:2:0, frame
+ * pictures only (frame_mbs_only_flag = 1), one slice per picture,
+ * I/P/B slices with the full inter partition tree (16x16 down to
+ * 4x4 sub-partitions), up to 16 active references per list, spatial
+ * and temporal direct modes, and picture-order-count type 0 (types
+ * 1 and 2 are ordered by their frame_num derivation; B slices
+ * require type 0). Inverse quantisation, the integer transforms,
+ * intra prediction, quarter-pel luma / eighth-pel chroma motion
+ * compensation and the in-loop deblocking filter follow ITU-T
+ * H.264 exactly, so decoded pictures are bit-identical to any
+ * conformant decoder's output for streams inside the subset.
+ *
+ * Output ordering: pictures are emitted in presentation (POC)
+ * order, which for streams without B pictures is the decode order
+ * and emission stays immediate (one picture per access-unit call,
+ * exactly as before B support). Once a sequence carries B
+ * pictures, emission lags by the sequence's reorder depth: the
+ * SPS VUI max_num_reorder_frames when the bitstream restriction
+ * is present, otherwise the SPS reference count latched at the
+ * first B slice. rin_media_h264_decode_access_unit() then returns
+ * picture_present = 0 while pictures are buffered, and the caller
+ * drains the tail with rin_media_h264_decode_flush() until it
+ * reports picture_present = 0. The reported delay is therefore
+ * the reorder depth in pictures (at most 16; a deeper declared
+ * depth is refused typed); no picture is ever lost,
+ * duplicated or emitted out of POC order. A sequence change (a
+ * new SPS geometry) discards buffered pictures, as it always
+ * discarded the reference chain.
  *
  * Explicit unsupported boundaries (a typed
  * RIN_MEDIA_H264_DECODE_UNSUPPORTED, never a silent approximation):
- * B/SP/SI slices, I_PCM macroblocks, sub-16x16 inter
- * partitions (P_L0_16x8 / 8x16 / 8x8 / 8x8ref0), multiple active L0
- * references (a coded ref_idx other than 0), reference-list
- * reordering, weighted prediction,
- * 8x8 transform (transform_8x8_mode_flag), scaling matrices,
- * slice groups (FMO), redundant pictures, interlaced / field /
- * MBAFF pictures, chroma formats other than 4:2:0, bit depths other
- * than 8, and sequence parameter sets beyond the geometry and
- * reference-count caps of the decode config. A slice that disables
- * the deblocking filter (disable_deblocking_filter_idc = 1, as the
- * librinmedia encoder emits) skips filtering for that picture; any
- * other slice is filtered with the standard's filter.
+ * SP/SI slices, I_PCM macroblocks, reference-list reordering,
+ * weighted prediction (including implicit weighted bipred,
+ * weighted_bipred_idc = 2, and weighted_pred_flag on P slices),
+ * MMCO operations 3, 4 and 6 (sliding-window and operations 1, 2
+ * and 5 are applied), B slices with pic_order_cnt_type other
+ * than 0, 8x8 transform (transform_8x8_mode_flag), scaling
+ * matrices, slice groups (FMO), redundant pictures, interlaced /
+ * field / MBAFF pictures, chroma formats other than 4:2:0, bit
+ * depths other than 8, and sequence parameter sets beyond the
+ * geometry and reference-count caps of the decode config. A slice
+ * that disables the deblocking filter
+ * (disable_deblocking_filter_idc = 1, as the librinmedia encoder
+ * emits) skips filtering for that picture; any other slice is
+ * filtered with the standard's filter.
  *
  * Correctness is the goal of this slice; throughput is not
  * optimised (the CAVLC reader resolves codes by table scan and the
@@ -101,6 +120,12 @@ typedef struct RinMediaH264DecodedFrameV1 {
     uint32_t keyframe;     /* the picture was an IDR */
     uint32_t frame_num;    /* frame_num of the picture */
     size_t frame_bytes;
+    /* Appended with B-picture support: the picture's
+     * PicOrderCnt (presentation-order key within its sequence;
+     * successive output pictures have strictly increasing poc
+     * except across an IDR boundary, where the count restarts). */
+    int32_t poc;
+    uint32_t reserved2;
 } RinMediaH264DecodedFrameV1;
 
 /* Parsed sequence parameter set (the fields the subset's decode
@@ -126,6 +151,12 @@ typedef struct RinMediaH264SpsV1 {
     uint32_t coded_height;
     uint32_t visible_width;            /* after cropping */
     uint32_t visible_height;
+    /* Appended with B-picture support. */
+    uint32_t direct_8x8_inference_flag;
+    int32_t max_num_reorder_frames;    /* VUI bitstream restriction,
+                                        * -1 when absent */
+    int32_t max_dec_frame_buffering;   /* VUI, -1 when absent */
+    uint32_t delta_pic_order_always_zero; /* pic_order_cnt_type 1 */
 } RinMediaH264SpsV1;
 
 /* Parsed picture parameter set. */
@@ -223,6 +254,12 @@ int rin_media_h264_decode_configure_avcc(
  * changes, so the caller may retry with a larger span (parameter
  * sets carried by the unit stay installed).
  *
+ * When the sequence carries B pictures the decoded picture may
+ * stay in the reorder buffer instead of being emitted by this
+ * call (picture_present = 0 in *frame, or an earlier picture is
+ * emitted); see the ordering contract at the top of this header
+ * and rin_media_h264_decode_flush().
+ *
  * Failure handling: on any other error *frame is cleared and no
  * partial picture is emitted. A picture that fails mid-decode also
  * invalidates the stored reference chain (the next picture must be
@@ -232,6 +269,21 @@ int rin_media_h264_decode_access_unit(
     RinMediaH264DecoderV1* decoder, const uint8_t* data,
     size_t size, uint8_t* output, size_t output_capacity,
     RinMediaH264DecodedFrameV1* frame, size_t frame_size);
+
+/* Emit the next buffered picture in presentation (POC) order, if
+ * any. This drains the reorder buffer at end of stream: call it
+ * after the last access unit until it returns a frame with
+ * picture_present = 0, which means the buffer is empty. Each call
+ * emits at most one picture. When the output span is too small
+ * for the buffered picture the call fails with
+ * RIN_MEDIA_H264_DECODE_OUTPUT_TOO_SMALL and the picture stays
+ * buffered, so the caller may retry with a larger span. For
+ * streams without B pictures the buffer is always empty and this
+ * call is a no-op returning picture_present = 0. */
+int rin_media_h264_decode_flush(
+    RinMediaH264DecoderV1* decoder, uint8_t* output,
+    size_t output_capacity, RinMediaH264DecodedFrameV1* frame,
+    size_t frame_size);
 
 #ifdef __cplusplus
 }
