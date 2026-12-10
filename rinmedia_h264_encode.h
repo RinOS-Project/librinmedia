@@ -27,9 +27,17 @@ extern "C" {
  * eighth-pel chroma compensation, median motion vector prediction,
  * sliding-window reference marking, and a scene-cut rule that
  * forces an IDR when the mean absolute luma difference against the
- * reference exceeds 32. Multiple references, sub-16x16 inter
- * partitions and interlaced content are explicit unsupported
- * boundaries of this subset, not silently approximated features.
+ * reference exceeds 32. Two appended options (slice 34, see
+ * sub_partitions and max_ref_frames below) widen the P-slice
+ * subset: sub-16x16 inter partitions (P_L0_16x8, P_L0_8x16 and
+ * P_8x8 with 8x8 / 8x4 / 4x8 / 4x4 sub-partitions, chosen per
+ * macroblock by rate-distortion trials) and up to four reference
+ * pictures (the most recent reconstructed pictures, most recent
+ * first in list 0). Both default to the original subset, and with
+ * both at their defaults the output is bit-identical to the
+ * pre-slice-34 encoder in every mode. Interlaced content remains
+ * an explicit unsupported boundary of this subset, not a silently
+ * approximated feature.
  * Deblocking is disabled in every slice
  * (disable_deblocking_filter_idc = 1), so the decoder output is
  * exactly the encoder's reconstruction. */
@@ -245,6 +253,36 @@ typedef struct RinMediaH264EncodeConfigV1 {
      * (lookahead_frames + 2) source frames plus a few dozen
      * bytes per queued frame of analysis records. */
     uint32_t lookahead_frames;
+    /* Appended sub-16x16 inter partitions (the struct_size field
+     * covers it): 0 (the default, and what every pre-slice-34
+     * config carries) restricts P slices to P_L0_16x16 and
+     * P_Skip macroblocks, bit-identical to the original subset.
+     * 1 additionally enables P_L0_16x8, P_L0_8x16 and P_8x8
+     * (whose sub-partitions are 8x8, 8x4, 4x8 and 4x4), chosen
+     * per macroblock by the same rate-distortion trial machinery
+     * as the other macroblock decisions, in both entropy modes.
+     * Any other value is invalid. The option is independent of
+     * rate control, AQ and the entropy selection. */
+    uint32_t sub_partitions;
+    /* Appended maximum reference count (the struct_size field
+     * covers it): 0 resolves to 1, and 1 (what every pre-slice-34
+     * stream effectively used) keeps the single-reference subset:
+     * list 0 is the previous reconstructed picture and the output
+     * is bit-identical to the original subset whenever
+     * sub_partitions is also 0. Values 2..4 keep that many most
+     * recent reconstructed pictures as list 0 (most recent
+     * first); the SPS then carries max_num_ref_frames equal to
+     * the resolved value and the PPS carries it as the default
+     * active count, and every inter partition of a P macroblock
+     * chooses its reference by rate-distortion-priced search.
+     * The bound of 4 matches the decoder's default reference
+     * capacity (RinMediaH264DecodeConfigV1.max_ref_frames
+     * defaults to 4), so streams stay decodable by a
+     * default-configured in-house decoder; values above 4 are
+     * invalid. The scratch grows by (resolved - 1) additional
+     * frame buffers when the resolved value exceeds 1 or
+     * sub_partitions is enabled. */
+    uint32_t max_ref_frames;
 } RinMediaH264EncodeConfigV1;
 
 /* Per-stream statistics of the most recent successfully encoded
@@ -287,6 +325,24 @@ typedef struct RinMediaH264EncodeStatsV1 {
     uint32_t rc_mode;
     uint32_t rc_peak_bitrate;
     int32_t rc_avg_error_bits;
+    /* Appended (the struct_size field covers these): the most
+     * recent picture's sub-16x16 partition counts, nonzero only
+     * when the config enables sub_partitions. mb_part_16x8 and
+     * mb_part_8x16 count macroblocks coded P_L0_16x8 / P_L0_8x16;
+     * mb_part_8x8 counts macroblocks coded P_8x8 or P_8x8ref0
+     * (mb_inter above counts every non-skip inter macroblock,
+     * these included). mb_multiref counts inter macroblocks at
+     * least one of whose partitions referenced a picture other
+     * than list entry 0 (nonzero only when max_ref_frames
+     * resolves above 1). */
+    uint32_t mb_part_16x8;
+    uint32_t mb_part_8x16;
+    uint32_t mb_part_8x8;
+    uint32_t mb_multiref;
+    /* Appended with the 4x4 evidence: macroblocks of the most
+     * recent picture coded P_8x8 with at least one 4x4
+     * sub-partition (a subset of mb_part_8x8). */
+    uint32_t mb_part_4x4;
 } RinMediaH264EncodeStatsV1;
 
 /* Encoder state. The reconstruction frame and per-block coefficient
@@ -465,6 +521,44 @@ typedef struct RinMediaH264EncoderV1 {
      * so the update rules (first measurement replaces, CRF
      * anchor seeding) are untouched. */
     double rc_x_seed_intra;
+    /* Appended: slice-34 sub-16x16 partitions and multiple
+     * references (all zero / NULL when both config options are
+     * at their defaults, in which case the original code paths
+     * run unchanged and the scratch layout is the pre-slice-34
+     * one). part_enabled is the resolved sub_partitions option;
+     * max_refs the resolved max_ref_frames (1..4). When either
+     * feature is on, the reference pictures live in a ring of
+     * max_refs + 1 frame buffers in the scratch: ring_slot is
+     * the slot the current picture reconstructs into, and
+     * dpb_slot[0..dpb_count) are the ring slots of list 0, most
+     * recent first (dpb_y/u/v[i] point at dpb_slot[i]'s planes).
+     * The per-4x4-block motion state the partition-aware
+     * prediction derivation reads lives in part_mv (quarter-pel
+     * vectors), part_ref (list index, -1 for intra blocks) and
+     * -- for the CABAC mvd neighbour derivation -- part_mvd
+     * (the coded motion vector differences); all three are
+     * per-4x4-block grids over the picture, written by the
+     * partition plan in coding order and rolled back with the
+     * macroblock snapshot on trial encodes. The per-picture
+     * statistics count the partition shapes and multi-reference
+     * macroblocks of the most recent picture. */
+    uint32_t part_enabled;
+    uint32_t max_refs;
+    uint32_t ring_slot;
+    uint32_t dpb_count;
+    uint32_t dpb_slot[4];
+    const uint8_t* dpb_y[4];
+    const uint8_t* dpb_u[4];
+    const uint8_t* dpb_v[4];
+    uint8_t* ring_base;
+    int16_t* part_mv;  /* per 4x4 block: mv x, y */
+    int8_t* part_ref;  /* per 4x4 block: list index or -1 */
+    int16_t* part_mvd; /* per 4x4 block: mvd x, y (CABAC ctx) */
+    uint32_t stat_mb_p16x8;
+    uint32_t stat_mb_p8x16;
+    uint32_t stat_mb_p8x8;
+    uint32_t stat_mb_multiref;
+    uint32_t stat_mb_p4x4;
 } RinMediaH264EncoderV1;
 
 int rin_media_h264_encode_config_valid(
