@@ -436,6 +436,12 @@ typedef struct H264Layout {
     size_t cab_cmode_off;   /* uint8[max_mb] */
     size_t cab_qpdelta_off; /* int8[max_mb] */
     size_t cab_mvd_off;     /* int16[max_mb * 2] */
+    /* Slice-34 per-4x4-block inter state for partition-coded P
+     * macroblocks: the reference index of every block (-1 for
+     * intra) and the coded motion vector differences the CABAC
+     * mvd neighbour derivation reads at partition granularity. */
+    size_t ref4_off; /* int8[max_blk] */
+    size_t mvd4_off; /* int16[max_blk * 2] */
     size_t total;
     uint32_t max_mb;
     uint32_t max_blk;   /* 4x4 luma blocks at max geometry */
@@ -483,6 +489,11 @@ static void h264_layout_compute(uint32_t max_width, uint32_t max_height,
     off = h264_align4(off);
     l->cab_mvd_off = off;
     off += sizeof(int16_t) * 2u * l->max_mb;
+    l->ref4_off = off;
+    off += l->max_blk;
+    off = h264_align4(off);
+    l->mvd4_off = off;
+    off += sizeof(int16_t) * 2u * l->max_blk;
     l->total = off;
 }
 
@@ -1104,6 +1115,18 @@ typedef struct H264Pic {
     uint8_t* cab_cmode;   /* intra_chroma_pred_mode (intra MBs) */
     int8_t* cab_qpdelta;  /* coded mb_qp_delta, 0 when none */
     int16_t* cab_mvd;     /* per macroblock: mvd_l0 x, y */
+    int8_t* ref4;         /* per 4x4 block: list-0 index, -1 intra */
+    int16_t* mvd4;        /* per 4x4 block: coded mvd x, y */
+    /* Slice-34 reference list 0 for this picture: plane pointers
+     * and picture ids per index (num_ref_l0 entries); a NULL
+     * plane marks an index with no stored picture, which a
+     * ref_idx may not legally select. list 0 is entry 0 and
+     * ref_y/u/v above alias it. */
+    const uint8_t* list_y[16];
+    const uint8_t* list_u[16];
+    const uint8_t* list_v[16];
+    int32_t list_ids[16];
+    int num_ref_l0;
     int qp;               /* current macroblock's luma QP */
 } H264Pic;
 
@@ -1664,6 +1687,247 @@ static void h264_mc_mb(const H264Pic* p, int mbx, int mby, int mvx,
 }
 
 /* ------------------------------------------------------------------ */
+/* Slice 34: partition-granularity motion state. The per-4x4-block
+ * reference grid (ref4, -1 for intra blocks) joins the per-block
+ * vector grid, and the prediction derivations run on the blocks
+ * exactly as clause 8.4.1 prescribes for each partition shape.
+ * For the original subset (16x16 partitions, one reference) the
+ * derivations reduce to the macroblock versions above; every
+ * macroblock path maintains ref4 so the two always agree. */
+
+static int h264_part_neighbour(const H264Pic* p, int gx, int gy,
+                               int* ref, int* mvx, int* mvy)
+{
+    size_t gi;
+    if (gx < 0 || gy < 0 || gx >= p->mb_width * 4 ||
+        gy >= p->mb_height * 4)
+        return 0;
+    gi = (size_t)gy * (size_t)(p->mb_width * 4) + (size_t)gx;
+    *ref = p->ref4[gi];
+    if (*ref < 0) {
+        *mvx = 0;
+        *mvy = 0;
+    } else {
+        *mvx = p->mv[gi * 2u];
+        *mvy = p->mv[gi * 2u + 1u];
+    }
+    return 1;
+}
+
+/* Motion vector prediction for one partition (clause 8.4.1.3,
+ * including the 16x8 / 8x16 directional cases of 8.4.1.3.2);
+ * mirrors the encoder's derivation. */
+static void h264_part_mvp(const H264Pic* p, int px, int py, int pw,
+                          int ph, int ref, int* out_x, int* out_y)
+{
+    int ra = -1, rb = -1, rc = -1;
+    int ax = 0, ay = 0, bx = 0, by = 0, cx = 0, cy = 0;
+    int matches;
+    {
+        int aok = h264_part_neighbour(p, px - 1, py, &ra, &ax, &ay);
+        int bok = h264_part_neighbour(p, px, py - 1, &rb, &bx, &by);
+        if (!aok) ra = -1;
+        if (!bok) rb = -1;
+        /* When B is not available (the partition is in the top
+         * macroblock row), B takes A's motion vector and
+         * reference index (clause 8.4.1.3.1's derivation of the
+         * motion vector predictor; verified against x264
+         * multi-reference streams, where a top-row partition
+         * referencing a frame its left neighbour does not use
+         * still predicts from that neighbour). */
+        if (!bok && aok) {
+            rb = ra;
+            bx = ax;
+            by = ay;
+        }
+    }
+    {
+        /* C (above right) is unavailable when it lies in a
+         * macroblock that comes later in raster order than the
+         * current one (the macroblock to the right on the same
+         * row), or in the same macroblock at a 4x4 scan position
+         * not yet decoded (it can point into a later sub-block
+         * of this macroblock); D (above left) substitutes
+         * (clause 8.4.1.2's neighbour derivation). */
+        int ok = h264_part_neighbour(p, px + pw, py - 1, &rc, &cx, &cy);
+        if (ok) {
+            int cmb_x = px / 4, cmb_y = py / 4;
+            int xmb = (px + pw) / 4, ymb = (py - 1) / 4;
+            if ((ymb == cmb_y && xmb > cmb_x) ||
+                (xmb == cmb_x && ymb == cmb_y &&
+                 h264_blk_idx((px + pw) & 3, (py - 1) & 3) >=
+                     h264_blk_idx(px & 3, py & 3)))
+                ok = 0;
+        }
+        if (!ok) {
+            if (!h264_part_neighbour(p, px - 1, py - 1, &rc, &cx,
+                                     &cy)) {
+                rc = -1;
+                cx = 0;
+                cy = 0;
+            }
+        }
+    }
+    if (pw == 4 && ph == 2) {
+        if ((py & 3) == 0) {
+            if (rb == ref) { *out_x = bx; *out_y = by; return; }
+        } else {
+            if (ra == ref) { *out_x = ax; *out_y = ay; return; }
+        }
+    } else if (pw == 2 && ph == 4) {
+        if ((px & 3) == 0) {
+            if (ra == ref) { *out_x = ax; *out_y = ay; return; }
+        } else {
+            if (rc == ref) { *out_x = cx; *out_y = cy; return; }
+        }
+    }
+    matches = (ra == ref) + (rb == ref) + (rc == ref);
+    if (matches == 1) {
+        if (ra == ref) { *out_x = ax; *out_y = ay; }
+        else if (rb == ref) { *out_x = bx; *out_y = by; }
+        else { *out_x = cx; *out_y = cy; }
+        return;
+    }
+    *out_x = h264_mid3(ax, bx, cx);
+    *out_y = h264_mid3(ay, by, cy);
+}
+
+/* The P_Skip vector derivation on the block grids (clause
+ * 8.4.1.1); mirrors the encoder's. */
+static void h264_part_skip_mv(const H264Pic* p, int mbx, int mby,
+                              int* out_x, int* out_y)
+{
+    int ra, rb, ax, ay, bx, by;
+    *out_x = 0;
+    *out_y = 0;
+    if (!h264_part_neighbour(p, mbx * 4 - 1, mby * 4, &ra, &ax, &ay))
+        return;
+    if (ra == 0 && ax == 0 && ay == 0) return;
+    if (!h264_part_neighbour(p, mbx * 4, mby * 4 - 1, &rb, &bx, &by))
+        return;
+    if (rb == 0 && bx == 0 && by == 0) return;
+    h264_part_mvp(p, mbx * 4, mby * 4, 4, 4, 0, out_x, out_y);
+}
+
+/* Motion compensation of one rectangular partition from explicit
+ * reference planes into the macroblock prediction buffers; the
+ * chroma rectangle follows the partition, per clause 8.4.2.2. */
+static void h264_mc_rect(const H264Pic* p, const uint8_t* ry,
+                         const uint8_t* ru, const uint8_t* rv, int X,
+                         int Y, int Wd, int Ht, int mvx, int mvy,
+                         uint8_t* pred, uint8_t* pred_u, uint8_t* pred_v)
+{
+    const int w = (int)p->sps->coded_width, h = (int)p->sps->coded_height;
+    const int cw = w / 2, ch = h / 2;
+    int dx, dy, comp;
+    for (dy = 0; dy < Ht; ++dy)
+        for (dx = 0; dx < Wd; ++dx)
+            pred[(Y % 16 + dy) * 16 + (X % 16) + dx] =
+                (uint8_t)h264_qpel_sample(ry, p->stride, w, h,
+                                          (X + dx) * 4 + mvx,
+                                          (Y + dy) * 4 + mvy);
+    for (comp = 0; comp < 2; ++comp) {
+        const uint8_t* ref = comp == 0 ? ru : rv;
+        uint8_t* dst = comp == 0 ? pred_u : pred_v;
+        for (dy = 0; dy < Ht / 2; ++dy) {
+            for (dx = 0; dx < Wd / 2; ++dx) {
+                int ex = (X / 2 + dx) * 8 + mvx;
+                int ey = (Y / 2 + dy) * 8 + mvy;
+                int ix = ex >> 3, iy = ey >> 3;
+                int fx = ex & 7, fy = ey & 7;
+                int s00 = h264_ref_sample(ref, p->cstride, cw, ch, ix, iy);
+                int s01 = h264_ref_sample(ref, p->cstride, cw, ch, ix + 1,
+                                          iy);
+                int s10 = h264_ref_sample(ref, p->cstride, cw, ch, ix,
+                                          iy + 1);
+                int s11 = h264_ref_sample(ref, p->cstride, cw, ch, ix + 1,
+                                          iy + 1);
+                dst[((Y / 2) % 8 + dy) * 8 + (X / 2) % 8 + dx] =
+                    (uint8_t)h264_asr(
+                        (8 - fx) * (8 - fy) * s00 + fx * (8 - fy) * s01 +
+                            (8 - fx) * fy * s10 + fx * fy * s11 + 32,
+                        6);
+            }
+        }
+    }
+}
+
+/* Record one partition's motion state (vector grid, reference
+ * grid, and the coded differences the CABAC derivation reads). */
+static void h264_store_part(H264Pic* p, int px, int py, int pw, int ph,
+                            int ref, int mvx, int mvy, int mvdx, int mvdy)
+{
+    const int gw = p->mb_width * 4;
+    int dx, dy;
+    for (dy = 0; dy < ph; ++dy)
+        for (dx = 0; dx < pw; ++dx) {
+            size_t gi = (size_t)(py + dy) * (size_t)gw + (size_t)(px + dx);
+            p->mv[gi * 2u] = (int16_t)mvx;
+            p->mv[gi * 2u + 1u] = (int16_t)mvy;
+            p->ref4[gi] = (int8_t)ref;
+            p->mvd4[gi * 2u] = (int16_t)mvdx;
+            p->mvd4[gi * 2u + 1u] = (int16_t)mvdy;
+        }
+}
+
+/* Mark a macroblock's blocks intra in the reference grid. */
+static void h264_mark_intra_blocks(H264Pic* p, int mbx, int mby)
+{
+    h264_store_part(p, mbx * 4, mby * 4, 4, 4, -1, 0, 0, 0, 0);
+}
+
+/* Record only a partition's reference index in the grid (the
+ * CABAC ref_idx derivation of a later partition of the same
+ * macroblock reads earlier partitions' indices before their
+ * motion vectors are decoded). */
+static void h264_store_ref_only(H264Pic* p, int px, int py, int pw,
+                                int ph, int ref)
+{
+    const int gw = p->mb_width * 4;
+    int dx, dy;
+    for (dy = 0; dy < ph; ++dy)
+        for (dx = 0; dx < pw; ++dx)
+            p->ref4[(size_t)(py + dy) * (size_t)gw + (size_t)(px + dx)] =
+                (int8_t)ref;
+}
+
+/* te(v) for a reference index with cMax = maxv: mirrors the
+ * encoder's writer (single inverted bit at maxv 1; ue below the
+ * maximum; the truncated prefix at the maximum when maxv + 1 is
+ * a power of two). A decoded value above maxv is corruption. */
+static int hb_te_ref(H264Bits* b, uint32_t maxv, uint32_t* out)
+{
+    uint32_t z = 0, bit;
+    if (maxv == 1u) {
+        bit = hb_u(b, 1);
+        if (b->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
+        *out = bit != 0u ? 0u : 1u;
+        return RIN_MEDIA_H264_DECODE_OK;
+    }
+    for (;;) {
+        bit = hb_u(b, 1);
+        if (b->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
+        if (bit != 0u) break;
+        if (++z > 31u) return RIN_MEDIA_H264_DECODE_CORRUPT;
+    }
+    {
+        /* te(v) for a range above 1 is ue(v) with a range
+         * check (verified against x264 streams at four active
+         * references: the value maxv is coded with the full
+         * Exp-Golomb word, not a truncated prefix). */
+        uint32_t vmin = (1u << z) - 1u;
+        uint32_t suffix = 0;
+        if (z != 0u) {
+            suffix = hb_u(b, (int)z);
+            if (b->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
+        }
+        *out = vmin + suffix;
+        if (*out > maxv) return RIN_MEDIA_H264_DECODE_CORRUPT;
+        return RIN_MEDIA_H264_DECODE_OK;
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* Residual and macroblock decoding. */
 
 typedef struct H264Slice {
@@ -1852,6 +2116,7 @@ static int h264_decode_mb_intra(H264Pic* p, H264Bits* b, int mbx, int mby,
     int left_ok = mbx > 0 && h264_neighbour_intra_ok(p, mbx - 1, mby);
     p->mb_kind[mb_idx] = 0;
     p->mb_refpic[mb_idx] = -1;
+    h264_mark_intra_blocks(p, mbx, mby);
     h264_store_mv(p, mbx, mby, 0, 0);
     if (!is_i16) {
         int blk;
@@ -2010,7 +2275,74 @@ static int h264_decode_mb_intra(H264Pic* p, H264Bits* b, int mbx, int mby,
                                 pred_v);
 }
 
-/* Decode one macroblock of a P slice (skip handled by the caller). */
+/* Leaf geometry of a P macroblock type, shared by the CAVLC and
+ * CABAC walks: fills the leaf arrays (positions and sizes in
+ * 4x4-block units, macroblock relative) and the per-sub-block
+ * reference slots (sub_ref[s] for mode 3; partition references
+ * for modes 0..2 are read per leaf). sub_type is mode 3's
+ * sub_mb_type array. Returns the leaf count. */
+static int h264_part_leaves_dec(int mode, const int sub_type[4],
+                                int* lbx, int* lby, int* lbw, int* lbh,
+                                int* lsub)
+{
+    int n = 0, s, k;
+    switch (mode) {
+    case 0:
+        lbx[0] = 0; lby[0] = 0; lbw[0] = 4; lbh[0] = 4; lsub[0] = 0;
+        return 1;
+    case 1:
+        for (k = 0; k < 2; ++k) {
+            lbx[k] = 0; lby[k] = 2 * k; lbw[k] = 4; lbh[k] = 2;
+            lsub[k] = k;
+        }
+        return 2;
+    case 2:
+        for (k = 0; k < 2; ++k) {
+            lbx[k] = 2 * k; lby[k] = 0; lbw[k] = 2; lbh[k] = 4;
+            lsub[k] = k;
+        }
+        return 2;
+    default:
+        for (s = 0; s < 4; ++s) {
+            int sx = 2 * (s & 1), sy = 2 * (s >> 1);
+            switch (sub_type[s]) {
+            case 0:
+                lbx[n] = sx; lby[n] = sy; lbw[n] = 2; lbh[n] = 2;
+                lsub[n] = s; ++n;
+                break;
+            case 1:
+                for (k = 0; k < 2; ++k) {
+                    lbx[n] = sx; lby[n] = sy + k; lbw[n] = 2; lbh[n] = 1;
+                    lsub[n] = s; ++n;
+                }
+                break;
+            case 2:
+                for (k = 0; k < 2; ++k) {
+                    lbx[n] = sx + k; lby[n] = sy; lbw[n] = 1; lbh[n] = 2;
+                    lsub[n] = s; ++n;
+                }
+                break;
+            default:
+                for (k = 0; k < 4; ++k) {
+                    lbx[n] = sx + (k & 1); lby[n] = sy + (k >> 1);
+                    lbw[n] = 1; lbh[n] = 1;
+                    lsub[n] = s; ++n;
+                }
+                break;
+            }
+        }
+        return n;
+    }
+}
+
+/* Decode one macroblock of a P slice (skip handled by the caller).
+ * Inter types 0..4 are the full partition tree of the subset:
+ * P_L0_16x16, P_L0_16x8, P_L0_8x16, P_8x8 and P_8x8ref0, with
+ * per-partition (per-sub-block for 8x8) reference indices and
+ * motion vector differences, predicted per partition by clause
+ * 8.4.1.3 and compensated per partition from the indexed list
+ * entry. A reference index outside the active list, or naming a
+ * list entry with no stored picture, is corruption. */
 static int h264_decode_mb_p(H264Pic* p, H264Bits* b, int mbx, int mby,
                             int num_ref_l0)
 {
@@ -2018,23 +2350,70 @@ static int h264_decode_mb_p(H264Pic* p, H264Bits* b, int mbx, int mby,
     uint32_t mb_type = hb_ue(b);
     int rc;
     if (b->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
-    if (mb_type == 0u) { /* P_L0_16x16 */
+    if (mb_type <= 4u) {
         uint8_t pred[256], pred_u[64], pred_v[64];
-        int cbp_luma, cbp_chroma, mvx, mvy, mvd_x, mvd_y;
-        if (num_ref_l0 > 1) {
-            uint32_t ref_idx = hb_ue(b);
-            if (b->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
-            if (ref_idx != 0u) return RIN_MEDIA_H264_DECODE_UNSUPPORTED;
+        int mode = (int)mb_type; /* 0..3 shapes; 4 = 8x8ref0 */
+        int sub_type[4] = {0, 0, 0, 0};
+        int lbx[16], lby[16], lbw[16], lbh[16], lsub[16];
+        int lref[16], nleaf, k, s;
+        int cbp_luma, cbp_chroma;
+        if (mode == 4) mode = 3;
+        if (mode == 3) {
+            for (s = 0; s < 4; ++s) {
+                uint32_t st = hb_ue(b);
+                if (b->overrun || st > 3u)
+                    return RIN_MEDIA_H264_DECODE_CORRUPT;
+                sub_type[s] = (int)st;
+            }
         }
-        mvd_x = hb_se(b);
-        mvd_y = hb_se(b);
-        if (b->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
-        h264_mvp(p, mbx, mby, &mvx, &mvy);
-        mvx += mvd_x;
-        mvy += mvd_y;
-        if (mvx < -(1 << 18) || mvx > (1 << 18) || mvy < -(1 << 18) ||
-            mvy > (1 << 18))
-            return RIN_MEDIA_H264_DECODE_CORRUPT;
+        nleaf = h264_part_leaves_dec(mode, sub_type, lbx, lby, lbw, lbh,
+                                     lsub);
+        /* Reference indices: per partition for modes 0..2, per
+         * 8x8 sub-block for mode 3; P_8x8ref0 and the
+         * single-reference case carry none. */
+        for (k = 0; k < nleaf; ++k) lref[k] = 0;
+        if (num_ref_l0 > 1 && mb_type != 4u) {
+            if (mode == 3) {
+                int sref[4] = {0, 0, 0, 0};
+                for (s = 0; s < 4; ++s) {
+                    uint32_t v;
+                    rc = hb_te_ref(b, (uint32_t)num_ref_l0 - 1u, &v);
+                    if (rc != RIN_MEDIA_H264_DECODE_OK) return rc;
+                    sref[s] = (int)v;
+                }
+                for (k = 0; k < nleaf; ++k) lref[k] = sref[lsub[k]];
+            } else {
+                for (k = 0; k < nleaf; ++k) {
+                    uint32_t v;
+                    rc = hb_te_ref(b, (uint32_t)num_ref_l0 - 1u, &v);
+                    if (rc != RIN_MEDIA_H264_DECODE_OK) return rc;
+                    lref[k] = (int)v;
+                }
+            }
+        }
+        for (k = 0; k < nleaf; ++k) {
+            int px = mbx * 4 + lbx[k], py = mby * 4 + lby[k];
+            int mvpx, mvpy, mvx, mvy, mvd_x, mvd_y;
+            if (lref[k] >= num_ref_l0 ||
+                p->list_y[lref[k]] == NULL)
+                return RIN_MEDIA_H264_DECODE_CORRUPT;
+            mvd_x = hb_se(b);
+            mvd_y = hb_se(b);
+            if (b->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
+            h264_part_mvp(p, px, py, lbw[k], lbh[k], lref[k], &mvpx,
+                          &mvpy);
+            mvx = mvpx + mvd_x;
+            mvy = mvpy + mvd_y;
+            if (mvx < -(1 << 18) || mvx > (1 << 18) ||
+                mvy < -(1 << 18) || mvy > (1 << 18))
+                return RIN_MEDIA_H264_DECODE_CORRUPT;
+            h264_store_part(p, px, py, lbw[k], lbh[k], lref[k], mvx, mvy,
+                            mvd_x, mvd_y);
+            h264_mc_rect(p, p->list_y[lref[k]], p->list_u[lref[k]],
+                         p->list_v[lref[k]], px * 4, py * 4,
+                         lbw[k] * 4, lbh[k] * 4, mvx, mvy, pred, pred_u,
+                         pred_v);
+        }
         {
             uint32_t code_num = hb_ue(b);
             uint8_t cbp;
@@ -2051,16 +2430,12 @@ static int h264_decode_mb_p(H264Pic* p, H264Bits* b, int mbx, int mby,
             p->mb_qp[mb_idx] = (uint8_t)p->qp;
         }
         p->mb_kind[mb_idx] = 1;
-        p->mb_refpic[mb_idx] = p->ref_pic_id;
-        h264_store_mv(p, mbx, mby, mvx, mvy);
-        h264_mc_mb(p, mbx, mby, mvx, mvy, pred, pred_u, pred_v);
+        p->mb_refpic[mb_idx] = p->list_ids[lref[0]];
         rc = h264_residual_luma_inter(p, b, mbx, mby, cbp_luma, pred);
         if (rc != RIN_MEDIA_H264_DECODE_OK) return rc;
         return h264_residual_chroma(p, b, mbx, mby, cbp_chroma, pred_u,
                                     pred_v);
     }
-    if (mb_type >= 1u && mb_type <= 4u)
-        return RIN_MEDIA_H264_DECODE_UNSUPPORTED; /* sub-16x16 inter */
     if (mb_type == 5u)
         return h264_decode_mb_intra(p, b, mbx, mby, 0, 0, 0, 0);
     if (mb_type >= 6u && mb_type <= 29u) {
@@ -2075,19 +2450,23 @@ static int h264_decode_mb_p(H264Pic* p, H264Bits* b, int mbx, int mby,
 }
 
 /* Decode a P_Skip macroblock: no bits are read; the block is the
- * motion-compensated prediction at the derived skip vector. */
+ * motion-compensated prediction at the derived skip vector
+ * (reference 0, the clause 8.4.1.1 derivation over the block
+ * grids -- which reduces to the macroblock derivation above for
+ * 16x16-only neighbourhoods). */
 static int h264_decode_mb_skip(H264Pic* p, int mbx, int mby)
 {
     const int mb_idx = mby * p->mb_width + mbx;
     uint8_t pred[256], pred_u[64], pred_v[64];
     int mvx, mvy, y;
-    h264_skip_mv(p, mbx, mby, &mvx, &mvy);
+    h264_part_skip_mv(p, mbx, mby, &mvx, &mvy);
     p->mb_kind[mb_idx] = 2;
     p->mb_refpic[mb_idx] = p->ref_pic_id;
     p->mb_qp[mb_idx] = (uint8_t)p->qp;
-    h264_store_mv(p, mbx, mby, mvx, mvy);
+    h264_store_part(p, mbx * 4, mby * 4, 4, 4, 0, mvx, mvy, 0, 0);
     h264_zero_mb_state(p, mbx, mby);
-    h264_mc_mb(p, mbx, mby, mvx, mvy, pred, pred_u, pred_v);
+    h264_mc_rect(p, p->list_y[0], p->list_u[0], p->list_v[0], mbx * 16,
+                 mby * 16, 16, 16, mvx, mvy, pred, pred_u, pred_v);
     for (y = 0; y < 16; ++y)
         memcpy(&p->cur_y[(mby * 16 + y) * p->stride + mbx * 16],
                &pred[y * 16], 16);
@@ -2369,20 +2748,34 @@ static int cabd_dec_mb_type_i(H264CabacDec* d, const H264Pic* p,
 }
 
 /* mb_type for P slices (Table 9-37). Returns 0 = P_L0_16x16,
- * 1 = I_NxN, 2 = I_16x16 (outputs set), 3 = sub-16x16 inter
- * (unsupported), 4 = I_PCM (unsupported). */
+ * 1 = P_L0_16x8, 2 = P_L0_8x16, 3 = P_8x8, 4 = P_8x8ref0,
+ * 5 = I_NxN, 6 = I_16x16 (outputs set), 7 = I_PCM
+ * (unsupported). Every bin read is its own statement: the
+ * arithmetic decoder's state advances per read, so reads must
+ * never be combined into one expression. */
 static int cabd_dec_mb_type_p(H264CabacDec* d, const H264Pic* p,
                               int mbx, int mby, int* i16_mode,
                               int* cbp_luma15, int* cbp_chroma)
 {
-    if (cabd_bin(d, 14) == 0) {
-        if (cabd_bin(d, 15) != 0) return 3;      /* 011 / 010 */
-        if (cabd_bin(d, 16) != 0) return 3;     /* 001 */
-        return 0;                               /* 000 */
+    int b0, b1, b2;
+    (void)p;
+    (void)mbx;
+    (void)mby;
+    b0 = cabd_bin(d, 14);
+    if (b0 == 0) {
+        /* Inter prefix (Table 9-37): 000 = 16x16, 011 = 16x8,
+         * 010 = 8x16, 001 = P_8x8 (P_8x8ref0 is not a separate
+         * CABAC type; with num_ref_l0 == 1 it is this type). */
+        b1 = cabd_bin(d, 15);
+        /* binIdx 2 sits at ctxIdx 16 when bin1 == 0 and at
+         * ctxIdx 17 when bin1 == 1 (Table 9-41). */
+        b2 = cabd_bin(d, b1 == 0 ? 16 : 17);
+        if (b1 == 0) return b2 != 0 ? 3 : 0;
+        return b2 != 0 ? 1 : 2;
     }
     /* Intra: suffix per Table 9-36 at ctxIdxOffset 17. */
-    if (cabd_bin(d, 17) == 0) return 1;
-    if (cabd_terminate(d) != 0) return 4;
+    if (cabd_bin(d, 17) == 0) return 5;
+    if (cabd_terminate(d) != 0) return 7;
     *cbp_luma15 = cabd_bin(d, 18);
     if (cabd_bin(d, 19) != 0) {
         *cbp_chroma = cabd_bin(d, 19) != 0 ? 2 : 1;
@@ -2396,7 +2789,21 @@ static int cabd_dec_mb_type_p(H264CabacDec* d, const H264Pic* p,
         int lo = cabd_bin(d, 20);
         *i16_mode = (hi << 1) | lo;
     }
-    return 2;
+    return 6;
+}
+
+/* sub_mb_type for P slices (Table 9-38): returns 0 = 8x8,
+ * 1 = 8x4, 2 = 4x8, 3 = 4x4, from the binarization [1], [0,0],
+ * [0,1,1], [0,1,0] on ctxIdxOffset 21. Reads sequenced. */
+static int cabd_dec_sub_mb_type(H264CabacDec* d)
+{
+    int b0 = cabd_bin(d, 21);
+    int b1, b2;
+    if (b0 != 0) return 0; /* 1 = 8x8 */
+    b1 = cabd_bin(d, 22);
+    if (b1 == 0) return 1; /* 00 = 8x4 */
+    b2 = cabd_bin(d, 23);
+    return b2 != 0 ? 2 : 3; /* 011 = 4x8, 010 = 4x4 */
 }
 
 /* prev_intra4x4_pred_mode_flag / rem_intra4x4_pred_mode: the flag
@@ -2551,19 +2958,31 @@ static int cabd_dec_qp_delta(H264CabacDec* d, const H264Pic* p,
     return (v & 1) != 0 ? (v + 1) / 2 : -(v / 2);
 }
 
-/* ref_idx_l0 (U binarization, ctxIdxOffset 54). In every stream
- * this decoder can have accepted up to the current macroblock,
- * all neighbours carry ref_idx 0, so the 9.3.3.1.1.6 condition
- * terms are all 0 (unavailable / skip / intra neighbours give 0,
- * and refIdxZeroFlag is 1 for every decoded neighbour); bin 0
- * therefore always uses ctxIdx 54. */
-static int cabd_dec_ref_idx(H264CabacDec* d)
+/* ref_idx_l0 (TU binarization with cMax = num_ref_l0 - 1,
+ * ctxIdxOffset 54). binIdx 0's context increment follows clause
+ * 9.3.3.1.1.6 with the real neighbour derivation: the partitions
+ * containing the blocks left of and above this partition's first
+ * block each contribute 1 when their reference index is greater
+ * than 0 (unavailable and intra neighbours contribute 0). The
+ * value is bounded by cMax, so at most cMax one-bins precede the
+ * terminating zero (which is absent at the maximum itself). */
+static int cabd_dec_ref_idx(H264CabacDec* d, const H264Pic* p, int px,
+                            int py, int num_ref_l0)
 {
-    int ones = 0;
+    int ra, rb, ax, ay, bx, by, inc, ones = 0;
+    int ha = h264_part_neighbour(p, px - 1, py, &ra, &ax, &ay);
+    int hb = h264_part_neighbour(p, px, py - 1, &rb, &bx, &by);
+    inc = (ha && ra > 0 ? 1 : 0) + (hb && rb > 0 ? 2 : 0);
+    (void)ax; (void)ay; (void)bx; (void)by;
     for (;;) {
-        int ctx = ones == 0 ? 54 : (ones == 1 ? 58 : 59);
+        int ctx;
+        /* ref_idx uses the plain U binarization (Table 9-34):
+         * the terminating zero is coded even at the maximum
+         * value. */
+        ctx = ones == 0 ? 54 + inc : (ones == 1 ? 58 : 59);
         if (cabd_bin(d, ctx) == 0) break;
-        if (++ones > 32) {
+        ++ones;
+        if (ones > 32) {
             d->overrun = 1;
             return 0;
         }
@@ -2573,23 +2992,34 @@ static int cabd_dec_ref_idx(H264CabacDec* d)
 
 /* mvd component (UEG3, clause 9.3.2.3): TU prefix with uCoff 9 at
  * ctxIdxOffset 40 (x) / 47 (y), EG3 suffix and sign in bypass.
- * The prefix bin 0 condition is 9.3.3.1.1.7. */
-static int cabd_dec_mvd(H264CabacDec* d, const H264Pic* p, int mbx,
-                        int mby, int comp)
+ * The prefix bin 0 condition is 9.3.3.1.1.7, evaluated at
+ * partition granularity: the neighbours are the partitions
+ * containing the blocks left of / above the current partition's
+ * first block (px, py), read from the per-block mvd grid; a
+ * neighbour contributes 0 when unavailable, intra, or part of a
+ * skipped macroblock. For a 16x16 macroblock this reduces to the
+ * macroblock derivation (its A/B blocks are the neighbours'
+ * top-left blocks, and their mvd entries hold the macroblocks'
+ * single differences). */
+static int cabd_dec_mvd(H264CabacDec* d, const H264Pic* p, int px,
+                        int py, int comp)
 {
     const int off = comp == 0 ? 40 : 47;
+    const int gw = p->mb_width * 4;
     int aa = 0, ab = 0, inc, ones = 0, a;
-    if (mbx > 0) {
-        int ni = mby * p->mb_width + mbx - 1;
-        if (p->mb_kind[ni] == 1u) {
-            int v = p->cab_mvd[ni * 2 + comp];
+    if (px > 0) {
+        size_t gi = (size_t)py * (size_t)gw + (size_t)(px - 1);
+        int nmb = (py / 4) * p->mb_width + (px - 1) / 4;
+        if (p->ref4[gi] >= 0 && p->mb_kind[nmb] == 1u) {
+            int v = p->mvd4[gi * 2u + (size_t)comp];
             aa = v < 0 ? -v : v;
         }
     }
-    if (mby > 0) {
-        int ni = (mby - 1) * p->mb_width + mbx;
-        if (p->mb_kind[ni] == 1u) {
-            int v = p->cab_mvd[ni * 2 + comp];
+    if (py > 0) {
+        size_t gi = (size_t)(py - 1) * (size_t)gw + (size_t)px;
+        int nmb = ((py - 1) / 4) * p->mb_width + px / 4;
+        if (p->ref4[gi] >= 0 && p->mb_kind[nmb] == 1u) {
+            int v = p->mvd4[gi * 2u + (size_t)comp];
             ab = v < 0 ? -v : v;
         }
     }
@@ -2984,6 +3414,7 @@ static int h264_decode_mb_intra_cabac(H264Pic* p, H264CabacDec* d,
     p->mb_refpic[mb_idx] = -1;
     p->cab_flags[mb_idx] |= H264_DCAB_FLAG_INTRA;
     if (is_i16) p->cab_flags[mb_idx] |= H264_DCAB_FLAG_I16;
+    h264_mark_intra_blocks(p, mbx, mby);
     h264_store_mv(p, mbx, mby, 0, 0);
     if (!is_i16) {
         int blk;
@@ -3113,7 +3544,10 @@ static int h264_decode_mb_intra_cabac(H264Pic* p, H264CabacDec* d,
 }
 
 /* Decode one macroblock of a CABAC P slice (skip handled by the
- * caller). */
+ * caller). Inter kinds 0..4 are the full partition tree, walked
+ * in the same syntax order as the CAVLC path: sub_mb_types,
+ * reference indices (per partition, per sub-block for 8x8), then
+ * per-leaf motion vector differences predicted per partition. */
 static int h264_decode_mb_p_cabac(H264Pic* p, H264CabacDec* d, int mbx,
                                   int mby, int num_ref_l0)
 {
@@ -3122,47 +3556,95 @@ static int h264_decode_mb_p_cabac(H264Pic* p, H264CabacDec* d, int mbx,
     int kind = cabd_dec_mb_type_p(d, p, mbx, mby, &i16_mode, &cbp15,
                                   &cbpc);
     if (d->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
-    if (kind == 0) { /* P_L0_16x16 */
+    if (kind <= 4) {
         uint8_t pred[256], pred_u[64], pred_v[64];
-        int cbp_luma, cbp_chroma, mvx, mvy, mvd_x, mvd_y;
-        if (num_ref_l0 > 1) {
-            int ref_idx = cabd_dec_ref_idx(d);
-            if (d->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
-            if (ref_idx != 0) return RIN_MEDIA_H264_DECODE_UNSUPPORTED;
+        int mode = kind;
+        int sub_type[4] = {0, 0, 0, 0};
+        int lbx[16], lby[16], lbw[16], lbh[16], lsub[16];
+        int lref[16], nleaf, k, s;
+        int cbp_luma, cbp_chroma;
+        if (mode == 3) {
+            for (s = 0; s < 4; ++s) {
+                sub_type[s] = cabd_dec_sub_mb_type(d);
+                if (d->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
+            }
         }
-        mvd_x = cabd_dec_mvd(d, p, mbx, mby, 0);
-        mvd_y = cabd_dec_mvd(d, p, mbx, mby, 1);
-        if (d->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
-        h264_mvp(p, mbx, mby, &mvx, &mvy);
-        mvx += mvd_x;
-        mvy += mvd_y;
-        if (mvx < -(1 << 18) || mvx > (1 << 18) || mvy < -(1 << 18) ||
-            mvy > (1 << 18))
-            return RIN_MEDIA_H264_DECODE_CORRUPT;
+        nleaf = h264_part_leaves_dec(mode, sub_type, lbx, lby, lbw, lbh,
+                                     lsub);
+        for (k = 0; k < nleaf; ++k) lref[k] = 0;
+        if (num_ref_l0 > 1) {
+            if (mode == 3) {
+                int sref[4] = {0, 0, 0, 0};
+                for (s = 0; s < 4; ++s) {
+                    int px = mbx * 4 + 2 * (s & 1);
+                    int py = mby * 4 + 2 * (s >> 1);
+                    sref[s] = cabd_dec_ref_idx(d, p, px, py, num_ref_l0);
+                    if (d->overrun)
+                        return RIN_MEDIA_H264_DECODE_CORRUPT;
+                    h264_store_ref_only(p, px, py, 2, 2, sref[s]);
+                }
+                for (k = 0; k < nleaf; ++k) lref[k] = sref[lsub[k]];
+            } else {
+                for (k = 0; k < nleaf; ++k) {
+                    int px = mbx * 4 + lbx[k], py = mby * 4 + lby[k];
+                    lref[k] = cabd_dec_ref_idx(d, p, px, py, num_ref_l0);
+                    if (d->overrun)
+                        return RIN_MEDIA_H264_DECODE_CORRUPT;
+                    h264_store_ref_only(p, px, py, lbw[k], lbh[k],
+                                        lref[k]);
+                }
+            }
+        }
+        p->mb_kind[mb_idx] = 1;
+        for (k = 0; k < nleaf; ++k) {
+            int px = mbx * 4 + lbx[k], py = mby * 4 + lby[k];
+            int mvpx, mvpy, mvx, mvy, mvd_x, mvd_y;
+            if (lref[k] >= num_ref_l0 || p->list_y[lref[k]] == NULL)
+                return RIN_MEDIA_H264_DECODE_CORRUPT;
+            mvd_x = cabd_dec_mvd(d, p, px, py, 0);
+            mvd_y = cabd_dec_mvd(d, p, px, py, 1);
+            if (d->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
+            h264_part_mvp(p, px, py, lbw[k], lbh[k], lref[k], &mvpx,
+                          &mvpy);
+            mvx = mvpx + mvd_x;
+            mvy = mvpy + mvd_y;
+            if (mvx < -(1 << 18) || mvx > (1 << 18) ||
+                mvy < -(1 << 18) || mvy > (1 << 18))
+                return RIN_MEDIA_H264_DECODE_CORRUPT;
+            h264_store_part(p, px, py, lbw[k], lbh[k], lref[k], mvx, mvy,
+                            mvd_x, mvd_y);
+            h264_mc_rect(p, p->list_y[lref[k]], p->list_u[lref[k]],
+                         p->list_v[lref[k]], px * 4, py * 4,
+                         lbw[k] * 4, lbh[k] * 4, mvx, mvy, pred, pred_u,
+                         pred_v);
+        }
         cabd_dec_cbp(d, p, mbx, mby, &cbp_luma, &cbp_chroma);
         if (d->overrun) return RIN_MEDIA_H264_DECODE_CORRUPT;
         p->cab_cbp[mb_idx] = (uint8_t)(cbp_luma | (cbp_chroma << 4));
-        p->cab_mvd[mb_idx * 2] = (int16_t)mvd_x;
-        p->cab_mvd[mb_idx * 2 + 1] = (int16_t)mvd_y;
+        {
+            /* The per-macroblock mvd record keeps the first
+             * partition's difference (the partition derivation
+             * itself reads the per-block grid). */
+            size_t gi = (size_t)(mby * 4) * (size_t)(p->mb_width * 4) +
+                        (size_t)(mbx * 4);
+            p->cab_mvd[mb_idx * 2] = p->mvd4[gi * 2u];
+            p->cab_mvd[mb_idx * 2 + 1] = p->mvd4[gi * 2u + 1u];
+        }
         if (cbp_luma != 0 || cbp_chroma != 0) {
             rc = cabd_apply_qp_delta(p, d, mb_idx);
             if (rc != RIN_MEDIA_H264_DECODE_OK) return rc;
         } else {
             p->mb_qp[mb_idx] = (uint8_t)p->qp;
         }
-        p->mb_kind[mb_idx] = 1;
-        p->mb_refpic[mb_idx] = p->ref_pic_id;
-        h264_store_mv(p, mbx, mby, mvx, mvy);
-        h264_mc_mb(p, mbx, mby, mvx, mvy, pred, pred_u, pred_v);
+        p->mb_refpic[mb_idx] = p->list_ids[lref[0]];
         rc = h264_residual_luma_inter_cabac(p, d, mbx, mby, cbp_luma,
                                             pred);
         if (rc != RIN_MEDIA_H264_DECODE_OK) return rc;
         return h264_residual_chroma_cabac(p, d, mbx, mby, cbp_chroma, 0,
                                           pred_u, pred_v);
     }
-    if (kind == 3 || kind == 4)
-        return RIN_MEDIA_H264_DECODE_UNSUPPORTED;
-    if (kind == 1)
+    if (kind == 7) return RIN_MEDIA_H264_DECODE_UNSUPPORTED; /* I_PCM */
+    if (kind == 5)
         return h264_decode_mb_intra_cabac(p, d, mbx, mby, 0, 0, 0, 0);
     return h264_decode_mb_intra_cabac(p, d, mbx, mby, 1, i16_mode,
                                       cbp15 ? 15 : 0, cbpc);
@@ -3541,7 +4023,19 @@ static int h264_bs_segment(const H264Pic* p, int pgx, int pgy, int qgx,
     if (p->nz_luma[pgy * gw + pgx] != 0u ||
         p->nz_luma[qgy * gw + qgx] != 0u)
         return 2;
-    if (p->mb_refpic[pm] != p->mb_refpic[qm]) return 1;
+    {
+        /* The reference comparison is per 4x4 block (clause
+         * 8.7.2.1 compares the two blocks' own reference
+         * pictures): resolve each block's list index through
+         * this picture's list to a picture id. For the original
+         * subset every inter block has index 0 and this is the
+         * per-macroblock comparison it replaces. */
+        int pr = p->ref4[pgy * gw + pgx];
+        int qr = p->ref4[qgy * gw + qgx];
+        int32_t pid = pr < 0 ? -1 : p->list_ids[pr];
+        int32_t qid = qr < 0 ? -1 : p->list_ids[qr];
+        if (pid != qid) return 1;
+    }
     pmvx = p->mv[(pgy * gw + pgx) * 2];
     pmvy = p->mv[(pgy * gw + pgx) * 2 + 1];
     qmvx = p->mv[(qgy * gw + qgx) * 2];
@@ -3865,6 +4359,10 @@ static int h264_decode_picture(RinMediaH264DecoderV1* dec, H264Bits* b,
            layout.max_mb);
     memset((uint8_t*)dec->scratch + layout.cab_mvd_off, 0,
            layout.max_mb * 2u * sizeof(int16_t));
+    memset((uint8_t*)dec->scratch + layout.ref4_off, 0xff,
+           layout.max_blk);
+    memset((uint8_t*)dec->scratch + layout.mvd4_off, 0,
+           layout.max_blk * 2u * sizeof(int16_t));
     memset(&pic, 0, sizeof(pic));
     pic.dec = dec;
     pic.sps = sps;
@@ -3903,7 +4401,70 @@ static int h264_decode_picture(RinMediaH264DecoderV1* dec, H264Bits* b,
     pic.cab_cmode = (uint8_t*)dec->scratch + layout.cab_cmode_off;
     pic.cab_qpdelta = (int8_t*)dec->scratch + layout.cab_qpdelta_off;
     pic.cab_mvd = (int16_t*)((uint8_t*)dec->scratch + layout.cab_mvd_off);
+    pic.ref4 = (int8_t*)dec->scratch + layout.ref4_off;
+    pic.mvd4 = (int16_t*)((uint8_t*)dec->scratch + layout.mvd4_off);
     pic.qp = sh->slice_qp;
+    if (sh->is_p) {
+        /* Default list 0 (clause 8.2.4.2, no reordering in this
+         * subset): short-term pictures by descending PicNum
+         * (the h264_pick_ref ordering, so entry 0 is the slot
+         * already chosen as ref_slot), then long-term pictures
+         * by ascending index. Entries beyond the stored pictures
+         * stay NULL: a ref_idx selecting one is corruption. */
+        int order[17];
+        int nstored = 0, i, j;
+        size_t y_bytes = (size_t)dec->max_width * dec->max_height;
+        for (i = 0; i < (int)(dec->max_ref_frames + 1u); ++i) {
+            if ((slots[i].flags & H264_SLOT_USED) == 0u) continue;
+            if ((slots[i].flags & H264_SLOT_LONGTERM) != 0u) continue;
+            order[nstored++] = i;
+        }
+        for (i = 0; i < nstored; ++i)
+            for (j = i + 1; j < nstored; ++j) {
+                int32_t pi = (int32_t)slots[order[i]].frame_num;
+                int32_t pj = (int32_t)slots[order[j]].frame_num;
+                if ((uint32_t)pi > sh->frame_num)
+                    pi -= (int32_t)max_fn;
+                if ((uint32_t)pj > sh->frame_num)
+                    pj -= (int32_t)max_fn;
+                if (pj > pi || (pj == pi && slots[order[j]].picture_id >
+                                                slots[order[i]].picture_id)) {
+                    int t = order[i];
+                    order[i] = order[j];
+                    order[j] = t;
+                }
+            }
+        {
+            int lt[17], nlt = 0;
+            for (i = 0; i < (int)(dec->max_ref_frames + 1u); ++i) {
+                if ((slots[i].flags & H264_SLOT_USED) == 0u) continue;
+                if ((slots[i].flags & H264_SLOT_LONGTERM) == 0u) continue;
+                lt[nlt++] = i;
+            }
+            for (i = 0; i < nlt; ++i)
+                for (j = i + 1; j < nlt; ++j)
+                    if (slots[lt[j]].longterm_idx <
+                        slots[lt[i]].longterm_idx) {
+                        int t = lt[i];
+                        lt[i] = lt[j];
+                        lt[j] = t;
+                    }
+            for (i = 0; i < nlt; ++i) order[nstored++] = lt[i];
+        }
+        pic.num_ref_l0 = sh->num_ref_l0;
+        for (i = 0; i < sh->num_ref_l0 && i < 16; ++i) {
+            if (i < nstored) {
+                const uint8_t* base =
+                    h264_frame_ptr(dec, &layout, (uint32_t)order[i]);
+                pic.list_y[i] = base;
+                pic.list_u[i] = base + y_bytes;
+                pic.list_v[i] = base + y_bytes + y_bytes / 4u;
+                pic.list_ids[i] = (int32_t)slots[order[i]].picture_id;
+            } else {
+                pic.list_ids[i] = -1;
+            }
+        }
+    }
     if (sh->pps->cabac != 0u) {
         /* CABAC slice data: mb_skip_flag (P slices) replaces
          * mb_skip_run, and end_of_slice_flag is read after every
