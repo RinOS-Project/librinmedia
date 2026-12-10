@@ -30,7 +30,6 @@ static int failures = 0;
 #define ENC_H 96u
 
 static uint8_t enc_scratch[64 << 20];
-static uint8_t dec_scratch[64 << 20];
 static uint8_t au_buf[1 << 20];
 static uint8_t yuv_a[1 << 22];
 static uint8_t yuv_b[1 << 22];
@@ -65,12 +64,18 @@ static int encode_one(RinMediaH264EncoderV1* enc, uint8_t* out,
 static RinMediaH264DecoderV1* make_decoder(void)
 {
     static RinMediaH264DecoderV1 dec;
+    static uint8_t* scratch;
     RinMediaH264DecodeConfigV1 cfg;
+    size_t need;
     memset(&cfg, 0, sizeof cfg);
     cfg.struct_size = sizeof cfg;
     cfg.abi_version = RIN_MEDIA_H264_DECODE_ABI_V1;
-    if (rin_media_h264_decode_init(&dec, &cfg, dec_scratch,
-            rin_media_h264_decode_scratch_size(&cfg)) !=
+    need = rin_media_h264_decode_scratch_size(&cfg);
+    if (scratch == NULL) {
+        scratch = (uint8_t*)malloc(need);
+        if (scratch == NULL) return NULL;
+    }
+    if (rin_media_h264_decode_init(&dec, &cfg, scratch, need) !=
         RIN_MEDIA_H264_DECODE_OK)
         return NULL;
     return &dec;
@@ -443,7 +448,8 @@ static void test_contract(void)
     CHECK(dec != NULL);
     {
         RinMediaH264DecoderV1 d2;
-        rc = rin_media_h264_decode_init(&d2, &cfg, dec_scratch, 64);
+        uint8_t tiny[64];
+        rc = rin_media_h264_decode_init(&d2, &cfg, tiny, sizeof tiny);
         CHECK(rc == RIN_MEDIA_H264_DECODE_LIMIT);
         (void)d2;
     }
