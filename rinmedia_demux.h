@@ -125,6 +125,39 @@ typedef struct RinMediaDemuxPacketV1 {
     uint64_t timestamp_ticks;
     uint32_t duration_ticks;
     uint32_t flags;
+    /* Appended (slice 35; the packet table's struct_size covers
+     * it, and the indexing calls require the full current table
+     * size): the sample's composition offset, CTS - DTS, in the
+     * track's timescale ticks.
+     *
+     * For MP4, timestamp_ticks is the DECODE time (DTS: the stts
+     * cumulative, or the tfdt base plus trun durations in a
+     * fragmented file) and this field is the stored offset —
+     * ctts version 0 (unsigned) or version 1 (signed), or the
+     * trun composition offset (version 0 unsigned, version 1
+     * signed) — so CTS = timestamp_ticks +
+     * composition_offset_ticks exactly, in the media timeline.
+     * It is int64 because a version-0 offset is a full u32 and a
+     * version-1 offset is a signed i32; neither is truncated.
+     * Before slice 35 the MP4 reader folded the offset INTO
+     * timestamp_ticks (it reported CTS and the DTS was
+     * unrecoverable); packets from MP4 files without offsets —
+     * and from every other container, which reports 0 here and
+     * keeps its container timestamp in timestamp_ticks — are
+     * unchanged. A ctts/trun whose composition time would be
+     * negative or overflow the u64 timeline is malformed and
+     * fails the index call, as before; ctts versions above 1 and
+     * trun versions above 1 are likewise refused
+     * (RIN_MEDIA_DEMUX_UNSUPPORTED), never guessed at.
+     *
+     * The media timeline is reported as stored: an edit list is
+     * NOT applied to packet times. A reordered MP4 whose muxer
+     * shifted presentation by the reorder deficit therefore has
+     * its first CTS at the track's initial_offset_ticks (the
+     * edit's media_time), and a caller that wants presentation
+     * from zero subtracts that value — the same alignment
+     * contract as AAC priming. */
+    int64_t composition_offset_ticks;
 } RinMediaDemuxPacketV1;
 
 typedef struct RinMediaDemuxPacketTableV1 {

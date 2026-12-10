@@ -19,7 +19,8 @@
      (uint32_t)(d))
 
 /* Scratch layout: video sample sizes, durations, keyframe flags,
- * SPS, PPS, then the audio sample sizes and durations. */
+ * SPS, PPS, the audio sample sizes and durations, then (appended,
+ * slice 35) the video composition offsets. */
 #define MUX_OFF_SIZES 0u
 #define MUX_OFF_DURATIONS (RIN_MEDIA_MP4_MUX_MAX_SAMPLES * 4u)
 #define MUX_OFF_KEYFRAMES (MUX_OFF_DURATIONS + RIN_MEDIA_MP4_MUX_MAX_SAMPLES * 4u)
@@ -28,8 +29,10 @@
 #define MUX_OFF_AUDIO_SIZES (MUX_OFF_PPS + RIN_MEDIA_MP4_MUX_MAX_PPS_BYTES)
 #define MUX_OFF_AUDIO_DURATIONS \
     (MUX_OFF_AUDIO_SIZES + RIN_MEDIA_MP4_MUX_MAX_AUDIO_SAMPLES * 4u)
-#define MUX_SCRATCH_BYTES \
+#define MUX_OFF_COMPOSITION_OFFSETS \
     (MUX_OFF_AUDIO_DURATIONS + RIN_MEDIA_MP4_MUX_MAX_AUDIO_SAMPLES * 4u)
+#define MUX_SCRATCH_BYTES \
+    (MUX_OFF_COMPOSITION_OFFSETS + RIN_MEDIA_MP4_MUX_MAX_SAMPLES * 4u)
 
 /* --- Sample storage: scratch first, grown heap blocks past it ----
  *
@@ -37,12 +40,13 @@
  * the caller scratch exactly as before slice 25 (so output at or
  * under the old cap is byte-identical). Entry i at or past the cap
  * lives at slot (i - cap) of the track's grown block: sizes at
- * offset 0, durations at offset capacity * 4, and (video only)
- * keyframe flags at offset capacity * 8. Growth doubles the grown
+ * offset 0, durations at offset capacity * 4, (video only, slice
+ * 35) composition offsets at offset capacity * 8, and (video only)
+ * keyframe flags after the u32 fields. Growth doubles the grown
  * capacity (starting at the scratch capacity) and is failure-
  * atomic: the new block is filled before the old one is freed, so
  * a failed grow leaves every recorded entry untouched. */
-#define MUX_EXT_VIDEO_ENTRY_BYTES 9u /* 4 size + 4 duration + 1 flags */
+#define MUX_EXT_VIDEO_ENTRY_BYTES 13u /* size+duration+offset+1 flags */
 #define MUX_EXT_AUDIO_ENTRY_BYTES 8u /* 4 size + 4 duration */
 
 static uint32_t mux_ext_u32(const uint8_t* block, uint32_t capacity,
@@ -83,8 +87,21 @@ static int mux_video_keyframe(const RinMediaMp4MuxV1* mux, uint32_t i)
 {
     if (i < RIN_MEDIA_MP4_MUX_MAX_SAMPLES)
         return mux->sample_keyframes[i] != 0u;
-    return mux->ext_video[(size_t)mux->ext_video_capacity * 8u +
+    return mux->ext_video[(size_t)mux->ext_video_capacity * 12u +
                           (i - RIN_MEDIA_MP4_MUX_MAX_SAMPLES)] != 0u;
+}
+
+/* Composition offset (CTS - DTS) of video sample i; stored u32
+ * because the add path refuses negative offsets (see the header
+ * timing contract), so the ctts version-0 / trun version-0
+ * unsigned fields carry it exactly. */
+static uint32_t mux_video_offset(const RinMediaMp4MuxV1* mux, uint32_t i)
+{
+    if (i < RIN_MEDIA_MP4_MUX_MAX_SAMPLES)
+        return mux->sample_composition_offsets[i];
+    return mux_ext_u32(mux->ext_video, mux->ext_video_capacity,
+                       mux->ext_video_capacity * 2u,
+                       i - RIN_MEDIA_MP4_MUX_MAX_SAMPLES);
 }
 
 static uint32_t mux_audio_size(const RinMediaMp4MuxV1* mux, uint32_t i)
@@ -108,7 +125,7 @@ static uint32_t mux_audio_duration(const RinMediaMp4MuxV1* mux, uint32_t i)
  * Returns OK, or NO_MEMORY with the muxer unchanged. */
 static int mux_ext_grow(uint8_t** block, uint32_t* capacity,
                         uint32_t entries, uint32_t entry_bytes,
-                        int has_flags)
+                        uint32_t u32_fields, int has_flags)
 {
     uint32_t new_capacity;
     uint8_t* new_block;
@@ -123,14 +140,16 @@ static int mux_ext_grow(uint8_t** block, uint32_t* capacity,
     if (!new_block) return RIN_MEDIA_MP4_MUX_NO_MEMORY;
     if (*block) {
         const uint32_t old = *capacity;
-        /* Sizes and durations move as whole fields (their offsets
-         * depend on the capacity); flags likewise. */
-        memcpy(new_block, *block, (size_t)old * 4u);
-        memcpy(new_block + (size_t)new_capacity * 4u,
-               *block + (size_t)old * 4u, (size_t)old * 4u);
+        uint32_t field;
+        /* The u32 fields (sizes, durations, and for video the
+         * composition offsets) move as whole fields — their offsets
+         * depend on the capacity; flags likewise. */
+        for (field = 0u; field < u32_fields; ++field)
+            memcpy(new_block + (size_t)field * new_capacity * 4u,
+                   *block + (size_t)field * old * 4u, (size_t)old * 4u);
         if (has_flags)
-            memcpy(new_block + (size_t)new_capacity * 8u,
-                   *block + (size_t)old * 8u, (size_t)old);
+            memcpy(new_block + (size_t)u32_fields * new_capacity * 4u,
+                   *block + (size_t)u32_fields * old * 4u, (size_t)old);
         free(*block);
     }
     *block = new_block;
@@ -144,7 +163,7 @@ static int mux_ensure_video(RinMediaMp4MuxV1* mux, uint32_t count)
         return RIN_MEDIA_MP4_MUX_OK;
     return mux_ext_grow(&mux->ext_video, &mux->ext_video_capacity,
                         count - RIN_MEDIA_MP4_MUX_MAX_SAMPLES,
-                        MUX_EXT_VIDEO_ENTRY_BYTES, 1);
+                        MUX_EXT_VIDEO_ENTRY_BYTES, 3u, 1);
 }
 
 static int mux_ensure_audio(RinMediaMp4MuxV1* mux, uint32_t count)
@@ -153,15 +172,17 @@ static int mux_ensure_audio(RinMediaMp4MuxV1* mux, uint32_t count)
         return RIN_MEDIA_MP4_MUX_OK;
     return mux_ext_grow(&mux->ext_audio, &mux->ext_audio_capacity,
                         count - RIN_MEDIA_MP4_MUX_MAX_AUDIO_SAMPLES,
-                        MUX_EXT_AUDIO_ENTRY_BYTES, 0);
+                        MUX_EXT_AUDIO_ENTRY_BYTES, 2u, 0);
 }
 
 static void mux_video_store(RinMediaMp4MuxV1* mux, uint32_t i,
-                            uint32_t size, uint32_t duration, int keyframe)
+                            uint32_t size, uint32_t duration, uint32_t offset,
+                            int keyframe)
 {
     if (i < RIN_MEDIA_MP4_MUX_MAX_SAMPLES) {
         mux->sample_sizes[i] = size;
         mux->sample_durations[i] = duration;
+        mux->sample_composition_offsets[i] = offset;
         mux->sample_keyframes[i] = keyframe ? 1u : 0u;
         return;
     }
@@ -171,7 +192,9 @@ static void mux_video_store(RinMediaMp4MuxV1* mux, uint32_t i,
                         size);
         mux_ext_set_u32(mux->ext_video, mux->ext_video_capacity,
                         mux->ext_video_capacity, slot, duration);
-        mux->ext_video[(size_t)mux->ext_video_capacity * 8u + slot] =
+        mux_ext_set_u32(mux->ext_video, mux->ext_video_capacity,
+                        mux->ext_video_capacity * 2u, slot, offset);
+        mux->ext_video[(size_t)mux->ext_video_capacity * 12u + slot] =
             keyframe ? 1u : 0u;
     }
 }
@@ -298,6 +321,8 @@ static int mux_init_impl(RinMediaMp4MuxV1* mux,
         (uint32_t*)(void*)(scratch + MUX_OFF_AUDIO_SIZES);
     mux->audio_sample_durations =
         (uint32_t*)(void*)(scratch + MUX_OFF_AUDIO_DURATIONS);
+    mux->sample_composition_offsets =
+        (uint32_t*)(void*)(scratch + MUX_OFF_COMPOSITION_OFFSETS);
     if (audio) {
         mux->has_audio = 1u;
         mux->audio_sample_rate = audio->sample_rate;
@@ -582,14 +607,18 @@ static int write_visit(void* context, uint32_t type, const uint8_t* nal,
     return 1;
 }
 
-int rin_media_mp4_mux_add_access_unit(RinMediaMp4MuxV1* mux,
-                                      const uint8_t* annexb, size_t size,
-                                      uint32_t duration_ticks, uint32_t flags,
-                                      uint8_t* sample, size_t sample_capacity,
-                                      size_t* sample_size)
+static int mux_add_access_unit_impl(RinMediaMp4MuxV1* mux,
+                                    const uint8_t* annexb, size_t size,
+                                    uint32_t duration_ticks,
+                                    int32_t composition_offset_ticks,
+                                    uint32_t flags, uint8_t* sample,
+                                    size_t sample_capacity,
+                                    size_t* sample_size)
 {
     MuxScan scan;
     MuxWrite write;
+    uint64_t dts;
+    uint64_t cts;
     if (!sample_size) return RIN_MEDIA_MP4_MUX_INVALID;
     *sample_size = 0u;
     if (!mux || !mux->ready || mux->finished || !annexb || size == 0u ||
@@ -601,6 +630,32 @@ int rin_media_mp4_mux_add_access_unit(RinMediaMp4MuxV1* mux,
     if (mux->sample_count == 0u &&
         (flags & RIN_MEDIA_MP4_MUX_SAMPLE_KEYFRAME) == 0u)
         return RIN_MEDIA_MP4_MUX_INVALID; /* first sample must be a keyframe */
+    /* Composition timing (slice 35; the full caller contract is in
+     * the header): offsets are CTS - DTS in the media timeline and
+     * must be nonnegative — ctts version 0 and trun version 0 carry
+     * them unsigned, and a caller whose presentation would need a
+     * negative offset shifts its presentation timeline by the
+     * reorder deficit instead (the muxer then removes exactly that
+     * shift again with the video edit list). A negative offset is
+     * refused, never clamped. */
+    if (composition_offset_ticks < 0)
+        return RIN_MEDIA_MP4_MUX_UNSUPPORTED;
+    dts = (mux->fragmented ? mux->frag_video_total_ticks : 0u) +
+          mux->total_duration_ticks;
+    if (UINT64_MAX - dts <
+        (uint64_t)(uint32_t)composition_offset_ticks + duration_ticks)
+        return RIN_MEDIA_MP4_MUX_INVALID;
+    cts = dts + (uint32_t)composition_offset_ticks;
+    /* The first video sample's CTS is the presentation origin the
+     * edit list maps to time zero (in fragmented mode the header,
+     * edit list included, is written before later samples exist,
+     * so no later sample may present before it). A sample that
+     * would present before the origin — an open-GOP leading
+     * picture, or a shift smaller than the reorder deficit — is
+     * refused rather than silently dropped by players. */
+    if (mux->video_timing_started &&
+        cts < mux->video_initial_offset_ticks)
+        return RIN_MEDIA_MP4_MUX_UNSUPPORTED;
 
     memset(&scan, 0, sizeof(scan));
     scan.mux = mux;
@@ -642,7 +697,15 @@ int rin_media_mp4_mux_add_access_unit(RinMediaMp4MuxV1* mux,
     }
     mux_video_store(mux, mux->sample_count,
                     (uint32_t)scan.converted_size, duration_ticks,
+                    (uint32_t)composition_offset_ticks,
                     (flags & RIN_MEDIA_MP4_MUX_SAMPLE_KEYFRAME) != 0u);
+    if (!mux->video_timing_started) {
+        mux->video_timing_started = 1u;
+        mux->video_initial_offset_ticks =
+            (uint32_t)composition_offset_ticks; /* first CTS; DTS is 0 */
+    }
+    if (cts + duration_ticks > mux->video_presentation_end_ticks)
+        mux->video_presentation_end_ticks = cts + duration_ticks;
     mux->sample_count += 1u;
     mux->keyframe_count +=
         (flags & RIN_MEDIA_MP4_MUX_SAMPLE_KEYFRAME) != 0u ? 1u : 0u;
@@ -650,6 +713,30 @@ int rin_media_mp4_mux_add_access_unit(RinMediaMp4MuxV1* mux,
     mux->total_sample_bytes += scan.converted_size;
     *sample_size = scan.converted_size;
     return RIN_MEDIA_MP4_MUX_OK;
+}
+
+int rin_media_mp4_mux_add_access_unit(RinMediaMp4MuxV1* mux,
+                                      const uint8_t* annexb, size_t size,
+                                      uint32_t duration_ticks, uint32_t flags,
+                                      uint8_t* sample, size_t sample_capacity,
+                                      size_t* sample_size)
+{
+    return mux_add_access_unit_impl(mux, annexb, size, duration_ticks, 0,
+                                    flags, sample, sample_capacity,
+                                    sample_size);
+}
+
+int rin_media_mp4_mux_add_access_unit_cts(RinMediaMp4MuxV1* mux,
+                                          const uint8_t* annexb, size_t size,
+                                          uint32_t duration_ticks,
+                                          int32_t composition_offset_ticks,
+                                          uint32_t flags, uint8_t* sample,
+                                          size_t sample_capacity,
+                                          size_t* sample_size)
+{
+    return mux_add_access_unit_impl(mux, annexb, size, duration_ticks,
+                                    composition_offset_ticks, flags, sample,
+                                    sample_capacity, sample_size);
 }
 
 /* --- Box assembly ---------------------------------------------------- */
@@ -768,6 +855,34 @@ static uint32_t mux_stts_runs(const RinMediaMp4MuxV1* mux, int is_audio)
     return runs;
 }
 
+/* Run-length entry count of the video ctts table, or 0 when every
+ * buffered video sample has a zero composition offset — in which
+ * case no ctts box is written at all and the file is byte-identical
+ * to the pre-slice-35 muxer. */
+static uint32_t mux_ctts_runs(const RinMediaMp4MuxV1* mux)
+{
+    uint32_t runs = 0u;
+    uint32_t i;
+    int any = 0;
+    for (i = 0u; i < mux->sample_count; ++i) {
+        if (mux_video_offset(mux, i) != 0u) any = 1;
+        if (i == 0u ||
+            mux_video_offset(mux, i) != mux_video_offset(mux, i - 1u))
+            ++runs;
+    }
+    return any ? runs : 0u;
+}
+
+/* 1 when any buffered video sample carries a nonzero composition
+ * offset (the fragmented trun then declares the offset field). */
+static int mux_video_has_offsets(const RinMediaMp4MuxV1* mux)
+{
+    uint32_t i;
+    for (i = 0u; i < mux->sample_count; ++i)
+        if (mux_video_offset(mux, i) != 0u) return 1;
+    return 0;
+}
+
 static size_t mux_avcc_size(const RinMediaMp4MuxV1* mux)
 {
     return 11u + mux->sps_size + mux->pps_size;
@@ -782,14 +897,18 @@ static size_t mux_avcc_size(const RinMediaMp4MuxV1* mux)
  * bytes ('stco', one 32-bit offset) to 24 ('co64', one 64-bit
  * offset). */
 static size_t mux_trak_size(size_t entry_size, uint32_t runs,
-                            uint32_t keyframes, uint32_t sample_count,
+                            uint32_t ctts_runs, uint32_t keyframes,
+                            uint32_t sample_count,
                             size_t media_header_size, int has_elst,
                             int use_co64)
 {
     size_t stsd = 8u + 8u + entry_size;
     size_t stts = 8u + 8u + (size_t)runs * 8u;
+    /* ctts (slice 35): present only when a composition offset is
+     * nonzero, one 8-byte run entry per offset run. */
+    size_t ctts = ctts_runs != 0u ? 8u + 8u + (size_t)ctts_runs * 8u : 0u;
     size_t stss = keyframes != 0u ? 8u + 8u + (size_t)keyframes * 4u : 0u;
-    size_t stbl = 8u + stsd + stts + stss + 28u +
+    size_t stbl = 8u + stsd + stts + ctts + stss + 28u +
                   (8u + 12u + (size_t)sample_count * 4u) +
                   (use_co64 ? 24u : 20u);
     size_t minf = 8u + media_header_size + 36u + stbl;
@@ -820,8 +939,9 @@ static size_t mux_moov_size(const RinMediaMp4MuxV1* mux)
         MUX_VIDEO_CHUNK_OFFSET + mux->total_sample_bytes;
     size_t total = 8u + 108u +
                    mux_trak_size(video_entry, mux_stts_runs(mux, 0),
+                                 mux_ctts_runs(mux),
                                  mux->keyframe_count, mux->sample_count,
-                                 20u, 0,
+                                 20u, mux->video_initial_offset_ticks != 0u,
                                  rin_media_mp4_mux_chunk_needs_co64(
                                      MUX_VIDEO_CHUNK_OFFSET));
     if (mux->has_audio) {
@@ -834,7 +954,7 @@ static size_t mux_moov_size(const RinMediaMp4MuxV1* mux)
             has_elst = mux->audio_priming_samples != 0u;
         }
         total += mux_trak_size(audio_entry, mux_stts_runs(mux, 1),
-                               0u, mux->audio_sample_count, 16u, has_elst,
+                               0u, 0u, mux->audio_sample_count, 16u, has_elst,
                                rin_media_mp4_mux_chunk_needs_co64(
                                    audio_chunk_offset));
     }
@@ -854,9 +974,20 @@ static uint32_t mux_rescale_u32(uint64_t ticks, uint32_t from_rate,
     return scaled > UINT32_MAX ? UINT32_MAX : (uint32_t)scaled;
 }
 
+/* Presented video duration: the composition timeline from the
+ * first sample's CTS (the edit-list origin) to the last
+ * presentation end. With all-zero offsets this is exactly the
+ * decode total, so pre-slice-35 durations are unchanged. */
+static uint64_t mux_video_presented_ticks(const RinMediaMp4MuxV1* mux)
+{
+    if (!mux->video_timing_started) return mux->total_duration_ticks;
+    return mux->video_presentation_end_ticks -
+           mux->video_initial_offset_ticks;
+}
+
 static uint32_t mux_movie_duration(const RinMediaMp4MuxV1* mux)
 {
-    uint64_t duration = mux->total_duration_ticks;
+    uint64_t duration = mux_video_presented_ticks(mux);
     if (mux->has_audio) {
         /* Presented audio duration: priming samples are not part of
          * the presentation when an edit list compensates them. */
@@ -1032,6 +1163,28 @@ static void mux_write_stbl(BoxWriter* w, const RinMediaMp4MuxV1* mux,
     }
     bw_end_box(w, box);
 
+    if (!is_audio && mux_ctts_runs(mux) != 0u) {
+        /* Composition offsets (ISO 14496-12 ctts), version 0:
+         * unsigned offsets, run-length entries in decode (sample)
+         * order, exactly the stts shape. Version 0 suffices by
+         * construction — the add path refuses negative offsets —
+         * and is the form reference readers accept everywhere. */
+        box = bw_begin_box(w, "ctts");
+        bw_full_header(w, 0u, 0u);
+        bw_u32(w, mux_ctts_runs(mux));
+        for (i = 0u; i < count;) {
+            const uint32_t offset = mux_video_offset(mux, i);
+            uint32_t run = 1u;
+            while (i + run < count &&
+                   mux_video_offset(mux, i + run) == offset)
+                ++run;
+            bw_u32(w, run);
+            bw_u32(w, offset);
+            i += run;
+        }
+        bw_end_box(w, box);
+    }
+
     if (!is_audio && mux->keyframe_count != 0u) {
         box = bw_begin_box(w, "stss");
         bw_full_header(w, 0u, 0u);
@@ -1130,18 +1283,30 @@ static void mux_write_trak(BoxWriter* w, const RinMediaMp4MuxV1* mux,
                                               : (uint32_t)track_ticks;
     /* tkhd durations are expressed in the movie timescale. For an
      * AAC track with priming, the presented duration excludes the
-     * priming samples (the edit list below maps the media onto it). */
+     * priming samples (the edit list below maps the media onto it).
+     * For the video track (slice 35) the presented duration is the
+     * composition span, and an edit list appears exactly when the
+     * first sample's CTS is not zero — the reorder shift the
+     * caller applied so every offset is nonnegative — mapping
+     * that CTS onto presentation time zero. The mdhd media
+     * duration stays the decode total in both cases. */
     const int has_elst =
-        is_audio && mux->audio_codec == RIN_MEDIA_MP4_MUX_AUDIO_CODEC_AAC_MP4A &&
-        mux->audio_priming_samples != 0u;
+        is_audio
+            ? mux->audio_codec == RIN_MEDIA_MP4_MUX_AUDIO_CODEC_AAC_MP4A &&
+                  mux->audio_priming_samples != 0u
+            : mux->video_initial_offset_ticks != 0u;
     const uint64_t presented_ticks =
-        has_elst ? track_ticks - mux->audio_priming_samples : track_ticks;
+        is_audio ? (has_elst ? track_ticks - mux->audio_priming_samples
+                             : track_ticks)
+                 : mux_video_presented_ticks(mux);
     const uint32_t header_duration =
         fragmented ? 0u
                    : is_audio ? mux_rescale_u32(presented_ticks,
                                                 mux->audio_sample_rate,
                                                 mux->time_scale)
-                              : media_duration;
+                              : presented_ticks > UINT32_MAX
+                                    ? UINT32_MAX
+                                    : (uint32_t)presented_ticks;
     size_t trak = bw_begin_box(w, "trak");
     size_t box;
 
@@ -1175,7 +1340,12 @@ static void mux_write_trak(BoxWriter* w, const RinMediaMp4MuxV1* mux,
          * edit spans the whole (open) movie: 0xFFFFFFFF. The
          * media_time below still carries the priming exactly. */
         bw_u32(w, fragmented ? 0xFFFFFFFFu : header_duration);
-        bw_u32(w, mux->audio_priming_samples); /* media_time, track ts */
+        /* media_time, track ts: AAC priming, or the video track's
+         * first CTS (the reorder shift). Both fit the version-0
+         * i32 by construction (priming is config-validated, the
+         * first offset arrived as a nonnegative int32). */
+        bw_u32(w, is_audio ? mux->audio_priming_samples
+                           : mux->video_initial_offset_ticks);
         bw_u16(w, 1u); /* media_rate_integer: 1.0 */
         bw_u16(w, 0u); /* media_rate_fraction */
         bw_end_box(w, box);
@@ -1312,6 +1482,7 @@ static int mux_finish_impl(RinMediaMp4MuxV1* mux,
         mux->sample_count == 0u ||
         !video_blob || video_blob_size != mux->total_sample_bytes ||
         mux->total_duration_ticks > UINT32_MAX ||
+        mux_video_presented_ticks(mux) > UINT32_MAX ||
         mux->sps_size < 4u || mux->pps_size == 0u)
         return RIN_MEDIA_MP4_MUX_INVALID;
     if (mux->has_audio) {
@@ -1424,8 +1595,10 @@ static size_t mux_trak_frag_size(const RinMediaMp4MuxV1* mux,
                                  int is_audio)
 {
     const int has_elst =
-        is_audio && mux->audio_codec == RIN_MEDIA_MP4_MUX_AUDIO_CODEC_AAC_MP4A &&
-        mux->audio_priming_samples != 0u;
+        is_audio
+            ? mux->audio_codec == RIN_MEDIA_MP4_MUX_AUDIO_CODEC_AAC_MP4A &&
+                  mux->audio_priming_samples != 0u
+            : mux->video_initial_offset_ticks != 0u;
     const size_t minf = 8u + (is_audio ? 16u : 20u) + 36u +
                         mux_stbl_frag_size(mux, is_audio);
     const size_t mdia = 8u + 32u + 45u + minf;
@@ -1535,10 +1708,14 @@ static void fw_full_header(FragWriter* w, uint8_t version,
 }
 
 /* Size of one traf: header + tfhd + tfdt + trun (header, count,
- * data offset, and one duration/size/flags triple per sample). */
-static uint32_t mux_traf_size(uint32_t sample_count, int tfdt_v1)
+ * data offset, and one duration/size/flags triple per sample,
+ * plus a composition offset per sample when the trun declares
+ * one — slice 35, video fragments with a nonzero offset only). */
+static uint32_t mux_traf_size(uint32_t sample_count, int tfdt_v1,
+                              int has_offsets)
 {
-    return 8u + 16u + (tfdt_v1 ? 20u : 16u) + 20u + 12u * sample_count;
+    return 8u + 16u + (tfdt_v1 ? 20u : 16u) + 20u +
+           (has_offsets ? 16u : 12u) * sample_count;
 }
 
 static void mux_write_traf(FragWriter* w, const RinMediaMp4MuxV1* mux,
@@ -1549,9 +1726,10 @@ static void mux_write_traf(FragWriter* w, const RinMediaMp4MuxV1* mux,
     const uint64_t base = is_audio ? mux->frag_audio_total_ticks
                                    : mux->frag_video_total_ticks;
     const int tfdt_v1 = base > UINT32_MAX;
+    const int has_offsets = !is_audio && mux_video_has_offsets(mux);
     uint32_t i;
 
-    fw_u32(w, mux_traf_size(count, tfdt_v1));
+    fw_u32(w, mux_traf_size(count, tfdt_v1, has_offsets));
     fw_tag(w, "traf");
     /* tfhd: default-base-is-moof, no optional fields — every
      * per-sample value is explicit in the trun below. */
@@ -1570,13 +1748,20 @@ static void mux_write_traf(FragWriter* w, const RinMediaMp4MuxV1* mux,
     else
         fw_u32(w, (uint32_t)base);
     /* trun v0: data-offset (0x001) + per-sample duration (0x100),
-     * size (0x200) and flags (0x400) = 0x701. (0x800 would declare
-     * composition offsets instead of sample flags — the entries
-     * are the same 12 bytes, so the mistake is invisible to a
-     * self-consistent parser and only a real reader catches it.) */
-    fw_u32(w, 20u + 12u * count);
+     * size (0x200) and flags (0x400) = 0x701, plus composition
+     * time offsets (0x800, slice 35) when this video fragment has
+     * a nonzero one = 0xF01. Version 0 keeps the offsets unsigned,
+     * which the add path guarantees; version 1 (signed) is never
+     * needed. (Declaring 0x800 INSTEAD of 0x400 would reinterpret
+     * the flags as offsets — same entry size, invisible to a
+     * self-consistent parser, only a real reader catches it. The
+     * field order within an entry is fixed by the format:
+     * duration, size, flags, composition offset.) A fragment
+     * whose offsets are all zero writes the pre-slice-35 0x701
+     * trun byte for byte. */
+    fw_u32(w, 20u + (has_offsets ? 16u : 12u) * count);
     fw_tag(w, "trun");
-    fw_full_header(w, 0u, 0x000701u);
+    fw_full_header(w, 0u, has_offsets ? 0x000F01u : 0x000701u);
     fw_u32(w, count);
     fw_u32(w, data_offset);
     for (i = 0u; i < count; ++i) {
@@ -1590,6 +1775,7 @@ static void mux_write_traf(FragWriter* w, const RinMediaMp4MuxV1* mux,
             fw_u32(w, 0x02000000u); /* keyframe */
         else
             fw_u32(w, 0x01010000u); /* depends_on = 1, non-sync set */
+        if (has_offsets) fw_u32(w, mux_video_offset(mux, i));
     }
 }
 
@@ -1636,11 +1822,12 @@ int rin_media_mp4_mux_frag_write_fragment(RinMediaMp4MuxV1* mux,
     if (has_video)
         moof_size += mux_traf_size(
             mux->sample_count,
-            mux->frag_video_total_ticks > UINT32_MAX);
+            mux->frag_video_total_ticks > UINT32_MAX,
+            mux_video_has_offsets(mux));
     if (has_audio_samples)
         moof_size += mux_traf_size(
             mux->audio_sample_count,
-            mux->frag_audio_total_ticks > UINT32_MAX);
+            mux->frag_audio_total_ticks > UINT32_MAX, 0);
 
     w.write_fn = write_fn;
     w.context = write_context;

@@ -2380,8 +2380,14 @@ static int mp4_index_track(const uint8_t* data, size_t source_bytes,
             packet.byte_offset = byte_offset;
             packet.byte_size = size;
             packet.track_id = track->track_id;
-            packet.timestamp_ticks = composition < 0 ?
-                dts - (uint64_t)(-composition) : dts + (uint64_t)composition;
+            /* Slice 35: the decode time and the composition
+             * offset are reported separately (CTS is their sum);
+             * before, the offset was folded into the timestamp
+             * and the DTS was unrecoverable. The validation above
+             * is unchanged: a negative or overflowing composition
+             * time is malformed. */
+            packet.timestamp_ticks = dts;
+            packet.composition_offset_ticks = composition;
             packet.duration_ticks = duration;
             packet.flags = tables->has_stss ? sync_samples[sample] ?
                 RIN_MEDIA_DEMUX_PACKET_KEYFRAME : 0u :
@@ -2591,7 +2597,7 @@ typedef struct Mp4FragWalkState {
  * presentation offset, which is not media duration. */
 static int mp4_frag_emit(Mp4FragWalkState* st, uint32_t track_index,
                          uint64_t byte_offset, uint32_t byte_size,
-                         uint64_t timestamp, uint64_t dts,
+                         int64_t composition_offset, uint64_t dts,
                          uint32_t duration, uint32_t flags)
 {
     Mp4FragSink* sink = st->sink;
@@ -2604,7 +2610,10 @@ static int mp4_frag_emit(Mp4FragWalkState* st, uint32_t track_index,
         packet->byte_offset = byte_offset;
         packet->byte_size = byte_size;
         packet->track_id = st->tracks[track_index].track_id;
-        packet->timestamp_ticks = timestamp;
+        /* Slice 35: DTS plus the trun composition offset,
+         * separately, as in the sample-table path. */
+        packet->timestamp_ticks = dts;
+        packet->composition_offset_ticks = composition_offset;
         packet->duration_ticks = duration;
         packet->flags = flags;
     }
@@ -2680,7 +2689,7 @@ static int mp4_frag_trun(Mp4FragWalkState* st, const uint8_t* p,
         uint32_t size = trex->present ? trex->size : 0u;
         uint32_t sample_flags = trex->present ? trex->flags : 0u;
         uint32_t cto = 0u;
-        uint64_t timestamp;
+        int64_t composition_offset;
         if ((flags & 0x000100u) != 0u) {
             duration = read_be32(p + pos);
             pos += 4u;
@@ -2712,15 +2721,19 @@ static int mp4_frag_trun(Mp4FragWalkState* st, const uint8_t* p,
             return 0; /* sample offsets must not go backwards */
         st->last_offset = cursor;
         st->have_last_offset = 1;
-        if (version == 1u && (cto & 0x80000000u) != 0u) {
-            uint64_t back = (uint64_t)(-(int64_t)(int32_t)cto);
-            if (back > dts) return 0;
-            timestamp = dts - back;
-        } else {
-            if (UINT64_MAX - dts < (uint64_t)cto) return 0;
-            timestamp = dts + (uint64_t)cto;
+        /* trun version 1 offsets are signed i32, version 0
+         * unsigned u32; both surface exactly in the int64 packet
+         * field. A composition time before zero or past the u64
+         * timeline is malformed, as in the sample-table path. */
+        composition_offset =
+            version == 1u ? (int64_t)(int32_t)cto : (int64_t)cto;
+        if (composition_offset < 0) {
+            if ((uint64_t)(-composition_offset) > dts) return 0;
+        } else if (UINT64_MAX - dts < (uint64_t)composition_offset) {
+            return 0;
         }
-        if (!mp4_frag_emit(st, track_index, cursor, size, timestamp,
+        if (!mp4_frag_emit(st, track_index, cursor, size,
+                           composition_offset,
                            dts, duration,
                            (sample_flags & 0x00010000u) != 0u
                                ? 0u

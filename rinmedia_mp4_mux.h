@@ -25,12 +25,20 @@ extern "C" {
  * muxer converts the encoder's Annex B access units: parameter sets
  * are extracted into avcC and stripped from the samples.
  *
- * Scope: one video track, samples in DTS order with PTS == DTS (the
- * paired H.264 encoder emits only IDR I pictures, so every sample is
- * a keyframe), caller-supplied per-sample durations. B pictures /
- * composition offsets are explicit unsupported boundaries, not
- * silently approximated. Fragmented MP4 output is supported through
- * the separate fragmented-mode API at the bottom of this header.
+ * Scope: one video track, samples in decode (DTS) order,
+ * caller-supplied per-sample durations. Composition time (slice
+ * 35): rin_media_mp4_mux_add_access_unit_cts() additionally takes
+ * each sample's composition offset (CTS - DTS), so reordered
+ * streams — B pictures — are carried exactly: a ctts version-0
+ * table in the regular mode, per-sample trun offsets in the
+ * fragmented mode, and a video edit list when the presentation
+ * timeline does not start at zero. The plain add function is the
+ * zero-offset form and its output is byte-identical to the
+ * pre-slice-35 muxer (no ctts, no trun offset field, no video
+ * edit list). The exact caller timing contract, with a worked
+ * B-picture example, is documented on the _cts entry point below.
+ * Fragmented MP4 output is supported through the separate
+ * fragmented-mode API at the bottom of this header.
  *
  * Audio (added in the A/V slice): the muxer may additionally carry
  * ONE audio track of interleaved signed 16-bit little-endian PCM,
@@ -93,8 +101,9 @@ extern "C" {
  * Sample storage beyond the scratch capacity (slice 25): the
  * 256-entry scratch tables were the muxer's hard per-track limit
  * until slice 25. Entries past the scratch capacity now live in a
- * muxer-owned heap block that grows by doubling (9 bytes per video
- * sample: size + duration + keyframe flag; 8 bytes per audio
+ * muxer-owned heap block that grows by doubling (13 bytes per
+ * video sample: size + duration + composition offset + keyframe
+ * flag; 8 bytes per audio
  * sample: size + duration). Growth happens only when an add call
  * actually crosses the scratch capacity, is invisible in the
  * output (files at or under the old cap are byte-identical to the
@@ -110,7 +119,7 @@ extern "C" {
  * memory by design. Expected memory is the caller's payload blobs
  * (the sum of the sample bytes, once) plus the output span (the
  * whole file size, once) plus per-sample metadata (the fixed
- * ~5 KiB scratch, plus 9/8 bytes per sample past 256 per track in
+ * 6 KiB scratch, plus 13/8 bytes per sample past 256 per track in
  * the grown blocks). Long-form or streaming recordings should use
  * the fragmented mode below, which needs neither the payload blob
  * nor the output span.
@@ -218,14 +227,32 @@ typedef struct RinMediaMp4MuxV1 {
      * add call crosses the scratch capacity of that track). Each
      * block holds, for entries past the scratch capacity: sample
      * sizes (capacity * 4 bytes), then sample durations
-     * (capacity * 4 bytes), then — video only — keyframe flags
-     * (capacity bytes). Owned by the muxer; released by
-     * rin_media_mp4_mux_dispose() or by re-initialising. */
+     * (capacity * 4 bytes), then — video only, slice 35 —
+     * composition offsets (capacity * 4 bytes), then — video only —
+     * keyframe flags (capacity bytes). Owned by the muxer; released
+     * by rin_media_mp4_mux_dispose() or by re-initialising. */
     uint8_t* ext_video;
     uint32_t ext_video_capacity; /* entries past the scratch cap */
     uint8_t* ext_audio;
     uint32_t ext_audio_capacity; /* entries past the scratch cap */
     uint32_t reserved3[4];
+    /* Composition timing state (appended, slice 35; all zero until
+     * the first video sample). sample_composition_offsets points
+     * into the scratch (the first RIN_MEDIA_MP4_MUX_MAX_SAMPLES
+     * offsets, CTS - DTS in track ticks, nonnegative by contract;
+     * later entries live in the grown video block).
+     * video_initial_offset_ticks is the first video sample's CTS
+     * (its DTS is 0, so it is that sample's offset): the
+     * presentation origin the video edit list maps to time zero,
+     * kept stream-wide so fragmented headers and later fragments
+     * agree. video_presentation_end_ticks is the largest
+     * CTS + duration seen, so the presented duration is the
+     * composition span, not the decode total. */
+    uint32_t* sample_composition_offsets; /* into scratch */
+    uint32_t video_timing_started;
+    uint32_t video_initial_offset_ticks;
+    uint64_t video_presentation_end_ticks;
+    uint32_t reserved4[2];
 } RinMediaMp4MuxV1;
 
 enum {
@@ -320,6 +347,137 @@ int rin_media_mp4_mux_add_access_unit(RinMediaMp4MuxV1* mux,
                                       uint32_t duration_ticks, uint32_t flags,
                                       uint8_t* sample, size_t sample_capacity,
                                       size_t* sample_size);
+
+/* rin_media_mp4_mux_add_access_unit with composition time (slice
+ * 35): the same conversion, parameter-set rules, failure atomicity
+ * and OUTPUT_TOO_SMALL contract, plus the sample's composition
+ * offset, CTS - DTS, in video track ticks. The plain function
+ * above is exactly this call with a zero offset. Mixing the two
+ * entry points on one muxer is allowed (a plain add means offset
+ * zero for that sample), though a reordered stream will use this
+ * one throughout.
+ *
+ * Why a new entry point rather than a struct: the add functions in
+ * this header take scalars, durations included, and the offset is
+ * one more per-sample scalar; appending it to the config or
+ * inventing a per-sample struct would break the established shape
+ * for no gain.
+ *
+ * --- The caller timing contract (exact) -------------------------
+ *
+ * Samples are fed in DECODE order. The muxer owns the decode
+ * timeline: a sample's DTS is the sum of the durations of every
+ * video sample fed before it (across fragments too — tfdt bases
+ * continue it), starting at 0. The caller owns presentation: it
+ * supplies composition_offset_ticks = CTS - DTS for the media
+ * timeline it wants stored, under three rules.
+ *
+ * 1. Offsets must be NONNEGATIVE. ctts version 0 and trun
+ *    version 0 carry them unsigned (the forms reference readers
+ *    accept everywhere), so a negative offset fails with
+ *    RIN_MEDIA_MP4_MUX_UNSUPPORTED and the muxer is unchanged —
+ *    never clamped, never approximated with a signed table.
+ * 2. No sample may present before the FIRST sample's CTS. That
+ *    CTS is the presentation origin: when it is nonzero the video
+ *    track gains an edit list (below) mapping it to time zero,
+ *    and in fragmented mode that edit list is written in the
+ *    header, before later samples exist. A sample presenting
+ *    before the origin (an open-GOP leading picture, or a shift
+ *    smaller than the reorder deficit) fails with
+ *    RIN_MEDIA_MP4_MUX_UNSUPPORTED, muxer unchanged.
+ * 3. Everything else is the caller's: the muxer does not require
+ *    distinct, gapless or monotonic CTS values, and does not look
+ *    inside the bitstream (POC is the encoder's fact, not the
+ *    container's).
+ *
+ * Rule 1 is where the shift comes in. Fed naively — DTS by decode
+ * index, CTS by presentation index, both from zero — a B picture
+ * decoded after its following anchor needs a negative offset.
+ * The standard resolution, and the one this contract requires, is
+ * that the CALLER shifts its presentation timeline by a constant
+ * S before computing offsets:
+ *
+ *     offset_i = (PTS_i + S) - DTS_i,
+ *     S >= max over the stream of (DTS_i - PTS_i), and S >= 0,
+ *
+ * where PTS_i is the presentation time the caller wants (first
+ * presented sample at 0). S is the reorder deficit: for a
+ * constant frame duration D and a non-pyramid B stream (one
+ * anchor pulled ahead of its B run, any run length) the minimum
+ * is exactly D. A larger S is always correct — the edit list
+ * removes it again — so a streaming caller that knows its
+ * encoder's reorder depth but not the future can pick S up front;
+ * that is also why the muxer does not normalise on the caller's
+ * behalf: in fragmented mode the header is emitted before the
+ * future deficit exists, so only the caller can know S. If S
+ * turns out too small, rule 1 or 2 refuses the offending sample
+ * typed, at add time, with nothing written.
+ *
+ * Worked example. Constant duration D = 3000 ticks (30 fps at
+ * 90 kHz), B runs of three, S = D. Presentation I0 B1 B2 B3 P4
+ * B5 B6 B7 P8 ... is fed in decode order I0 P4 B1 B2 B3 P8 B5
+ * B6 B7 ...:
+ *
+ *     sample  DTS     PTS     CTS=PTS+S  offset
+ *     I0      0       0       3000       3000   (keyframe)
+ *     P4      3000    12000   15000      12000
+ *     B1      6000    3000    6000       0
+ *     B2      9000    6000    9000       0
+ *     B3      12000   9000    12000      0
+ *     P8      15000   24000   27000      12000
+ *     B5      18000   15000   18000      0
+ *     ...
+ *
+ * i.e. offset = (presentation_index + 1 - decode_index) * D for
+ * this pattern. The anchors carry the whole reorder in their
+ * offsets; the B pictures sit at offset zero. A stream tail that
+ * ends on an anchor with a short final B run, or flushes trailing
+ * pictures as P, needs no special case: the same formula over the
+ * actual decode/presentation indices gives its offsets, and S = D
+ * still covers it.
+ *
+ * --- What the muxer writes --------------------------------------
+ *
+ * Regular mode: when any video offset is nonzero, one 'ctts'
+ * version-0 box (run-length entries in decode order, the stts
+ * shape) in the video sample table; all-zero offsets write no
+ * ctts at all. When the first sample's CTS is nonzero, the video
+ * trak gains 'edts'/'elst' (version 0, one entry: media_time =
+ * that CTS, segment_duration = the presented duration, rate 1.0)
+ * — the same shape as the AAC priming edit, removing S so players
+ * present the first sample at time zero, aligned with the audio
+ * track. The tkhd and mvhd durations use the presented duration
+ * (largest CTS + duration, minus the first CTS); the mdhd media
+ * duration stays the decode total, as reference muxers write it.
+ * There is no way to express an initial presentation DELAY (an
+ * empty edit): presentation always starts at zero, exactly as
+ * before this slice.
+ *
+ * Fragmented mode: the header carries the same video edit list
+ * when the first CTS is nonzero, with segment_duration 0xFFFFFFFF
+ * (the presented duration is unknown while the recording is open,
+ * as with AAC priming), and each video trun whose fragment holds
+ * a nonzero offset declares the per-sample composition offset
+ * field (flag 0x000800, version 0 unsigned). A fragment whose
+ * offsets are all zero keeps the pre-slice-35 trun byte for byte.
+ * Fragment boundaries stay the caller's policy under the standing
+ * rule that a video fragment starts with a keyframe: with B
+ * pictures that means the caller closes a fragment only where the
+ * next decode-order sample is a keyframe, so a B run and the
+ * anchor it references can straddle a boundary only if the
+ * caller's GOP structure already allows it.
+ *
+ * Audio is untouched by all of this: no audio offsets exist in
+ * this muxer, and the AAC priming edit list behaves exactly as
+ * documented at the top of this header, independently of the
+ * video edit list. */
+int rin_media_mp4_mux_add_access_unit_cts(RinMediaMp4MuxV1* mux,
+                                          const uint8_t* annexb, size_t size,
+                                          uint32_t duration_ticks,
+                                          int32_t composition_offset_ticks,
+                                          uint32_t flags, uint8_t* sample,
+                                          size_t sample_capacity,
+                                          size_t* sample_size);
 
 /* Record one audio sample: `pcm` is interleaved S16LE PCM of
  * duration_ticks sample frames per channel, so size must equal
