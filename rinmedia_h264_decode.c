@@ -5131,8 +5131,16 @@ static int h264_stored_count(H264SlotMeta* slots, uint32_t count)
 static int h264_free_slot(H264SlotMeta* slots, uint32_t count)
 {
     uint32_t i;
+    /* A slot is free only when it is neither a reference nor
+     * waiting for output: a non-reference B picture in the
+     * reorder buffer, or a picture whose reference status was
+     * cleared at an IDR while output was still pending, must
+     * keep its pixels until it is emitted. (The pre-B test,
+     * USED only, overwrote exactly those pictures.) */
     for (i = 0; i < count; ++i)
-        if ((slots[i].flags & 1u) == 0u) return (int)i;
+        if ((slots[i].flags &
+             (H264_SLOT_USED | H264_SLOT_OUTPENDING)) == 0u)
+            return (int)i;
     return -1;
 }
 
