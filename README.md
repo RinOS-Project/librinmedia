@@ -242,9 +242,14 @@ search over +/-16 pixels, median motion vector prediction, and a
 scene-cut rule (mean absolute luma difference against the
 reference above 32) that forces an IDR; intra macroblocks remain
 available inside P pictures and win the same rate-distortion
-comparison when inter prediction is poor. Multiple
-references, sub-16x16 inter partitions, and interlaced content are
-outside this subset and are not approximated. Entropy coding is
+comparison when inter prediction is poor. Slice 34 (below) adds
+two opt-in extensions, both off by default and bit-identical when
+off: sub-16x16 partitions (P_L0_16x8, P_L0_8x16, and P_8x8 with
+8x8/8x4/4x8/4x4 sub-partitions, chosen by exact-entropy RD among
+partition sizes) and up to four reference frames (most-recent-first
+default list, sliding-window marking, per-partition ref_idx).
+Interlaced content remains outside this subset and is not
+approximated. Entropy coding is
 CAVLC by default; slice 31 (below) adds an optional CABAC mode. Measured at QP 28 on
 a 128x96 smooth fractional-pan sequence: a 6-picture GOP totals
 2876 bytes against 10869 bytes all-IDR (26%) at 42.2 dB luma PSNR
@@ -310,15 +315,17 @@ decoder for the same subset the encoder emits, widened to the
 Baseline-family streams other encoders produce inside that subset:
 CAVLC and (since slice 31) CABAC entropy coding, 8-bit 4:2:0,
 frame pictures, one slice per
-picture, macroblocks I_16x16, I_4x4, P_L0_16x16 and P_Skip with a
-single active L0 reference, and the standard's in-loop deblocking
+picture, macroblocks I_16x16, I_4x4, the full P_L0 partition tree
+(16x16, 16x8, 8x16, and 8x8 with 8x8/8x4/4x8/4x4 sub-partitions)
+and P_Skip with up to sixteen active L0 references (the DPB
+capacity), and the standard's in-loop deblocking
 filter (streams that disable it, as the encoder emits, skip
 filtering; any other stream is filtered). SPS/PPS arrive in-band in
 Annex B access units or ahead of time from an avcC record via
 `rin_media_h264_decode_configure_avcc()`. Output is the visible
 (cropped) picture as packed I420 in a caller-owned span; all state
 lives in caller-owned scratch. B/SP/SI slices, I_PCM,
-sub-16x16 inter partitions, multiple active references, reference
+reference
 reordering, weighted prediction, 8x8 transform, scaling matrices,
 FMO, redundant pictures, interlaced/field/MBAFF content, non-4:2:0
 chroma and non-8-bit depths are rejected with a typed UNSUPPORTED
@@ -1693,6 +1700,86 @@ pinning the new traces (first-picture QP and bytes,
 pin duration, settle frame, easy-content first-second
 floors), every one of which fails against the pre-fix
 encoder.
+
+Slice 34 (2026-12-10) added sub-16x16 P partitions and
+multiple reference frames to the encoder and removed the
+decoder's two corresponding typed refusals. The config gains
+two appended fields: sub_partitions (0/1) enables the partition
+tree -- P_L0_16x8, P_L0_8x16, and P_8x8 whose sub_mb_types are
+8x8, 8x4, 4x8 and 4x4, each with its own motion vector -- and
+max_ref_frames (0 resolves to 1; the bound is 4, against the
+encoder's ring of max_ref_frames + 1 reconstruction buffers;
+the decoder's DPB already held 16) enables reference selection
+per partition (per 8x8 sub-block for P_8x8). With both at their
+defaults the encoder output is bit-identical to the pre-slice
+encoder in every mode (the feature-off path is the legacy code
+path unchanged; a generalised path handles the new syntax and
+reduces to it). Motion-vector prediction follows clause
+8.4.1.3 per partition, including the 16x8/8x16 single-neighbour
+special cases and the same-macroblock / later-macroblock
+availability rules for the C neighbour; P_Skip stays a 16x16
+single-vector decision. The encoder picks the partition size
+by true RD: every candidate size is motion-estimated
+(predictor-seeded diamond searches for sub-partitions; the
+16x16 winner seeds the rest), planned, and priced with the
+exact entropy writer (counting writer; cloned CABAC engine) at
+the target QP. Sub-partition splitting inside an 8x8 block is
+the one stated simplification: the split is chosen by a
+heuristic RD (region SSE plus a syntax estimate) at the
+sub-block's single shared reference, and only the size
+decision among {16x16, 16x8, 8x16, 8x8} is exact. Multi-ref
+search runs the full search on the nearest reference and
+predictor-centred searches on older ones; the reference list
+is the default most-recent-first order, marking is the
+sliding window, and ref_pic_list_reordering stays absent (and
+refused by the decoder), as do B pictures, the 8x8 transform
+and weighted prediction. Signalling: SPS max_num_ref_frames
+and the PPS default active count carry the configured bound;
+no per-slice override is written.
+
+Measured on the suite corpus (128x96, 30 frames, fixed QP):
+partitions at QP 28 cut the locally-moving content by 21.0%
+(CAVLC) / 11.9% (CABAC) and the pan by 2.8% / 1.4%; at QP 36
+the figures are 10.0% / 4.7% and 1.2% / -0.8% (the one
+regression is QP-chain drift on the content 16x16 already
+serves). The RD histogram at QP 28 (CAVLC, per-run totals)
+shows the tree in use: locally-moving 54x 16x8, 25x 8x16,
+22x 8x8; pan 101 / 93 / 3; crossing blocks 91 / 88 / 36; and
+on a designed fine-motion content (sixteen 4x4 cells of one
+macroblock translating independently) 14x P_8x8 of which 11
+use at least one 4x4 sub-partition. Multi-reference gains
+depend on the content's memory: an alternating-texture block
+(predicted exactly from two frames back, badly from one) drops
+45.7% (CAVLC) / 50.5% (CABAC) in bytes with 96 macroblocks
+selecting an older reference; a 16-frame-periodic block gains
+2.1% / 6.0% (36 macroblocks); crossing blocks are flat
+(+0.1% / -2.9%, 31 / 27 macroblocks). Encode time on the pan
+sequence grows ~6.5x with partitions on and ~2.5x again from
+one to four references (the RD trials dominate; stated
+plainly, this is the encoder's most expensive mode).
+
+Conformance: the expanded x264 matrix -- four contents x
+CAVLC/CABAC x ref 1/2/3/4, partitions=all, Main/Baseline, no
+B pictures, no 8x8 transform -- decodes byte-identical to
+FFmpeg 8.1.2 in all 32 cases, inverting the slice-31 refusal
+cases (default partitions, ref=4); the encoder's own streams
+match FFmpeg and the in-house decoder three-way over the same
+feature matrix (32/32). Three CABAC defects surfaced and were
+fixed on the way, all in syntax the earlier slices could not
+reach: the mb_type and sub_mb_type binarizations now follow
+Tables 9-37/9-38 exactly (16x8 is 011, 8x16 is 010, P_8x8 is
+001 with no separate P_8x8ref0 type, sub_mb_type 8x8 is a
+single 1 bin), the third mb_type bin sits at ctxIdx 17 when
+the second bin is 1 (Table 9-41), ref_idx is plain unary with
+first-bin increment A + 2B (9.3.3.1.1.6), and the encoder's
+CABAC writer no longer skips the sub-block ref_idx of an
+all-reference-0 P_8x8 macroblock (a CAVLC P_8x8ref0 shortcut
+that does not exist in CABAC). The new test_h264_partitions
+suite (2458 checks) covers config discipline, defaults
+bit-identity, the decode-equals-reconstruction matrix, the
+histogram and gain bounds, CRF/CBR/AQ/lookahead composition
+with the features on, and a truncation sweep plus bit flips
+over a partitions-on stream.
 
 `rinmedia_mp4_mux.h` provides an original MP4
 (ISO-BMFF) writer for a single H.264 video track, pairing with the
