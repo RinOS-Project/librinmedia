@@ -1612,6 +1612,88 @@ failure-atomic retries that reproduce the uninterrupted
 stream byte-for-byte), determinism, and the measured
 claims above with regression margins.
 
+Slice 33 (2026-12-10) replaced the rate controllers'
+startup seed. All three controllers (and the lookahead
+planner's causal fallback) originally priced the first
+picture from a flat seed of ~1.0 bit/pixel at QP 28,
+whatever the content. Per-frame traces on the slice-21
+weak case (noise at CBR 800 kbit/s) decompose what that
+cost: the seed underestimates noise's intra complexity
+~5x at the QP-28 reference (and ~12x at its QP-44
+operating point), so frame 0 was coded at the QP floor
+(10; 126 kbit against a 26.7 kbit frame budget), frames
+1-3 climbed the +10 scene-cut step clamp (20/30/40), and
+frames 4-32 -- 29 pictures -- sat pinned at the max_qp
+45 ceiling while the buffer, drained to 205k of its
+800k capacity, refilled at ~6.4 kbit per picture and the
+buffer-corrected average stayed on its 0.25x floor. The
+pin was therefore not an adaptation lag (on an all-cut
+stream the complexity estimate is replaced outright by
+the first measurement) but the recovery tail of the
+frame-0 overspend. The flat seed was also wrong in the
+other direction on easy content (~2.5x overestimate:
+low-motion's first IDR was coded at QP 23 into a stream
+running at ~52 dB).
+
+The fix prices the first picture from the picture
+itself: before it is coded, the encoder computes the
+source-domain intra cost of its own frame -- the
+lookahead estimator's intra proxy (sum of |Hadamard AC|
+over every 4x4 block), generalised to strided planes --
+and seeds the intra complexity at 0.9x that proxy. The
+factor is the measured X/proxy ratio at the model's
+QP-28 reference for the structured corpus contents
+(0.90 low-motion, 0.91 pan, 0.91 scene-change, 0.95
+mixed; noise 0.57, two-scene 0.90); a sweep at 1.4
+bought +0.10 dB more on causal noise but cost
+low-motion 0.7 dB of first-second PSNR, so 0.9 stands.
+The seed steers only the first picture (and, through
+the inter seed at intra/6, the second); rc_x_valid
+stays clear until a real measurement lands, so the
+update rules -- first measurement replaces, CRF anchor
+seeding, the lookahead calibration -- are untouched,
+and the flat seed survives only as the fallback for a
+zero-cost frame. No config changes; the fixed-QP path
+is bit-identical (goldens unmoved).
+
+Measured (128x96, 90 frames): noise at CBR 800 kbit/s
+closes from -1.41 dB to -0.90 dB (causal) and -0.97 to
+-0.65 dB (lookahead 10) against matched fixed-QP, at
+-0.1% rate error on both sides. The startup trace after
+the fix: frame 0 at QP 23 (75 kbit), the pin shrinks to
+frames 3-11 (9 pictures), and the QP is in its steady
+43..44 band from frame 12, with the buffer bottoming at
+329k instead of 205k. Easy content improves at the same
+time: low-motion frame 0 QP 23 -> 15 with first-second
+PSNR 50.17 -> 52.05 dB (total 52.05 -> 52.90), pan
+QP 23 -> 17 (first second 47.93 -> 48.61 dB). CBR
+accuracy over the corpus stays inside +/-2%; the CRF
+table is digit-for-digit unchanged (uncapped CRF never
+consulted the seed: its first picture is coded at the
+crf value and its anchors seed from measurements); VBR
+and the scene-change / two-scene per-second series move
+only in their first seconds, all upward. One
+expectation changed character: noise at the infeasible
+400 kbit/s ceiling (max_qp 51) no longer trips the
+clamp counter, because the discards were the startup
+overspend leaving the model buffer -- with the seed
+fixed the model is never overrun and the infeasibility
+shows only as the ceiling binding and a +0.1% rate
+error; the ratectl suite pins the new behaviour. What
+remains of the noise gap (-0.90 / -0.65 dB) is the
+frame-0 GOP amortisation itself: the first picture is
+priced as one IDR among 29 inter pictures, and on an
+all-cut stream that assumption is wrong in a way no
+seed can know at frame 0 -- the second picture onward
+is priced as the all-intra stream it is. Seeded
+streams (causal and lookahead, CAVLC and CABAC) decode
+byte-identical between the in-house decoder and
+FFmpeg 8.1.2. The ratectl suite gained a startup block
+pinning the new traces (first-picture QP and bytes,
+pin duration, settle frame, easy-content first-second
+floors), every one of which fails against the pre-fix
+encoder.
+
 `rinmedia_mp4_mux.h` provides an original MP4
 (ISO-BMFF) writer for a single H.264 video track, pairing with the
 encoders above. MP4 was chosen over Matroska because this library's
