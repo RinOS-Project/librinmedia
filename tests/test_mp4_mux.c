@@ -322,21 +322,31 @@ int main(int argc, char** argv)
                 {
                     RinMediaH264DecodeConfigV1 dcfg;
                     RinMediaH264DecoderV1 dec;
-                    static uint8_t dscratch[64 << 20];
+                    /* The default decoder config's scratch outgrew
+                     * the fixed 64 MiB buffer this harness used to
+                     * declare (slice-35 slot-pool expansion), and
+                     * passing the computed size over a smaller
+                     * buffer is a latent out-of-bounds. Allocate
+                     * exactly the computed size instead. */
+                    uint8_t* dscratch = NULL;
+                    size_t dscratch_size = 0;
                     int nal_size = 0;
                     memset(&dcfg, 0, sizeof dcfg);
                     dcfg.struct_size = sizeof dcfg;
                     dcfg.abi_version = RIN_MEDIA_H264_DECODE_ABI_V1;
-                    CHECK(rin_media_h264_decode_init(&dec, &dcfg,
-                            dscratch,
-                            rin_media_h264_decode_scratch_size(
-                                &dcfg)) ==
+                    dscratch_size =
+                        rin_media_h264_decode_scratch_size(&dcfg);
+                    dscratch = (uint8_t*)malloc(dscratch_size);
+                    CHECK(dscratch != NULL && dscratch_size > 0u &&
+                          rin_media_h264_decode_init(&dec, &dcfg,
+                            dscratch, dscratch_size) ==
                           RIN_MEDIA_H264_DECODE_OK);
                     CHECK(rin_media_h264_decode_configure_avcc(
                             &dec, avcc,
                             info.tracks[0].extradata_size,
                             &nal_size) ==
                           RIN_MEDIA_H264_DECODE_OK);
+                    free(dscratch);
                     CHECK(nal_size == 4);
                 }
             }
