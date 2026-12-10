@@ -526,12 +526,18 @@ int main(void)
         CHECK(off.decode_fail == 0 && la.decode_fail == 0);
         CHECK(eoff >= -0.10 && eoff <= 0.10);
         CHECK(ela >= -0.10 && ela <= 0.10);
-        /* Measured at the slice: causal -1.41 dB, lookahead
-         * -0.97 dB against matched fixed-QP. The bounds keep a
-         * third of the closure as regression margin. */
-        CHECK(la.psnr >= off.psnr + 0.25);
-        CHECK(la.psnr >= best.psnr - 1.15);
-        CHECK(off.psnr < best.psnr - 1.15);
+        /* Slice-32 measurement: causal -1.41 dB, lookahead
+         * -0.97 dB against matched fixed-QP. Slice 33 (the
+         * startup seed, shared by both controllers) closed
+         * most of what remained: causal -0.90 dB, lookahead
+         * -0.65 dB. The old assertion that the causal gap
+         * EXCEEDS 1.15 dB encoded the defect and is gone; the
+         * lookahead margin over causal compressed from +0.44
+         * to +0.25 dB because the causal controller had
+         * further to climb, so its bound is +0.15. */
+        CHECK(la.psnr >= off.psnr + 0.15);
+        CHECK(la.psnr >= best.psnr - 0.85);
+        CHECK(off.psnr >= best.psnr - 1.05);
     }
 
     /* --- scene change + two-scene: cut banking --- */
