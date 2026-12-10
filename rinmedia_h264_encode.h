@@ -451,6 +451,20 @@ typedef struct RinMediaH264EncoderV1 {
     double la_cal_inter;    /* X units per inter proxy unit */
     uint32_t la_cal_valid;  /* bit 0: intra, bit 1: inter */
     uint32_t la_pad;
+    /* Appended: slice-33 startup seed. Before the first intra
+     * picture has been measured, the intra complexity estimate
+     * is seeded from the first picture's own source-domain
+     * intra cost (the lookahead estimator's intra proxy, times
+     * a fixed calibration) instead of the flat ~1 bit/pixel
+     * constant the controller originally used; rc_x_seed_intra
+     * holds that seeded X (0 = no seed: no picture seen yet, or
+     * the first intra measurement has landed and replaced it).
+     * It steers only the first picture's QP choice (and, via
+     * the inter seed at intra / 6, the second picture's);
+     * rc_x_valid stays clear until a real measurement exists,
+     * so the update rules (first measurement replaces, CRF
+     * anchor seeding) are untouched. */
+    double rc_x_seed_intra;
 } RinMediaH264EncoderV1;
 
 int rin_media_h264_encode_config_valid(

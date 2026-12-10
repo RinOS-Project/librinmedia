@@ -3514,8 +3514,13 @@ static void h264_write_slice_header_p(RinMediaH264EncoderV1* enc,
  *      itself dictates at a shared QP, as in fixed-QP coding.
  *      Before any inter measurement exists, X_inter seeds at
  *      X_intra / 6 (the conservative end of the 6-10x I:P ratio
- *      measured on this encoder's content); before any
- *      measurement at all, X seeds at ~1.0 bit/pixel at QP 28.
+ *      measured on this encoder's content). Before any intra
+ *      measurement, X_intra seeds from the first picture's own
+ *      source-domain intra cost (slice 33: the lookahead
+ *      estimator's intra proxy times a fixed calibration --
+ *      see h264_rc_seed_x's comment for the measurements that
+ *      replaced the original flat ~1.0 bit/pixel seed, which
+ *      survives only as the no-proxy fallback).
  *      The intra side of the equation uses the effective GOP
  *      length (pictures since the last IDR, capped by the
  *      configured interval), so a scene-cut storm is priced as
@@ -3567,20 +3572,52 @@ static double h264_rc_seed_x(const RinMediaH264EncoderV1* enc)
            pow(2.0, 28.0 / 6.0);
 }
 
+/* Startup seed (slice 33): the flat seed above prices the
+ * first picture at ~1.0 bit/pixel at QP 28 whatever the
+ * content is. Measured on the corpus, that underestimates
+ * noise's intra complexity by ~5x at the QP-28 reference (and
+ * ~12x at its QP-44 operating point) while overestimating the
+ * easy contents ~2.5x: at an 800 kbit/s target the noise
+ * stream's first picture was coded at the QP floor, the
+ * overspend drained the buffer, and the controller then sat
+ * pinned at max_qp for ~29 pictures while the buffer crawled
+ * back (slice-32 traces). The first picture's own intra cost
+ * is computable from its source before it is coded -- it is
+ * the lookahead estimator's intra proxy (defined with the
+ * estimator below; declared here) -- and the proxy tracks the
+ * frame's true complexity closely (per-content X/proxy at the
+ * QP-28 reference measured 0.57..0.95 in slice 33, against the
+ * flat seed's 0.11..2.52). The seed is the proxy times the
+ * fixed calibration below: the QP-28-referenced factor for the
+ * structured contents, chosen from the slice-33 sweep reported
+ * in the README. */
+#ifndef H264_RC_SEED_PROXY_FACTOR
+#define H264_RC_SEED_PROXY_FACTOR 0.9
+#endif
+static double h264_la_intra_cost(const RinMediaH264EncoderV1* enc,
+                                 const uint8_t* y, size_t sy,
+                                 const uint8_t* u, size_t su,
+                                 const uint8_t* v, size_t sv);
+
 static double h264_rc_predict(double x, int qp)
 {
     return x * pow(2.0, -(double)qp / 6.0);
 }
 
-/* The per-type complexity estimates, seeded exactly as the
- * controller has always seeded them (X at ~1.0 bit/pixel at
- * QP 28 before any measurement; inter at intra / 6 before any
- * inter measurement). */
+/* The per-type complexity estimates. Before any intra
+ * measurement the intra side is the first picture's own
+ * proxy-derived seed when one has been taken (slice 33; see
+ * h264_rc_seed_x's comment), else the historical flat seed
+ * (X at ~1.0 bit/pixel at QP 28); inter seeds at intra / 6
+ * before any inter measurement. */
 static void h264_rc_complexities(const RinMediaH264EncoderV1* enc,
                                  double* xi_out, double* xp_out)
 {
-    double xi = (enc->rc_x_valid & 1u) ? enc->rc_x_intra
-                                       : h264_rc_seed_x(enc);
+    double xi = (enc->rc_x_valid & 1u)
+                    ? enc->rc_x_intra
+                    : enc->rc_x_seed_intra > 0.0
+                          ? enc->rc_x_seed_intra
+                          : h264_rc_seed_x(enc);
     double xp = (enc->rc_x_valid & 2u)
                     ? enc->rc_x_inter
                     : xi / 6.0; /* conservative end of the measured
@@ -4013,6 +4050,9 @@ static void h264_rc_update_complexity(RinMediaH264EncoderV1* enc,
         else
             enc->rc_x_intra = 0.6 * xm + 0.4 * enc->rc_x_intra;
         enc->rc_x_valid |= 1u;
+        /* The startup seed has done its work once a real intra
+         * measurement exists (slice 33). */
+        enc->rc_x_seed_intra = 0.0;
     } else {
         if (!(enc->rc_x_valid & 2u))
             enc->rc_x_inter = xm;
@@ -4487,6 +4527,24 @@ static int h264_encode_picture(RinMediaH264EncoderV1* encoder,
         if (encoder->force_keyframe) keyframe = 1;
         if (!keyframe)
             frame_num = (encoder->frame_num + 1u) & 15u;
+        /* Startup seed (slice 33): before the first picture is
+         * priced, take the intra seed from that picture's own
+         * source (see the seed comment at h264_rc_seed_x). The
+         * seed is a pure function of the first frame's pixels,
+         * so taking it before the two passes keeps a failed
+         * call's retry identical: the value cannot differ
+         * between attempts, and the first real measurement
+         * clears it in the success commit's controller update. */
+        if (encoder->rc_enabled && encoder->pic_count == 0u &&
+            !(encoder->rc_x_valid & 1u) &&
+            encoder->rc_x_seed_intra == 0.0) {
+            double proxy = h264_la_intra_cost(
+                encoder, frame->y, frame->stride_y, frame->u,
+                frame->stride_u, frame->v, frame->stride_v);
+            if (proxy > 0.0)
+                encoder->rc_x_seed_intra =
+                    H264_RC_SEED_PROXY_FACTOR * proxy;
+        }
         /* Rate control picks this picture's QP before either pass
          * (both passes must see the same QP); the pick is applied
          * through enc->qp so every quantiser and lambda follows,
@@ -4716,9 +4774,17 @@ static double h264_la_res_energy(const uint8_t* cur, size_t cs,
     return s;
 }
 
+/* The intra proxy of one frame: the sum of |Hadamard AC| over
+ * every 4x4 block of every plane. The planes come with their
+ * strides; the lookahead passes its packed queue frames
+ * (stride == plane width), the slice-33 startup seed passes
+ * the caller's frame as-is. The summation order depends only
+ * on the frame dimensions, so both callers see identical
+ * values for identical pixels. */
 static double h264_la_intra_cost(const RinMediaH264EncoderV1* enc,
-                                 const uint8_t* y, const uint8_t* u,
-                                 const uint8_t* v)
+                                 const uint8_t* y, size_t sy,
+                                 const uint8_t* u, size_t su,
+                                 const uint8_t* v, size_t sv)
 {
     uint32_t w = enc->width, h = enc->height;
     double s = 0.0;
@@ -4726,15 +4792,16 @@ static double h264_la_intra_cost(const RinMediaH264EncoderV1* enc,
     int c;
     for (by = 0; by < h; by += 4u)
         for (bx = 0; bx < w; bx += 4u)
-            s += h264_la_block_energy(y + (size_t)by * w + bx, w,
-                                      0);
+            s += h264_la_block_energy(y + (size_t)by * sy + bx,
+                                      sy, 0);
     for (c = 0; c < 2; ++c) {
         const uint8_t* p = c == 0 ? u : v;
+        size_t sp = c == 0 ? su : sv;
         uint32_t cw = w / 2u, ch = h / 2u;
         for (by = 0; by < ch; by += 4u)
             for (bx = 0; bx < cw; bx += 4u)
                 s += h264_la_block_energy(
-                    p + (size_t)by * cw + bx, cw, 0);
+                    p + (size_t)by * sp + bx, sp, 0);
     }
     return s;
 }
@@ -4765,7 +4832,8 @@ static void h264_la_analyse(RinMediaH264EncoderV1* enc,
                             const uint8_t* pv)
 {
     uint32_t w = enc->width, h = enc->height;
-    double intra = h264_la_intra_cost(enc, y, u, v);
+    double intra = h264_la_intra_cost(enc, y, w, u, w / 2u, v,
+                                      w / 2u);
     enc->la_proxy_intra[slot] = intra;
     if (py == NULL) {
         enc->la_proxy_inter[slot] = intra;
