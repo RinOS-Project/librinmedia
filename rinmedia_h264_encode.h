@@ -35,7 +35,12 @@ extern "C" {
  * pictures (the most recent reconstructed pictures, most recent
  * first in list 0). Both default to the original subset, and with
  * both at their defaults the output is bit-identical to the
- * pre-slice-34 encoder in every mode. Interlaced content remains
+ * pre-slice-34 encoder in every mode. A third appended option
+ * (slice 35, see max_b_frames below) adds non-reference B
+ * pictures between anchor (IDR / P) pictures, in both entropy
+ * modes and with the same partition tree; at its default of 0
+ * the output is bit-identical to the pre-slice-35 encoder.
+ * Interlaced content remains
  * an explicit unsupported boundary of this subset, not a silently
  * approximated feature.
  * Deblocking is disabled in every slice
@@ -118,6 +123,13 @@ enum {
     /* Every macroblock Intra_4x4 (chroma still uses the shared 8x8
      * chroma prediction). */
     RIN_MEDIA_H264_INTRA_FORCE_4X4 = 2
+};
+
+/* Values for RinMediaH264EncodeStatsV1.last_picture_type. */
+enum {
+    RIN_MEDIA_H264_PICTURE_I = 0, /* IDR picture */
+    RIN_MEDIA_H264_PICTURE_P = 1,
+    RIN_MEDIA_H264_PICTURE_B = 2
 };
 
 typedef struct RinMediaH264EncodeConfigV1 {
@@ -283,6 +295,98 @@ typedef struct RinMediaH264EncodeConfigV1 {
      * frame buffers when the resolved value exceeds 1 or
      * sub_partitions is enabled. */
     uint32_t max_ref_frames;
+    /* Appended B pictures (the struct_size field covers it):
+     * the maximum number of consecutive B pictures between two
+     * anchor (IDR / P) pictures. 0 (the default, and what every
+     * pre-slice-35 config carries) disables B pictures entirely:
+     * pictures are coded and emitted in input order and the
+     * output is bit-identical to the pre-slice-35 encoder in
+     * every mode and entropy setting. Values 1..3 enable the
+     * reorder machine described here; values above 3 are
+     * invalid, as are B pictures with an IDR interval of 0 or 1
+     * (an all-IDR stream has no anchors to put them between) and
+     * B pictures combined with lookahead_frames (the lookahead
+     * planner prices a presentation-order window of I/P pictures
+     * from a previous-source inter proxy; a correct B version
+     * needs typed window records and a bi-predictive proxy
+     * calibration, which this slice does not claim -- the
+     * combination fails config validation rather than silently
+     * mispricing every B picture).
+     *
+     * Stream shape (B on): Main profile in both entropy modes
+     * (Baseline permits no B pictures), pic_order_cnt_type 0
+     * with an 8-bit pic_order_cnt_lsb (POC = 2 * (presentation
+     * index - presentation index of the GOP's IDR), so the LSB
+     * wraps every 128 pictures; the full MSB derivation recovers
+     * it as long as reference POC gaps stay below 64 pictures,
+     * which anchor spacing of at most 4 guarantees), VUI
+     * bitstream restriction with max_num_reorder_frames = 1
+     * (clause E.2.1 counts pictures that precede a picture in
+     * decoding order and follow it in output order; without a
+     * pyramid only the following anchor does that, whatever
+     * max_b_frames is) and max_dec_frame_buffering = resolved
+     * reference capacity + max_b_frames, spatial direct
+     * prediction (direct_spatial_mv_pred_flag 1), no weighted
+     * prediction, no reference-list reordering, deblocking
+     * still disabled. The resolved reference capacity is
+     * max(max_ref_frames, 2): the sliding-window DPB must hold
+     * the following anchor alongside at least one past anchor,
+     * so a B picture's list 0 is the past anchors still in the
+     * DPB (at most capacity - 1, most recent first) and its
+     * list 1 is exactly the following anchor. B pictures are
+     * never references (no pyramid). Anchors keep the P-slice
+     * subset above, reference pictures carry and increment
+     * frame_num, and a non-reference B picture carries the next
+     * reference picture's frame_num (clause 7.4.3).
+     *
+     * Scheduling: input arrives in presentation order and is
+     * queued; at most one picture is coded per encode call, in
+     * decode order. An anchor is coded by the call it arrives
+     * in whenever earlier work is complete, and the B pictures
+     * before it follow one per subsequent call, so in steady
+     * state a B picture emerges max_b_frames + 1 calls after it
+     * arrived and anchors take no added delay (the first
+     * segment's B pictures are the transient: calls that only
+     * queue return success with *bytes_written == 0).
+     * rin_media_h264_encode_flush makes the last queued frame
+     * the final anchor, then drains the remaining pictures one
+     * per call, returning 0 bytes when drained. The IDR
+     * interval applies to presentation index exactly (the frame
+     * idr_interval pictures after the last IDR is the next IDR,
+     * shortening the segment when it does not land on the
+     * anchor grid). A B picture never straddles an IDR: when an
+     * anchor becomes an IDR -- interval, scene cut, or a caller
+     * keyframe request, which marks the next anchor -- the
+     * uncoded pictures before it are first coded as a P chain
+     * in presentation order. Scene cuts in B mode are detected
+     * on SOURCE frames (the same mean-absolute-luma threshold
+     * of 32 against the previous source frame), because the
+     * typing decision must precede coding; the causal path's
+     * reconstruction-based rule cannot see a cut before the
+     * pictures in front of it are typed.
+     *
+     * Coding: per macroblock, B_Skip and B_Direct_16x16 (the
+     * spatial direct derivation of clause 8.4.1.2, mirrored
+     * exactly), explicit L0 / L1 / bi-predictive partitions at
+     * the slice-34 tree sizes when sub_partitions is enabled
+     * (16x16 directions plus direct and skip otherwise;
+     * B_Direct_8x8 sub-blocks included in the tree), and the
+     * intra paths, chosen by rate-distortion trials in both
+     * entropy modes, AQ included. In fixed-QP mode a B picture
+     * is coded 2 QP coarser than the configured QP (clamped to
+     * 51): it is never referenced, so its distortion does not
+     * propagate. Rate control prices B as its own complexity
+     * class at inter pricing + 2 QP, with the GOP average
+     * counting every picture.
+     *
+     * Access units come out in DECODE order; the statistics
+     * (last_presentation_index and friends) give the caller the
+     * presentation stamp of each emitted picture, which is what
+     * a muxer needs for composition offsets. The scratch grows
+     * by the input queue (max_b_frames + 2 source frames plus
+     * one luma plane), the list-1 and direct motion grids, and
+     * the co-located anchor's motion field. */
+    uint32_t max_b_frames;
 } RinMediaH264EncodeConfigV1;
 
 /* Per-stream statistics of the most recent successfully encoded
@@ -343,7 +447,80 @@ typedef struct RinMediaH264EncodeStatsV1 {
      * recent picture coded P_8x8 with at least one 4x4
      * sub-partition (a subset of mb_part_8x8). */
     uint32_t mb_part_4x4;
+    /* Appended (slice 35): the most recent picture's type (one
+     * of the RIN_MEDIA_H264_PICTURE_* values; I / P when B
+     * pictures are off), its frame_num as coded (a B picture
+     * carries the next reference's), and -- for a B picture,
+     * zero otherwise -- its macroblock direction counts.
+     * mb_b_direct counts B_Direct_16x16 macroblocks (skipped
+     * macroblocks stay in mb_skip); mb_b_l0 / mb_b_l1 count
+     * explicit macroblocks whose partitions all use that one
+     * list; mb_b_bi counts every other explicit macroblock (a
+     * bi-predictive partition, mixed directions, or a direct
+     * sub-block). mb_inter counts every non-skip inter
+     * macroblock, these included, and the mb_part_* counts
+     * carry the B partition shapes too. */
+    uint32_t last_picture_type;
+    uint32_t last_frame_num;
+    uint32_t mb_b_l0;
+    uint32_t mb_b_l1;
+    uint32_t mb_b_bi;
+    uint32_t mb_b_direct;
+    /* Appended (slice 35): the most recent picture's stamps.
+     * last_presentation_index is the picture's global input
+     * index (0-based, counting every frame ever fed, across
+     * flushes and GOPs) and last_decode_index its global
+     * emission index (0-based, in access-unit order); with B
+     * pictures off the two are always equal. last_poc is the
+     * full PicOrderCnt (2 * (presentation index - the GOP
+     * IDR's presentation index); with B pictures off the
+     * stream carries no POC fields and the value is the same
+     * formula's result, for uniformity). A muxer stamps the
+     * access unit just returned with decode time from
+     * last_decode_index and presentation time (or composition
+     * offset = presentation - decode) from
+     * last_presentation_index; no POC arithmetic is needed. */
+    uint64_t last_presentation_index;
+    uint64_t last_decode_index;
+    int64_t last_poc;
 } RinMediaH264EncodeStatsV1;
+
+/* Slice-35 B-picture queue records (encoder state below). One
+ * entry is one queued source frame: its global presentation
+ * index, the scratch slot holding its packed copy, and -- once
+ * its segment has been typed -- its picture type, full POC and
+ * scene-cut mark. */
+typedef struct RinMediaH264BQueueEntryV1 {
+    uint64_t presentation_index;
+    int64_t poc;
+    uint32_t slot;
+    uint32_t picture_type; /* RIN_MEDIA_H264_PICTURE_* */
+    uint32_t scene_cut;
+    uint32_t reserved;
+} RinMediaH264BQueueEntryV1;
+
+/* The reorder machine's whole state, kept as one value struct so
+ * a failed encode call can roll it back by assignment (the
+ * failure-atomic contract: a too-small output span queues
+ * nothing and emits nothing). pending holds the untyped frames
+ * since the last anchor; ready holds typed pictures in decode
+ * order. At most max_b_frames + 1 pictures are ever uncoded
+ * (each call ingests one and codes one whenever work is ready),
+ * so six entries per side and max_b_frames + 2 frame slots are
+ * generous bounds for max_b_frames <= 3. */
+typedef struct RinMediaH264BQueueV1 {
+    uint64_t input_count;      /* frames ever fed */
+    int64_t last_anchor_index; /* presentation index, -1 = none */
+    int64_t last_idr_index;
+    uint32_t pending_count;
+    uint32_t ready_count;
+    uint32_t force_next_idr; /* caller request for the next anchor */
+    uint32_t slot_used;      /* bit per source-frame slot */
+    uint32_t prev_valid;     /* the previous-source luma is real */
+    uint32_t reserved;
+    RinMediaH264BQueueEntryV1 pending[6];
+    RinMediaH264BQueueEntryV1 ready[6];
+} RinMediaH264BQueueV1;
 
 /* Encoder state. The reconstruction frame and per-block coefficient
  * counts live in caller-owned scratch obtained from
@@ -559,6 +736,56 @@ typedef struct RinMediaH264EncoderV1 {
     uint32_t stat_mb_p8x8;
     uint32_t stat_mb_multiref;
     uint32_t stat_mb_p4x4;
+    /* Appended: slice-35 B pictures (all zero / NULL when
+     * max_b_frames is 0, in which case the original code paths
+     * run unchanged and the scratch layout is the pre-slice-35
+     * one). max_b is the resolved config value; config_qp the
+     * configured fixed QP (the PPS pic_init_qp the B pictures'
+     * +2 slice_qp_delta is measured against). The list-1 motion
+     * grids mirror the slice-34 list-0 grids, b_direct4 marks
+     * direct-predicted 4x4 blocks of the current B picture (the
+     * CABAC ref_idx context ignores them), and the col_* arrays
+     * hold the following anchor's motion field for the spatial
+     * direct co-located zero flag. b_queue_frames is the input
+     * queue's packed source frames, b_prev_luma the previous
+     * source frame's luma for the source-domain scene-cut rule.
+     * b_cur_* describe the picture currently being coded when
+     * it came from the queue (b_cur_valid), so the slice-header
+     * writers and the B macroblock path can read its type, POC
+     * and list-0 count without a parameter threaded through
+     * every writer. The rate-control B class (complexity, CRF
+     * slow anchor; validity is rc_x_valid bit 2) and the
+     * per-picture B statistics follow. */
+    uint32_t max_b;
+    uint32_t config_qp;
+    int16_t* b_part_mv1;  /* per 4x4 block: list-1 mv x, y */
+    int8_t* b_part_ref1;  /* per 4x4 block: list-1 index or -1 */
+    int16_t* b_part_mvd1; /* per 4x4 block: list-1 mvd x, y */
+    uint8_t* b_direct4;   /* per 4x4 block: direct-predicted */
+    int16_t* b_col_mv;    /* co-located anchor: per-block mv */
+    int8_t* b_col_ref;    /* co-located anchor: per-block ref */
+    uint8_t* b_col_kind;  /* co-located anchor: per-MB kind */
+    uint8_t* b_queue_frames;
+    uint8_t* b_prev_luma;
+    RinMediaH264BQueueV1 b_queue;
+    uint32_t b_cur_valid;
+    uint32_t b_cur_type;
+    uint32_t b_cur_l0_count;
+    uint32_t b_cur_scene_cut;
+    uint64_t b_cur_presentation;
+    int64_t b_cur_poc;
+    double rc_x_b;
+    double rc_x_slow_b;
+    uint32_t stat_mb_b_l0;
+    uint32_t stat_mb_b_l1;
+    uint32_t stat_mb_b_bi;
+    uint32_t stat_mb_b_direct;
+    uint32_t stat_picture_type;
+    uint32_t stat_frame_num;
+    uint64_t stat_presentation_index;
+    uint64_t stat_decode_index;
+    int64_t stat_poc;
+    int64_t stat_last_idr_index;
 } RinMediaH264EncoderV1;
 
 int rin_media_h264_encode_config_valid(
@@ -581,7 +808,13 @@ int rin_media_h264_encode_init(
  * queue holds lookahead_frames + 1 frames; from then on each call
  * emits the oldest queued frame's access unit, so output lags
  * input by exactly lookahead_frames frames and the queued tail
- * must be drained with rin_media_h264_encode_flush. The output
+ * must be drained with rin_media_h264_encode_flush. With B
+ * pictures enabled (config max_b_frames > 0) the call likewise
+ * queues a copy of the frame and emits at most one access unit,
+ * in decode order (see max_b_frames for the scheduling, the
+ * zero-byte queueing calls, and the statistics stamps that
+ * recover presentation order); the queued tail must be drained
+ * the same way. The output
  * span is failure-atomic in both paths: a too-small span queues
  * nothing and emits nothing, and the caller may retry the same
  * call with a larger span. With an IDR interval of 0 or 1
@@ -600,7 +833,10 @@ int rin_media_h264_encode_frame(
     const uint8_t* plane_v, size_t stride_v, uint8_t* output,
     size_t output_capacity, size_t* bytes_written);
 
-/* Emit one queued picture when lookahead is enabled. Each call
+/* Emit one queued picture when lookahead or B pictures are
+ * enabled (for B pictures the first flush call also finalises
+ * the pending segment: the last queued frame becomes the final
+ * anchor). Each call
  * encodes the oldest queued frame into the output span (the same
  * failure-atomic contract as rin_media_h264_encode_frame: a
  * too-small span emits nothing and the frame stays queued) and
@@ -608,9 +844,11 @@ int rin_media_h264_encode_frame(
  * queued -- the stream is drained, or lookahead is disabled and
  * nothing is ever queued -- it returns success with
  * *bytes_written == 0. Callers drain at end of stream by calling
- * until *bytes_written == 0; pictures come out in input order,
- * exactly one per call, so the drained tail is the input's last
- * lookahead_frames frames in order. Flushing a partially drained
+ * until *bytes_written == 0; exactly one picture comes out per
+ * call -- in input order for lookahead (the drained tail is the
+ * input's last lookahead_frames frames), in decode order for B
+ * pictures (the final anchor, then the B pictures before it).
+ * Flushing a partially drained
  * encoder and then feeding more frames is legal: the queue just
  * refills. */
 int rin_media_h264_encode_flush(RinMediaH264EncoderV1* encoder,
@@ -627,6 +865,9 @@ int rin_media_h264_encode_last_frame_keyframe(
 /* Request that the next successfully encoded picture be an IDR,
  * regardless of the configured IDR interval and the scene-cut
  * rule (e.g. a muxer aligning a fragment or segment boundary).
+ * With B pictures enabled the request marks the next ANCHOR:
+ * the uncoded pictures before it drain as a P chain first, so
+ * no B picture straddles the IDR (see max_b_frames).
  * The request is a flag, not a queue: repeated requests before
  * the next picture collapse into one, and a failed encode (an
  * output span too small) leaves the request pending, so the
