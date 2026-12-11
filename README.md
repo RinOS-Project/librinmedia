@@ -1781,6 +1781,119 @@ histogram and gain bounds, CRF/CBR/AQ/lookahead composition
 with the features on, and a truncation sweep plus bit flips
 over a partitions-on stream.
 
+
+Slice 35 (2026-12-10) added B pictures to the H.264 decoder
+and encoder and composition time to MP4, in three tested
+stages.
+
+The decoder accepts B slices in both entropy modes: the full
+Table 7-11 macroblock set (direct, L0/L1/Bi 16x16, the mixed
+16x8/8x16 pairs, B_8x8 with Table 7-13 sub-types including
+B_Direct_8x8), two reference lists built by the standard's
+default POC ordering (including the identical-list swap),
+L0/L1/bi-predictive compensation at every partition size, and
+both direct modes. Spatial direct is derived once per
+macroblock from its A/B/C neighbours with the co-located zero
+flag evaluated per 8x8 region; temporal direct scales the
+co-located L1[0] motion by POC distance. With
+direct_8x8_inference_flag set, an 8x8 direct region reads the
+macroblock-corner 4x4 co-located block of its quadrant, not
+its own top-left -- getting that wrong is invisible on smooth
+content and wrong everywhere else. Deblocking boundary
+strength uses the standard's straight-or-swapped list pairing
+agreement. POC type 0 is implemented fully (LSB wrap,
+frame_num/POC separation); output is presentation order:
+streams without B pictures emit immediately exactly as before,
+otherwise emission lags by the VUI max_num_reorder_frames
+(or the SPS reference count latched at the first B slice, at
+most 16) and rin_media_h264_decode_flush() drains the tail,
+one picture per call. Still refused typed: reference-list
+reordering commands, weighted prediction including implicit
+weighted bipred, 8x8 transform, B slices with POC type other
+than 0, MMCO 3/4/6, interlaced/FMO, scaling matrices.
+Conformance: 12 x264 cases (bframes 2/3, direct spatial/
+temporal/auto, CAVLC/CABAC, refs 2-3, full partitions without
+8x8 transform, deblocking on, QP 18-36, mid-stream IDR, scene
+cut, slower preset) decode byte-identical to FFmpeg 8.1.2,
+as does a 200-frame single GOP with a 5-bit POC LSB.
+b-pyramid=normal/strict was attempted: reference B pictures
+decode and are used, but x264's pyramid P slices carry
+ref_pic_list_modification commands, so those streams refuse
+typed at that slice, by the stated boundary. The new
+test_h264_bframes suite (147 checks) pins two embedded x264
+fixtures against FFmpeg CRCs, the emission delay and drain,
+orphan-B and truncation behaviour.
+
+The encoder gains an appended max_b_frames (0..3; 0 is
+bit-identical everywhere, pinned by pre-slice stream hashes
+and every existing suite unmoved). Anchors (I/P) carry B runs
+between them; B pictures are never references (no pyramid),
+never straddle a scene cut or IDR (preceding pictures drain
+as a P-chain first; the IDR interval lands exactly on its
+presentation index), and emerge max_b_frames+1 calls after
+arrival in steady state, anchors with no added delay. Scene
+cuts in B mode are detected on source frames, because the
+decision precedes coding. Per macroblock, exact RD trials in
+both entropy modes choose among B_Skip, B_Direct_16x16,
+16x16 L0/L1/Bi and, with sub_partitions, the 16x8/8x16 pairs
+and B_8x8 including direct sub-blocks; direct is emitted
+because the encoder derivation mirrors the decoder exactly
+(reconstruction == own decode == FFmpeg across the matrix is
+the check), and B_Skip only when the derived prediction
+zeroes the residual at the running QP. L1 is the following
+anchor only; L0 holds the past anchors still in the DPB.
+B-on streams signal POC type 0 (8-bit LSB),
+max_num_reorder_frames = 1 (without a pyramid only the
+following anchor precedes a B picture in decoding order and
+follows it in output order), Main profile, and non-reference
+B pictures carry the next reference's frame_num. Each emitted
+access unit's stats carry last_decode_index and
+last_presentation_index (global, 0-based), last_poc and
+last_picture_type, which is everything a muxer needs. Rate
+control treats B as its own complexity class at inter +2 QP
+(never referenced, so distortion does not propagate), with
+the GOP average counting every picture; B-on CBR measured
+-1.3%..+0.1% on the standard contents, CRF spread across a
+cut 1.60 dB vs 1.96 dB without B. Lookahead + B is refused
+typed: the planner prices a presentation-order I/P window
+with a P proxy, and a correct version needs typed window
+records and a bi-predictive calibration. Measured at fixed
+QP 28 (B at 30), 128x96: pan -16.7% bytes at b3 (CABAC
+-17.2%), scene-change -11.1%, matched-bits +1.18/+0.72 dB;
+on mostly-static-with-fast-block and hash-noise content the
+anchors' longer prediction distance costs more than B saves
+(+3.8%/+4.0%) -- no pyramid and no adaptive B placement is
+the stated price, and the suite asserts the win only where
+it exists. The B macroblock histogram (4176 macroblocks):
+48.4% skip, 8.1% direct, 13.9% L0, 20.5% L1, 9.1%
+bi/mixed/direct-sub. test_h264_bencode (191 checks) covers
+bit-identity, delay/flush, cuts, POC wrap over a 140-picture
+GOP, AQ, determinism, failure atomicity and the RC bars; 9
+own streams decode byte-identical in FFmpeg.
+
+MP4 composition time: rin_media_mp4_mux_add_access_unit_cts
+takes a per-sample composition offset (CTS - DTS) for
+decode-order video; ctts version 0 is written only when some
+offset is nonzero, an automatic video edit list removes the
+initial shift so presentation starts at 0 aligned with audio,
+and fragmented mode carries trun sample composition offsets
+(all-zero fragments keep the pre-slice trun byte for byte;
+offset-free files are byte-identical to the pre-slice muxer,
+verified against it). Negative offsets and samples presenting
+before the first sample's CTS are refused typed; the header
+documents the caller shift with a worked example (constant
+duration, non-pyramid B: shift by exactly one duration). The
+demuxer appends composition_offset_ticks to each packet and
+now reports MP4 timestamp_ticks as DTS (CTS = DTS + offset,
+edit list not applied) -- consumers that treated it as PTS
+for ctts files must add the offset; offset-free files and
+other containers are unchanged. ctts/trun versions 0 and 1
+are read. Evidence: an x264 B stream muxed by this library,
+regular and fragmented, probes with exact PTS order in
+ffprobe and decodes in FFmpeg byte-identical to the raw
+stream; FFmpeg-produced B MP4s demux with offsets matching
+ffprobe 48/48. test_mp4_cts: 2277 checks.
+
 `rinmedia_mp4_mux.h` provides an original MP4
 (ISO-BMFF) writer for a single H.264 video track, pairing with the
 encoders above. MP4 was chosen over Matroska because this library's
@@ -1796,7 +1909,8 @@ DTS-order samples with PTS == DTS and caller-supplied durations, at
 at most RIN_MEDIA_MP4_MUX_SAMPLE_LIMIT samples per track
 (slice 25; the first 256 entries per track live in the caller's
 scratch, the rest in grown muxer-owned storage). Composition offsets
-are an explicit unsupported boundary. Fragmented MP4 output is
+arrived in slice 35 (see above); without them the output is
+byte-identical to the pre-slice muxer. Fragmented MP4 output is
 supported through the separate fragmented mode described below.
 Validated on
 this host (2026-12-06): a 30-frame 64x64 sequence round-trips
